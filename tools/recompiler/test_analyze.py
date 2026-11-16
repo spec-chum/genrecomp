@@ -9,6 +9,7 @@ import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import analyze  # noqa: E402
+from generate import M68KTranslator  # noqa: E402
 
 
 def rom_with(code_at_200):
@@ -43,6 +44,17 @@ def main():
     assert p('$df2a4(pc), a4') == 0xDF2A4
     assert p('$ffff0000.l, a3') == 0xFF0000
     assert p('$e(a3), a0') is None           # register displacement: not an address
+    # ASL must retain arithmetic overflow semantics for every operand size,
+    # including the one-bit memory form, rather than emitting LSL macros.
+    translator = M68KTranslator(None, {})
+    for mnemonic, operands, expected in (
+        ('asl.b', 'd1, d0', 'M68K_ASL8'),
+        ('asl.w', '#$1, d0', 'M68K_ASL16'),
+        ('asl.l', 'd1, d0', 'M68K_ASL32'),
+        ('asl.w', '(a0)', 'M68K_ASL16'),
+    ):
+        output = '\n'.join(translator.translate_instruction(0x200, mnemonic, operands, b'\x00\x00', 0x200, 0x202))
+        assert expected in output and 'M68K_LSL' not in output, output
     print('test_analyze: ok')
 
 

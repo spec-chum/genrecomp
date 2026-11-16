@@ -214,7 +214,7 @@ class M68KTranslator:
         if base == 'lsr':
             return self._gen_shift('LSR', ops, size)
         if base == 'asl':
-            return self._gen_shift('LSL', ops, size)  # ASL == LSL
+            return self._gen_shift('ASL', ops, size)
         if base == 'asr':
             return self._gen_shift('ASR', ops, size)
         if base == 'rol':

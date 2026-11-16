@@ -68,11 +68,11 @@ Important limitations found in source/docs:
 - Indirect branches and dispatch tables still need title-specific seeds/configuration. RAM-resident code needs special handling; Altered Beast's DMA routines run at `$FFF200`/`$FFF214` after copying from ROM, so it is not a zero-configuration target.
 - Timing is estimated from bus accesses, not actual instruction execution. DMA completes instantly, frames render at their end, and level-4 H-interrupts are not generated. Raster-sensitive behaviour needs work.
 - The function table holds 4096 entries. A full table or missing function is logged rather than treated as an unconditional fatal error; a game must not silently continue past missing code during validation.
-- The 68000 macro layer is not comprehensively verified. For example, division-by-zero does not raise the real exception, and the generator emits ASL through the LSL path, which does not model ASL overflow faithfully.
+- The 68000 macro layer is not comprehensively verified. For example, division-by-zero does not raise the real exception. ASL's previously observed overflow defect has been fixed and tested only within the documented pilot's scope.
 - The reference runner is a good baseline but shares GPGX with the runtime. Keep BlastEm as an independent check.
 - The minimal example is a lifecycle sketch, not a ready-made per-title host. Use the working title projects and `docs/recomp-runtime.md` when adding a real game.
 
-A subsequent SingleStepTests pilot through the actual translator confirmed a CPU defect: 233 selected ADD.w cases passed; 163 selected ASL.w cases passed and 1727 failed, exclusively in the V flag, with all data-register results matching. The ASL-to-LSL translation loses arithmetic-shift overflow. See `../../Tools/megadrive-toolkit/68K-VALIDATION.md` and its pilot runner; memory/exception/cycle cases are not covered and this is not full conformance. The translator has not yet been patched.
+A subsequent SingleStepTests pilot confirmed an ASL V-flag defect: 1727 of 1890 selected word cases failed when ASL was translated as LSL. The local fix now passes all selected ASL vectors: 2500 byte, 1890 word and 2500 long, plus 233 ADD.w controls. The pilot compares only data registers and CCR; memory/exception/cycle cases are not covered and this is not full conformance. See `../../Tools/megadrive-toolkit/68K-VALIDATION.md`.
 
 Best next work: turn the Framework probe into a repeatable differential test, add fail-fast diagnostics and CPU/control-flow fixtures, then make a per-title configuration for a selected game. Do not replace the hardware backend with Tilengine or rewrite into C# before establishing a working C recompilation.
 

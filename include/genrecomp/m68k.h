@@ -660,6 +660,44 @@ static inline void m68k_update_nz32(uint32_t val) {
     (dst) = _d; \
 } while(0)
 
+/* --- ASL (Arithmetic Shift Left) ---
+ * V is set if the sign changes at any point during the shift. Iterate on
+ * unsigned values so counts up to 63 never invoke an oversized C shift.
+ * A zero count clears C/V, updates N/Z and leaves X unchanged. */
+static inline uint32_t m68k_asl(uint32_t value, unsigned count, unsigned width) {
+    const uint32_t mask = width == 32 ? UINT32_MAX : ((UINT32_C(1) << width) - 1);
+    const uint32_t sign = UINT32_C(1) << (width - 1);
+    uint32_t result = value & mask;
+    count &= 63;
+    g_m68k.flag_C = false;
+    g_m68k.flag_V = false;
+    for (unsigned i = 0; i < count; ++i) {
+        bool old_sign = (result & sign) != 0;
+        result = (result << 1) & mask;
+        g_m68k.flag_C = old_sign;
+        g_m68k.flag_V |= old_sign != ((result & sign) != 0);
+    }
+    if (count) g_m68k.flag_X = g_m68k.flag_C;
+    g_m68k.flag_N = (result & sign) != 0;
+    g_m68k.flag_Z = result == 0;
+    return result;
+}
+
+#define M68K_ASL8(dst, count) do { \
+    uint32_t _result = m68k_asl((uint8_t)(dst), (count), 8); \
+    (dst) = ((dst) & ~0xFFu) | _result; \
+} while (0)
+
+#define M68K_ASL16(dst, count) do { \
+    uint32_t _result = m68k_asl((uint16_t)(dst), (count), 16); \
+    (dst) = ((dst) & ~0xFFFFu) | _result; \
+} while (0)
+
+#define M68K_ASL32(dst, count) do { \
+    uint32_t _result = m68k_asl((uint32_t)(dst), (count), 32); \
+    (dst) = _result; \
+} while (0)
+
 /* --- LSR (Logical Shift Right) --- */
 #define M68K_LSR8(dst, count) do { \
     uint8_t _cnt = (uint8_t)((count) & 63); \

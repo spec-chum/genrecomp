@@ -66,6 +66,30 @@ int main(void) {
     M68K_NBCD(g_m68k.d[2]);
     CHECK(g_m68k.d[2] == 0x99 && g_m68k.flag_C && !g_m68k.flag_Z);
 
+    /* ASL overflow is sticky across every intermediate sign transition. */
+    g_m68k.d[0] = 0x12340040; g_m68k.flag_X = true;
+    M68K_ASL8(g_m68k.d[0], 0);
+    CHECK(g_m68k.d[0] == 0x12340040 && !g_m68k.flag_C && !g_m68k.flag_V && g_m68k.flag_X);
+    M68K_ASL8(g_m68k.d[0], 1);
+    CHECK(g_m68k.d[0] == 0x12340080 && g_m68k.flag_V && g_m68k.flag_N && !g_m68k.flag_C && !g_m68k.flag_X);
+    g_m68k.d[0] = 0xABC08000;
+    M68K_ASL16(g_m68k.d[0], 16);
+    CHECK(g_m68k.d[0] == 0xABC00000 && g_m68k.flag_V && g_m68k.flag_Z && !g_m68k.flag_C && !g_m68k.flag_X);
+    g_m68k.d[0] = 0x80000001;
+    M68K_ASL32(g_m68k.d[0], 32);
+    CHECK(g_m68k.d[0] == 0 && g_m68k.flag_V && g_m68k.flag_Z && g_m68k.flag_C && g_m68k.flag_X);
+    g_m68k.d[0] = 0xFFFFFFFF;
+    M68K_ASL32(g_m68k.d[0], 63);
+    CHECK(g_m68k.d[0] == 0 && g_m68k.flag_V && g_m68k.flag_Z && !g_m68k.flag_C && !g_m68k.flag_X);
+    g_m68k.d[0] = 0x80000000; g_m68k.flag_X = true;
+    M68K_ASL32(g_m68k.d[0], 64);
+    CHECK(g_m68k.d[0] == 0x80000000 && !g_m68k.flag_C && !g_m68k.flag_V && g_m68k.flag_X && g_m68k.flag_N);
+
+    /* Memory shifts operate on sized temporaries, not full D registers. */
+    uint16_t shifted_memory = 0x4000;
+    M68K_ASL16(shifted_memory, 1);
+    CHECK(shifted_memory == 0x8000 && g_m68k.flag_V && g_m68k.flag_N && !g_m68k.flag_C);
+
     /* memory operands are sized temporaries: the merge must be a no-op */
     uint16_t tmp = 0x00FF;
     M68K_ADD16(tmp, 1);
