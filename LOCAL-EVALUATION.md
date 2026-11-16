@@ -72,6 +72,8 @@ Important limitations found in source/docs:
 - The reference runner is a good baseline but shares GPGX with the runtime. Keep BlastEm as an independent check.
 - The minimal example is a lifecycle sketch, not a ready-made per-title host. Use the working title projects and `docs/recomp-runtime.md` when adding a real game.
 
+A subsequent SingleStepTests pilot through the actual translator confirmed a CPU defect: 233 selected ADD.w cases passed; 163 selected ASL.w cases passed and 1727 failed, exclusively in the V flag, with all data-register results matching. The ASL-to-LSL translation loses arithmetic-shift overflow. See `../../Tools/megadrive-toolkit/68K-VALIDATION.md` and its pilot runner; memory/exception/cycle cases are not covered and this is not full conformance. The translator has not yet been patched.
+
 Best next work: turn the Framework probe into a repeatable differential test, add fail-fast diagnostics and CPU/control-flow fixtures, then make a per-title configuration for a selected game. Do not replace the hardware backend with Tilengine or rewrite into C# before establishing a working C recompilation.
 
 The toolkit is MIT, but its GPGX dependency restricts commercial use. Original game rights remain separate. See `NOTICE` and the dependency licences before redistribution.
