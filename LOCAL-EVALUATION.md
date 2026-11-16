@@ -1,0 +1,77 @@
+# Local Windows evaluation
+
+## Checkout and build
+
+- Upstream: `b3900079c4ebb9d7f383bef3cd6d05e496667599`.
+- Genesis Plus GX submodule: `c3df2d2b439c84d4ab4d2c58fb65101853485305`.
+- Windows x64, MSYS2 UCRT64 GCC 16.2.0, project-local CMake 4.4.5 and installed Ninja.
+- Capstone 5.0.6 reused from `MegaDrive/Altered_Beast/tools/python`; no duplicate install.
+- No setup scripts, global installs, system configuration changes or external ROM downloads.
+
+From the workspace root, in Git Bash:
+
+```bash
+UCRT64_BIN=/c/msys64/ucrt64/bin bash MegaDrive/genrecomp/build-local.sh
+```
+
+Outputs are under `build/local/`: the static libraries, `genrecomp_ref.exe`, `genrecomp_test_runtime.exe`, and `genrecomp_minimal.exe`, with local runtime DLLs.
+
+The local build fix removes `SDL2::SDL2main` from targets whose sources define ordinary C `main()`. MinGW otherwise fails to link with an unresolved `SDL_main`. `platform_init()` calls `SDL_SetMainReady()` explicitly. The standalone minimal example has the same link fix.
+
+## What actually passed
+
+1. All native targets built.
+2. Upstream CTest runtime self-check: 1/1 passed. This is a narrow macro/dispatch check, not a full CPU conformance suite. In particular, RTS helper functions are defined in `tests/test_runtime.c` but not called by its `main()`.
+3. Python synthetic analyser self-check passed.
+4. The **interpreter-backed reference runner** completed 120 headless frames of our original `Framework/build/hello.bin`.
+5. The generator produced 16 C functions for that ROM, with no TODO markers. The generated C compiled. Function count includes heuristic discoveries and is not a claim that every inferred function is genuine code.
+6. `tools/evaluation/framework_main.c` ran that generated C through the dispatcher for 120 frames, **without running the 68000 interpreter**. It is a fixture-specific host, not a finished generic title launcher. The Framework frame counter advanced (117 at the 120th presentation).
+7. At checkpoint 119 (the 120th presentation), its VDP registers, CRAM, VSRAM and VRAM matched the reference runner byte-for-byte. Combined VDP-state SHA-256: `cc8ae23d3ee178c56c8646e0f09e3740aa19c93e518bf16b56c3f79e4cda01e1`.
+8. Work RAM differed in six bytes: one frame-counter byte (`$FF0003`, reference 107 vs recomp 117) and five bytes near the top of the stack. This is **not** full state/behaviour equivalence. Startup timing and comparison-point alignment need investigation for a rigorous harness.
+
+No commercial game has been recompiled or validated in this evaluation. Audio fidelity and graphical correctness beyond state equality have not been verified.
+
+## Reproducing the Framework probe
+
+All commands below run from the workspace root. Keep generated code and snapshots in ignored build/scratch directories.
+
+```bash
+export PATH="/c/msys64/ucrt64/bin:$PATH"  # invoking shell only
+export PYTHONPATH="$(pwd -W)/MegaDrive/Altered_Beast/tools/python"
+python MegaDrive/genrecomp/tools/recompiler/test_analyze.py
+python MegaDrive/genrecomp/tools/recompiler/generate.py \
+    MegaDrive/Framework/build/hello.bin -o MegaDrive/genrecomp/build/hello-recomp
+
+gcc -O2 -std=c17 -I MegaDrive/genrecomp/include \
+    -I MegaDrive/genrecomp/build/hello-recomp \
+    MegaDrive/genrecomp/tools/evaluation/framework_main.c \
+    MegaDrive/genrecomp/build/hello-recomp/*.c \
+    MegaDrive/genrecomp/build/local/libgenrecomp.a \
+    MegaDrive/genrecomp/build/local/libgenplusgx_hw.a \
+    -lSDL2 -lm -o MegaDrive/genrecomp/build/local/framework-hello-recomp.exe
+
+mkdir -p Scratch/genrecomp-ref Scratch/genrecomp-recompiled
+MegaDrive/genrecomp/build/local/genrecomp_ref.exe --headless --frames 120 \
+    --ram-dump Scratch/genrecomp-ref:119 MegaDrive/Framework/build/hello.bin
+MegaDrive/genrecomp/build/local/framework-hello-recomp.exe --headless --frames 120 \
+    --ram-dump Scratch/genrecomp-recompiled:119 MegaDrive/Framework/build/hello.bin
+```
+
+Dump files contain work RAM (65536 bytes), VDP registers (32), CRAM (128), VSRAM (128), then VRAM (65536). RAM uses GPGX's byte-swapped layout; byte addresses are XORed with 1 on little-endian hosts. Dump directories must already exist; failed opens are silently ignored upstream.
+
+## Assessment and next steps
+
+**A useful, functioning starting point, not a universal converter.** The main CPU logic becomes C; GPGX still emulates the hardware and Z80. The runtime does not provide a 68000 interpreter fallback for missing translated functions.
+
+Important limitations found in source/docs:
+- Unsupported instructions/addressing forms can become TODO comments instead of failing generation. Absence of TODOs does not prove correct translation. Add a fail-closed generation mode and semantic tests before trusting a game port.
+- Indirect branches and dispatch tables still need title-specific seeds/configuration. RAM-resident code needs special handling; Altered Beast's DMA routines run at `$FFF200`/`$FFF214` after copying from ROM, so it is not a zero-configuration target.
+- Timing is estimated from bus accesses, not actual instruction execution. DMA completes instantly, frames render at their end, and level-4 H-interrupts are not generated. Raster-sensitive behaviour needs work.
+- The function table holds 4096 entries. A full table or missing function is logged rather than treated as an unconditional fatal error; a game must not silently continue past missing code during validation.
+- The 68000 macro layer is not comprehensively verified. For example, division-by-zero does not raise the real exception, and the generator emits ASL through the LSL path, which does not model ASL overflow faithfully.
+- The reference runner is a good baseline but shares GPGX with the runtime. Keep BlastEm as an independent check.
+- The minimal example is a lifecycle sketch, not a ready-made per-title host. Use the working title projects and `docs/recomp-runtime.md` when adding a real game.
+
+Best next work: turn the Framework probe into a repeatable differential test, add fail-fast diagnostics and CPU/control-flow fixtures, then make a per-title configuration for a selected game. Do not replace the hardware backend with Tilengine or rewrite into C# before establishing a working C recompilation.
+
+The toolkit is MIT, but its GPGX dependency restricts commercial use. Original game rights remain separate. See `NOTICE` and the dependency licences before redistribution.

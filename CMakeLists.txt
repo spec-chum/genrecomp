@@ -157,7 +157,7 @@ target_link_libraries(genrecomp
 # --- Example: minimal recomp ---
 if(GENRECOMP_BUILD_EXAMPLES)
     add_executable(genrecomp_minimal examples/minimal/main.c)
-    target_link_libraries(genrecomp_minimal PRIVATE genrecomp SDL2::SDL2main)
+    target_link_libraries(genrecomp_minimal PRIVATE genrecomp)
 endif()
 
 # --- Runtime self-check (ctest) ---
@@ -172,7 +172,7 @@ add_test(NAME runtime COMMAND genrecomp_test_runtime)
 
 # --- Reference runner (GPGX interpreter, ground truth for diffing) ---
 add_executable(genrecomp_ref tools/ref_runner/main.c)
-target_link_libraries(genrecomp_ref PRIVATE genrecomp SDL2::SDL2main)
+target_link_libraries(genrecomp_ref PRIVATE genrecomp)
 target_include_directories(genrecomp_ref PRIVATE ${GPGX_DIR} ${GPGX_DIR}/m68k ${GPGX_DIR}/z80
     ${GPGX_DIR}/sound ${GPGX_DIR}/cart_hw ${GPGX_DIR}/cart_hw/svp ${GPGX_DIR}/cd_hw
     ${GPGX_DIR}/input_hw ${GPGX_DIR}/ntsc ${CMAKE_CURRENT_SOURCE_DIR}/src)

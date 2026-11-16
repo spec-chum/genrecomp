@@ -93,6 +93,9 @@ uint16_t platform_scripted_buttons(void) {
 bool platform_init(const char *window_title, int scale) {
     if (s_initialized) return true;
 
+    /* Hosts use a normal C main(), without SDL2main's entry-point wrapper. */
+    SDL_SetMainReady();
+
     if (s_record_path) {
         char cmd[1024];
         /* GPGX renders XRGB8888 little-endian: bytes are B,G,R,X */
