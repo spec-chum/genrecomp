@@ -214,6 +214,11 @@ class M68KTranslator:
         if base == 'lsr':
             return self._gen_shift('LSR', ops, size)
         if base == 'asl':
+            # Memory ASL is always a one-bit word shift. Decode its effective
+            # address from the 68000 instruction, rather than depending on
+            # Capstone's interpretation of reserved brief-extension bits.
+            if len(raw_bytes) >= 2 and (int.from_bytes(raw_bytes[:2], 'big') & 0xFFC0) == 0xE1C0:
+                return self._gen_asl_memory(raw_bytes)
             return self._gen_shift('ASL', ops, size)
         if base == 'asr':
             return self._gen_shift('ASR', ops, size)
@@ -1043,6 +1048,42 @@ class M68KTranslator:
         ea_addr = self._ea_addr(ops[1])
         return (f'{{ uint32_t _ea = {ea_addr}; uint8_t _b = 1u << (({bit}) & 7); uint8_t _v = bus_read8(_ea); '
                 f'g_m68k.flag_Z = !(_v & _b); bus_write8(_ea, _v ^ _b); }}')
+
+    def _gen_asl_memory(self, raw_bytes):
+        """ASL.W memory RMW, including 68000 address-register side effects."""
+        opcode = int.from_bytes(raw_bytes[:2], 'big')
+        mode, register = (opcode >> 3) & 7, opcode & 7
+        before = after_read = ''
+        if mode == 2:  # (An)
+            ea = f'g_m68k.a[{register}]'
+        elif mode == 3:  # (An)+: save the original address for the write
+            ea = f'g_m68k.a[{register}]'
+            after_read = f' g_m68k.a[{register}] += 2;'
+        elif mode == 4:  # -(An)
+            before = f'g_m68k.a[{register}] -= 2; '
+            ea = f'g_m68k.a[{register}]'
+        elif mode == 5 and len(raw_bytes) >= 4:  # d16(An)
+            displacement = int.from_bytes(raw_bytes[2:4], 'big', signed=True)
+            ea = f'g_m68k.a[{register}] + ({displacement})'
+        elif mode == 6 and len(raw_bytes) >= 4:  # d8(An,Xn), brief extension
+            extension = int.from_bytes(raw_bytes[2:4], 'big')
+            kind = 'a' if extension & 0x8000 else 'd'
+            index = (extension >> 12) & 7
+            index_expr = f'g_m68k.{kind}[{index}]'
+            if (extension & 0x0800) == 0:
+                index_expr = f'(int16_t)(uint16_t){index_expr}'
+            displacement = int.from_bytes(raw_bytes[3:4], 'big', signed=True)
+            ea = f'g_m68k.a[{register}] + ({displacement}) + {index_expr}'
+        elif mode == 7 and register == 0 and len(raw_bytes) >= 4:  # absolute short is sign-extended
+            address = int.from_bytes(raw_bytes[2:4], 'big', signed=True) & 0xFFFFFFFF
+            ea = f'0x{address:08X}u'
+        elif mode == 7 and register == 1 and len(raw_bytes) >= 6:  # absolute long
+            address = int.from_bytes(raw_bytes[2:6], 'big')
+            ea = f'0x{address:08X}u'
+        else:
+            return None
+        return (f'{{ {before}uint32_t _ea = {ea}; uint16_t _tmp = bus_read16(_ea);'
+                f'{after_read} M68K_ASL16(_tmp, 1); bus_write16(_ea, _tmp); }}')
 
     def _gen_shift(self, op, ops, size):
         if len(ops) == 2:

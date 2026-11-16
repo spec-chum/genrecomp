@@ -170,6 +170,11 @@ target_include_directories(genrecomp_test_runtime PRIVATE ${GPGX_DIR} ${GPGX_DIR
 target_compile_definitions(genrecomp_test_runtime PRIVATE USE_32BPP_RENDERING LSB_FIRST HAVE_NO_SPRITE_LIMIT)
 add_test(NAME runtime COMMAND genrecomp_test_runtime)
 
+# Standalone closed-form arithmetic oracle: independent of GPGX and SDL.
+add_executable(genrecomp_test_asl tests/test_asl.c)
+target_include_directories(genrecomp_test_asl PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+add_test(NAME asl_arithmetic COMMAND genrecomp_test_asl)
+
 # --- Reference runner (GPGX interpreter, ground truth for diffing) ---
 add_executable(genrecomp_ref tools/ref_runner/main.c)
 target_link_libraries(genrecomp_ref PRIVATE genrecomp)

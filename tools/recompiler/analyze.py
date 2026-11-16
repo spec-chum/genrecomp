@@ -92,6 +92,25 @@ class GenesisROM:
 # Recursive descent disassembler + function finder
 # ============================================================
 
+def decode_asl_brief(code):
+    """Decode ASL.W d8(An,Xn) with 68000 brief-extension semantics.
+
+    Capstone may interpret reserved extension bits as 68020 full-format
+    addressing and consume subsequent instructions. On 68000, these bits
+    do not change the four-byte instruction length or the signed d8.
+    """
+    if len(code) < 4 or (int.from_bytes(code[:2], 'big') & 0xFFF8) != 0xE1F0:
+        return None
+    opcode = int.from_bytes(code[:2], 'big')
+    extension = int.from_bytes(code[2:4], 'big')
+    displacement = int.from_bytes(code[3:4], 'big', signed=True)
+    index_kind = 'a' if extension & 0x8000 else 'd'
+    index = (extension >> 12) & 7
+    index_size = 'l' if extension & 0x0800 else 'w'
+    disp = f'-${-displacement:x}' if displacement < 0 else f'${displacement:x}'
+    return ('asl.w', f'{disp}(a{opcode & 7}, {index_kind}{index}.{index_size})', 4, bytes(code[:4]))
+
+
 class M68KAnalyzer:
     CALL_MNEMONICS = {'bsr', 'jsr'}
     UNCONDITIONAL_ENDS = {'bra', 'jmp', 'rts', 'rte', 'rtr'}
@@ -358,6 +377,11 @@ class M68KAnalyzer:
 
             self.visited.add(addr)
             code = bytes(self.rom.data[addr:min(addr+10, self.rom.size)])
+            asl_brief = decode_asl_brief(code)
+            if asl_brief:
+                self.instructions[addr] = asl_brief
+                addr += asl_brief[2]
+                continue
             insns = list(self.cs.disasm(code, addr, count=1))
 
             if not insns:

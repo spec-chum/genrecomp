@@ -14,14 +14,14 @@ From the workspace root, in Git Bash:
 UCRT64_BIN=/c/msys64/ucrt64/bin bash MegaDrive/genrecomp/build-local.sh
 ```
 
-Outputs are under `build/local/`: the static libraries, `genrecomp_ref.exe`, `genrecomp_test_runtime.exe`, and `genrecomp_minimal.exe`, with local runtime DLLs.
+Outputs are under `build/local/`: the static libraries, `genrecomp_ref.exe`, `genrecomp_test_runtime.exe`, `genrecomp_test_asl.exe`, and `genrecomp_minimal.exe`, with local runtime DLLs.
 
 The local build fix removes `SDL2::SDL2main` from targets whose sources define ordinary C `main()`. MinGW otherwise fails to link with an unresolved `SDL_main`. `platform_init()` calls `SDL_SetMainReady()` explicitly. The standalone minimal example has the same link fix.
 
 ## What actually passed
 
 1. All native targets built.
-2. Upstream CTest runtime self-check: 1/1 passed. This is a narrow macro/dispatch check, not a full CPU conformance suite. In particular, RTS helper functions are defined in `tests/test_runtime.c` but not called by its `main()`.
+2. CTest: 2/2 passed, including the upstream runtime check and the local independent ASL oracle (9,659,548 arithmetic/CCR comparisons). This is not a full CPU conformance suite. In particular, RTS helper functions are defined in `tests/test_runtime.c` but not called by its `main()`.
 3. Python synthetic analyser self-check passed.
 4. The **interpreter-backed reference runner** completed 120 headless frames of our original `Framework/build/hello.bin`.
 5. The generator produced 16 C functions for that ROM, with no TODO markers. The generated C compiled. Function count includes heuristic discoveries and is not a claim that every inferred function is genuine code.
@@ -72,7 +72,7 @@ Important limitations found in source/docs:
 - The reference runner is a good baseline but shares GPGX with the runtime. Keep BlastEm as an independent check.
 - The minimal example is a lifecycle sketch, not a ready-made per-title host. Use the working title projects and `docs/recomp-runtime.md` when adding a real game.
 
-A subsequent SingleStepTests pilot confirmed an ASL V-flag defect: 1727 of 1890 selected word cases failed when ASL was translated as LSL. The local fix now passes all selected ASL vectors: 2500 byte, 1890 word and 2500 long, plus 233 ADD.w controls. The pilot compares only data registers and CCR; memory/exception/cycle cases are not covered and this is not full conformance. See `../../Tools/megadrive-toolkit/68K-VALIDATION.md`.
+A subsequent SingleStepTests pilot confirmed an ASL V-flag defect: 1727 of 1890 selected word cases failed when ASL was translated as LSL. The arithmetic fix passes 2500 byte, 1890 word-register and 2500 long vectors, plus 233 ADD.w controls. A deeper review additionally fixed ASL memory effective-address side effects/sign extension and Capstone's misdecoding of some 68000 indexed extensions. All 331 ordinary memory cases now pass, comparing registers, CCR, effective addresses and the written word. The 279 address-error cases remain explicitly untested; PC/prefetch and cycle behaviour are not verified. See `../../Tools/megadrive-toolkit/68K-VALIDATION.md` for the runners, independent oracle and negative control. A fresh Hello regeneration/recompile retained the same VDP-state match and six RAM-byte differences.
 
 Best next work: turn the Framework probe into a repeatable differential test, add fail-fast diagnostics and CPU/control-flow fixtures, then make a per-title configuration for a selected game. Do not replace the hardware backend with Tilengine or rewrite into C# before establishing a working C recompilation.
 

@@ -40,6 +40,19 @@ def main():
     finally:
         os.unlink(path)
 
+    # Some 68000 brief index extension words are misread by Capstone as
+    # 68020 full format. The following RTS must stay at $204.
+    for code in ('e1f08f164e75', 'e1f705fb4e75'):
+        path = rom_with(bytes.fromhex(code))
+        try:
+            check = analyze.M68KAnalyzer(analyze.GenesisROM(path))
+            check.analyze()
+            assert check.instructions[0x200][0] == 'asl.w', check.instructions
+            assert check.instructions[0x200][2] == 4, check.instructions
+            assert check.instructions[0x204][0] == 'rts', check.instructions
+        finally:
+            os.unlink(path)
+
     p = a._parse_absolute_addr
     assert p('$df2a4(pc), a4') == 0xDF2A4
     assert p('$ffff0000.l, a3') == 0xFF0000
@@ -47,13 +60,17 @@ def main():
     # ASL must retain arithmetic overflow semantics for every operand size,
     # including the one-bit memory form, rather than emitting LSL macros.
     translator = M68KTranslator(None, {})
-    for mnemonic, operands, expected in (
-        ('asl.b', 'd1, d0', 'M68K_ASL8'),
-        ('asl.w', '#$1, d0', 'M68K_ASL16'),
-        ('asl.l', 'd1, d0', 'M68K_ASL32'),
-        ('asl.w', '(a0)', 'M68K_ASL16'),
+    for mnemonic, operands, raw, expected in (
+        ('asl.b', 'd1, d0', bytes.fromhex('e320'), 'M68K_ASL8'),
+        ('asl.w', '#$1, d0', bytes.fromhex('e340'), 'M68K_ASL16'),
+        ('asl.l', 'd1, d0', bytes.fromhex('e3a0'), 'M68K_ASL32'),
+        ('asl.w', '(a0)', bytes.fromhex('e1d0'), 'M68K_ASL16'),
+        ('asl.w', '(a7)+', bytes.fromhex('e1df'), 'g_m68k.a[7] += 2'),
+        ('asl.w', '-(a7)', bytes.fromhex('e1e7'), 'g_m68k.a[7] -= 2'),
+        ('asl.w', '$bd08.w', bytes.fromhex('e1f8bd08'), '0xFFFFBD08u'),
+        ('asl.w', '(a7, a7.w)', bytes.fromhex('e1f7f11c'), '+ (28) +'),
     ):
-        output = '\n'.join(translator.translate_instruction(0x200, mnemonic, operands, b'\x00\x00', 0x200, 0x202))
+        output = '\n'.join(translator.translate_instruction(0x200, mnemonic, operands, raw, 0x200, 0x200 + len(raw)))
         assert expected in output and 'M68K_LSL' not in output, output
     print('test_analyze: ok')
 
