@@ -30,6 +30,16 @@ from analyze import GenesisROM, M68KAnalyzer
 # M68K → C instruction translator
 # ============================================================
 
+class GenerationError(ValueError):
+    """Generation cannot produce executable code for the discovered input."""
+
+
+class TranslationError(GenerationError):
+    def __init__(self, addr, mnemonic, op_str, raw_bytes, reason):
+        raw = raw_bytes.hex(' ').upper()
+        super().__init__(f'${addr:06X}: {mnemonic} {op_str} [{raw}]: {reason}')
+
+
 class M68KTranslator:
     """Translates individual M68K instructions to C statements using genrecomp macros."""
 
@@ -73,13 +83,13 @@ class M68KTranslator:
                 break
 
         # Dispatch to handler
-        c_code = self._translate(addr, base_mnem, mnemonic, op_str, size, raw_bytes)
-        if c_code:
-            lines.append(f"    {c_code}")
-        else:
-            # Fallback: emit as comment
-            hex_str = ' '.join(f'{b:02X}' for b in raw_bytes)
-            lines.append(f"    /* TODO ${addr:06X}: {mnemonic} {op_str}  [{hex_str}] */")
+        try:
+            c_code = self._translate(addr, base_mnem, mnemonic, op_str, size, raw_bytes)
+            if not c_code:
+                raise ValueError('unsupported instruction or operand form')
+        except (ValueError, IndexError) as error:
+            raise TranslationError(addr, mnemonic, op_str, raw_bytes, str(error)) from error
+        lines.append(f"    {c_code}")
 
         return lines
 
@@ -457,7 +467,7 @@ class M68KTranslator:
             addr_val = int(m.group(1), 16)
             return f'bus_read{size}(0x{addr_val:06X})'
 
-        return f'/* UNHANDLED_READ: {op} */ 0'
+        raise ValueError(f'unsupported read operand: {op}')
 
     def _ea_write(self, op, size, value_expr):
         """Generate C statement to WRITE to an effective address."""
@@ -529,7 +539,7 @@ class M68KTranslator:
             addr_val = int(m.group(1), 16)
             return f'bus_write{size}(0x{addr_val:06X}, {value_expr});'
 
-        return f'/* UNHANDLED_WRITE: {op} = {value_expr} */'
+        raise ValueError(f'unsupported write operand: {op}')
 
     def _parse_disp(self, s):
         """Parse displacement value."""
@@ -621,7 +631,7 @@ class M68KTranslator:
         if m:
             return f'0x{int(m.group(1), 16):06X}'
 
-        return f'/* UNHANDLED_ADDR: {op} */ 0'
+        raise ValueError(f'unsupported effective address: {op}')
 
     # ================================================================
     # Instruction generators
@@ -717,7 +727,7 @@ class M68KTranslator:
                 stmts.append('}')
                 return ' '.join(stmts)
 
-            return f'/* TODO: movem store to {ea} */'
+            raise ValueError(f'unsupported MOVEM store address: {ea}')
 
         else:
             # Load: movem <ea>, <reglist>
@@ -768,7 +778,7 @@ class M68KTranslator:
                 stmts.append('}')
                 return ' '.join(stmts)
 
-            return f'/* TODO: movem load from {ea} */'
+            raise ValueError(f'unsupported MOVEM load address: {ea}')
 
     def _gen_clr(self, ops, size):
         if len(ops) != 1:
@@ -1113,10 +1123,12 @@ class M68KTranslator:
             return f'goto {label};'
         if target is not None:
             return f'{{ func_table_call(0x{target:06X}); return; }}'
-        return f'/* BRA unresolved */'
+        raise ValueError(f'unresolved BRA target: {ops[0]}')
 
     def _gen_bsr(self, ops, addr):
         target = self._parse_branch_target(ops[0])
+        if target is None:
+            raise ValueError(f'unresolved BSR target: {ops[0]}')
         label = self.labels.get(target, f'sub_{target:06X}')
         return f'func_table_jsr(0x{target:06X}, 0x{self._ret:06X}); /* {label} */'
 
@@ -1142,9 +1154,7 @@ class M68KTranslator:
                     f'default: {{ func_table_call({ea_addr}); return; }} }} /* switch via {ops[0]} */')
         # True indirect JMP through register/EA
         ea_addr = self._ea_addr(ops[0])
-        if 'UNHANDLED' not in ea_addr:
-            return f'{{ func_table_call({ea_addr}); return; }} /* JMP indirect via {ops[0]} */'
-        return f'/* JMP indirect: {ops[0]} — TODO */'
+        return f'{{ func_table_call({ea_addr}); return; }} /* JMP indirect via {ops[0]} */'
 
     def _gen_jsr(self, ops, addr):
         target = self._parse_branch_target(ops[0])
@@ -1153,9 +1163,7 @@ class M68KTranslator:
             return f'func_table_jsr(0x{target:06X}, 0x{self._ret:06X}); /* {label} */'
         # True indirect JSR through register/EA: evaluate the EA before the push
         ea_addr = self._ea_addr(ops[0])
-        if 'UNHANDLED' not in ea_addr:
-            return f'{{ uint32_t _t = {ea_addr}; func_table_jsr(_t, 0x{self._ret:06X}); }} /* JSR indirect via {ops[0]} */'
-        return f'/* JSR indirect: {ops[0]} — TODO */'
+        return f'{{ uint32_t _t = {ea_addr}; func_table_jsr(_t, 0x{self._ret:06X}); }} /* JSR indirect via {ops[0]} */'
 
     def _gen_bcc(self, cc_macro, ops, addr):
         target = self._parse_branch_target(ops[0])
@@ -1164,7 +1172,7 @@ class M68KTranslator:
             return f'if ({cc_macro}) goto {label};'
         if target is not None:
             return f'if ({cc_macro}) {{ func_table_call(0x{target:06X}); return; }}'
-        return f'/* Bcc unresolved */'
+        raise ValueError(f'unresolved conditional branch target: {ops[0]}')
 
     def _gen_scc(self, cc_macro, ops):
         r = self._reg(ops[0])
@@ -1255,16 +1263,16 @@ class CodeGenerator:
         self.translator = translator
         self.output_dir = output_dir
         self.cross_func_targets = set()  # addresses used by func_table_call
-        # Clean old generated files before writing new ones
-        if os.path.exists(output_dir):
-            for f in os.listdir(output_dir):
-                if f.startswith('recomp_') and f.endswith('.c'):
-                    os.remove(os.path.join(output_dir, f))
-        os.makedirs(output_dir, exist_ok=True)
+        # Do not touch existing output until every instruction translates.
+        self.sources = {}
 
     def generate_all(self):
         """Generate all recompiled C files."""
         functions = sorted(self.analyzer.functions.values(), key=lambda f: f['start'])
+
+        if not functions:
+            raise GenerationError('analysis found no functions to translate')
+        self.sources.clear()
 
         # Split into chunks for manageable file sizes
         chunks = []
@@ -1304,9 +1312,7 @@ class CodeGenerator:
                 chunk_end = chunk[-1]['end']
                 chunk_name = f"recomp_{chunk_start:06X}_{chunk_end:06X}"
                 chunks.append((chunk_name, chunk))
-            for f_name in os.listdir(self.output_dir):
-                if f_name.startswith('recomp_') and f_name.endswith('.c'):
-                    os.remove(os.path.join(self.output_dir, f_name))
+            self.sources.clear()
             self.cross_func_targets.clear()
             all_func_names = []
             for chunk_name, chunk_funcs in chunks:
@@ -1315,8 +1321,21 @@ class CodeGenerator:
                     all_func_names.append(f['name'])
             print(f"    Now have {len(functions)} functions")
 
-        # Generate registration header
+        unresolved = self.cross_func_targets - {f['start'] for f in functions}
+        unresolved = {a for a in unresolved if 0x200 <= a < self.rom.size and not (a & 1)}
+        if unresolved:
+            targets = ', '.join(f'${a:06X}' for a in sorted(unresolved))
+            raise GenerationError(f'unregistered ROM targets after function discovery: {targets}')
+
+        # Generate registration header, then publish only complete output.
         self._generate_registration(functions)
+        os.makedirs(self.output_dir, exist_ok=True)
+        for name in os.listdir(self.output_dir):
+            if name.startswith('recomp_') and name.endswith('.c') and name not in self.sources:
+                os.remove(os.path.join(self.output_dir, name))
+        for name, source in self.sources.items():
+            with open(os.path.join(self.output_dir, name), 'w') as output:
+                output.write(source)
 
         # Skip main.c generation — hand-written src/main.c is used instead
         # self._generate_main(functions)
@@ -1349,9 +1368,7 @@ class CodeGenerator:
             lines.extend(self._generate_function(func, next_func, region))
             lines.append('')
 
-        path = os.path.join(self.output_dir, f'{chunk_name}.c')
-        with open(path, 'w') as f:
-            f.write('\n'.join(lines))
+        self.sources[f'{chunk_name}.c'] = '\n'.join(lines)
 
     @staticmethod
     def _fallthrough_regions(functions):
@@ -1405,9 +1422,7 @@ class CodeGenerator:
         lines.append(f'void {name}(void) {{')
 
         if not insn_addrs:
-            lines.append(f'    /* empty function */')
-            lines.append(f'}}')
-            return lines
+            raise GenerationError(f'empty function {name} at ${start:06X}')
 
         # Every function start is a potential goto target within the region
         for g in region:
@@ -1417,7 +1432,7 @@ class CodeGenerator:
 
         for addr in insn_addrs:
             if addr not in self.analyzer.instructions:
-                continue
+                raise GenerationError(f'missing instruction ${addr:06X} in function {name}')
             mnemonic, op_str, size, raw = self.analyzer.instructions[addr]
             c_lines = self.translator.translate_instruction(addr, mnemonic, op_str, raw, reg_start, reg_end)
             lines.extend(c_lines)
@@ -1479,7 +1494,7 @@ class CodeGenerator:
         # Also track all func_table_call targets already in the code
         # (from translator's _gen_bsr, _gen_bcc, etc.)
         for line in fixed_lines:
-            for m in re.finditer(r'func_table_(?:call|tail)\(0x([0-9A-Fa-f]+)\)', line):
+            for m in re.finditer(r'func_table_(?:call|tail|jsr)\(0x([0-9A-Fa-f]+)[,)]', line):
                 self.cross_func_targets.add(int(m.group(1), 16))
 
         return fixed_lines
@@ -1519,9 +1534,7 @@ class CodeGenerator:
         lines.append('')
         lines.append('#endif /* RECOMP_FUNCS_H */')
 
-        path = os.path.join(self.output_dir, 'recomp_funcs.h')
-        with open(path, 'w') as f:
-            f.write('\n'.join(lines))
+        self.sources['recomp_funcs.h'] = '\n'.join(lines)
 
 
 def main():
@@ -1590,4 +1603,8 @@ def main():
 
 
 if __name__ == '__main__':
-    main()
+    try:
+        main()
+    except GenerationError as error:
+        print(f'genrecomp: generation failed: {error}', file=sys.stderr)
+        sys.exit(1)

@@ -15,6 +15,11 @@
 /* All recompiled functions: no args, no return, use globals */
 typedef void (*gen_func_t)(void);
 
+/* Invalid registration, dispatch misses, unresolved RTS continuations and
+ * call-depth exhaustion print target/register/stack diagnostics and terminate
+ * with EXIT_FAILURE. Call functions retain bool for source compatibility;
+ * they return true on success, never false on a dispatch failure.
+ * lookup() remains a nonfatal probe and returns NULL for an unknown address. */
 void        func_table_init(void);
 void        func_table_register(uint32_t m68k_addr, gen_func_t func);
 gen_func_t  func_table_lookup(uint32_t m68k_addr);

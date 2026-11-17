@@ -21,8 +21,8 @@ The local build fix removes `SDL2::SDL2main` from targets whose sources define o
 ## What actually passed
 
 1. All native targets built.
-2. CTest: 2/2 passed, including the upstream runtime check and the local independent ASL oracle (9,659,548 arithmetic/CCR comparisons). This is not a full CPU conformance suite. In particular, RTS helper functions are defined in `tests/test_runtime.c` but not called by its `main()`.
-3. Python synthetic analyser self-check passed.
+2. CTest: 12/12 passed, including the upstream runtime check, the independent ASL oracle (9,659,548 comparisons), isolated dispatch/RTS success paths and nine fatal-dispatch subprocess tests. This is not a full CPU conformance suite. The old RTS helpers in `tests/test_runtime.c` remain uncalled; the new isolated dispatcher test exercises those continuation scenarios.
+3. Python synthetic analyser self-check passed in the earlier evaluation. The fail-fast change additionally passes six generator tests, including unsupported forms, contextual diagnostics, CLI failure, preservation of previous output and unresolved static calls.
 4. The **interpreter-backed reference runner** completed 120 headless frames of our original `Framework/build/hello.bin`.
 5. The generator produced 16 C functions for that ROM, with no TODO markers. The generated C compiled. Function count includes heuristic discoveries and is not a claim that every inferred function is genuine code.
 6. `tools/evaluation/framework_main.c` ran that generated C through the dispatcher for 120 frames, **without running the 68000 interpreter**. It is a fixture-specific host, not a finished generic title launcher. The Framework frame counter advanced (117 at the 120th presentation).
@@ -39,6 +39,7 @@ All commands below run from the workspace root. Keep generated code and snapshot
 export PATH="/c/msys64/ucrt64/bin:$PATH"  # invoking shell only
 export PYTHONPATH="$(pwd -W)/MegaDrive/Altered_Beast/tools/python"
 python MegaDrive/genrecomp/tools/recompiler/test_analyze.py
+python MegaDrive/genrecomp/tools/recompiler/test_generate.py
 python MegaDrive/genrecomp/tools/recompiler/generate.py \
     MegaDrive/Framework/build/hello.bin -o MegaDrive/genrecomp/build/hello-recomp
 
@@ -64,16 +65,18 @@ Dump files contain work RAM (65536 bytes), VDP registers (32), CRAM (128), VSRAM
 **A useful, functioning starting point, not a universal converter.** The main CPU logic becomes C; GPGX still emulates the hardware and Z80. The runtime does not provide a 68000 interpreter fallback for missing translated functions.
 
 Important limitations found in source/docs:
-- Unsupported instructions/addressing forms can become TODO comments instead of failing generation. Absence of TODOs does not prove correct translation. Add a fail-closed generation mode and semantic tests before trusting a game port.
+- Unsupported instructions/addressing forms now fail generation with address/opcode diagnostics, before modifying existing output. Empty/missing instruction records and unresolved static ROM targets also fail. This detects unsupported code, not mistranslation of supposedly supported code: semantic coverage is still required.
 - Indirect branches and dispatch tables still need title-specific seeds/configuration. RAM-resident code needs special handling; Altered Beast's DMA routines run at `$FFF200`/`$FFF214` after copying from ROM, so it is not a zero-configuration target.
 - Timing is estimated from bus accesses, not actual instruction execution. DMA completes instantly, frames render at their end, and level-4 H-interrupts are not generated. Raster-sensitive behaviour needs work.
-- The function table holds 4096 entries. A full table or missing function is logged rather than treated as an unconditional fatal error; a game must not silently continue past missing code during validation.
+- The function table holds 4096 entries. A full table, null registration, missing dispatch target, unresolved rewritten RTS continuation or exhausted shadow stack now terminates with target/register/call-stack diagnostics. The former task-switch RTS fallback is intentionally removed; affected titles need proper continuation entries.
 - The 68000 macro layer is not comprehensively verified. For example, division-by-zero does not raise the real exception. ASL's previously observed overflow defect has been fixed and tested only within the documented pilot's scope.
 - The reference runner is a good baseline but shares GPGX with the runtime. Keep BlastEm as an independent check.
 - The minimal example is a lifecycle sketch, not a ready-made per-title host. Use the working title projects and `docs/recomp-runtime.md` when adding a real game.
 
 A subsequent SingleStepTests pilot confirmed an ASL V-flag defect: 1727 of 1890 selected word cases failed when ASL was translated as LSL. The arithmetic fix passes 2500 byte, 1890 word-register and 2500 long vectors, plus 233 ADD.w controls. A deeper review additionally fixed ASL memory effective-address side effects/sign extension and Capstone's misdecoding of some 68000 indexed extensions. All 331 ordinary memory cases now pass, comparing registers, CCR, effective addresses and the written word. The 279 address-error cases remain explicitly untested; PC/prefetch and cycle behaviour are not verified. See `../../Tools/megadrive-toolkit/68K-VALIDATION.md` for the runners, independent oracle and negative control. A fresh Hello regeneration/recompile retained the same VDP-state match and six RAM-byte differences.
 
-Best next work: turn the Framework probe into a repeatable differential test, add fail-fast diagnostics and CPU/control-flow fixtures, then make a per-title configuration for a selected game. Do not replace the hardware backend with Tilengine or rewrite into C# before establishing a working C recompilation.
+The fail-fast change was build/tested once, then Hello was freshly regenerated/compiled and completed a 120-frame smoke run (counter 117). No reference/state comparison was repeated for that change.
+
+Best next work: expand CPU/control-flow vector coverage, turn the Framework probe into a repeatable differential test, then make a per-title configuration for a selected game. Do not replace the hardware backend with Tilengine or rewrite into C# before establishing a working C recompilation.
 
 The toolkit is MIT, but its GPGX dependency restricts commercial use. Original game rights remain separate. See `NOTICE` and the dependency licences before redistribution.

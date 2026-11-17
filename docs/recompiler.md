@@ -77,9 +77,17 @@ comparison against `'bra'` or `'lea'` silently never matching.
   with the address register in its own list stores its initial value
   (`-(An)`) and ignores the loaded one (`(An)+`); `.b`/`.w` ALU operations keep
   the register's upper bits; ABCD/SBCD/NBCD have macros in `m68k.h`.
-- **Not translated:** data that descent decodes as code (`dc.w`, usually
-  unreachable). Each is emitted as a `/* TODO $addr: ... */` comment; count
-  them with `grep -c TODO src/recomp/*.c`.
+- **Fail closed:** unsupported instructions/addressing forms, unresolved branch
+  operands, empty functions and missing instruction records stop generation with
+  exit status 1. Diagnostics include the instruction address, mnemonic/operands
+  and raw bytes. Data decoded as code (`dc.w`) is rejected too: fix the analysis
+  or `code_ranges`, rather than silently omitting it. Unresolved static ROM call
+  targets after the discovery limit also fail generation.
+- **Output safety:** sources are held until translation succeeds, so translation
+  failures do not delete or overwrite existing output or leave partial new chunks.
+  Build scripts must honour the exit status; previous output can remain after a
+  failed generation. Successful generation replaces only generated sources/header.
+  This does not make publication transactional against filesystem/I/O errors.
 
 ## Getting a new title to run
 
@@ -87,9 +95,10 @@ The loop that got General Chaos from black screen to battles:
 
 1. Generate with an empty config, build, and run headless beside the reference
    runner with the same `--press` script (`recomp-runtime.md`, Tooling).
-2. **Dispatch misses** (`func_table: no function at $0E053E ... call stack`)
-   are entry points the analyzer didn't find. Even ROM addresses become
-   `seeds`. If many come through one dispatcher, find its table and add an
+2. **Dispatch misses** (`genrecomp: fatal dispatch error: no function at $0E053E`)
+   terminate the process with exit status 1 and print CPU context/registers plus
+   the shadow call stack. They are entry points the analyzer didn't find.
+   Even ROM addresses become `seeds`. If many come through one dispatcher, find its table and add an
    `offset_tables` entry instead. Odd or huge addresses are fallout from an
    earlier error; fix that first.
 3. **`RTS to $000000`** means a return address was overwritten. Find the

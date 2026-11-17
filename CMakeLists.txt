@@ -175,6 +175,25 @@ add_executable(genrecomp_test_asl tests/test_asl.c)
 target_include_directories(genrecomp_test_asl PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
 add_test(NAME asl_arithmetic COMMAND genrecomp_test_asl)
 
+# Dispatcher success paths and fatal errors, without a hardware dependency.
+add_executable(genrecomp_test_dispatch tests/test_dispatch.c src/func_table.c)
+target_include_directories(genrecomp_test_dispatch PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+add_test(NAME dispatch COMMAND genrecomp_test_dispatch)
+function(add_dispatch_failure name expected)
+    add_test(NAME dispatch_${name} COMMAND ${CMAKE_COMMAND}
+        "-DPROGRAM=$<TARGET_FILE:genrecomp_test_dispatch>" "-DCASE=${name}"
+        "-DEXPECTED=${expected}" -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_dispatch_failure.cmake)
+endfunction()
+add_dispatch_failure(missing "no function at $DEAD00")
+add_dispatch_failure(nested "no function at $DEAD00")
+add_dispatch_failure(tail "no function at $DEAD00")
+add_dispatch_failure(zero "no function at $000000")
+add_dispatch_failure(null "null function registration at $001000")
+add_dispatch_failure(full "function table full")
+add_dispatch_failure(depth "call depth limit exceeded")
+add_dispatch_failure(rts "unresolved RTS continuation at $DEAD00")
+add_dispatch_failure(rts_zero_expected "unresolved RTS continuation at $DEAD00")
+
 # --- Reference runner (GPGX interpreter, ground truth for diffing) ---
 add_executable(genrecomp_ref tools/ref_runner/main.c)
 target_link_libraries(genrecomp_ref PRIVATE genrecomp)

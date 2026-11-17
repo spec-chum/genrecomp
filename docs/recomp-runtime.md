@@ -93,14 +93,26 @@ exactly as the hardware does. Two kinds of code depend on this:
   they differ it continues at the popped address, as a tail jump in the same
   C frame, rather than returning to the C caller. If the popped address
   isn't an entry point (a task switcher returning into another task's
-  saved PC, as Pigskin does) it falls back to a plain return and logs it:
-
-  ```
-  func_table: RTS to $0EF4AC (expected $0EB414, SP=$00FFFCF4) has no function; returning, call stack (4): ...
-  ```
+  saved PC, as Pigskin does), the local runtime now stops with
+  `unresolved RTS continuation` instead of inventing a plain C return. Such a
+  title needs an explicit translated continuation before it can run correctly.
 
   An RTS to `$000000` means the return address was overwritten: find the
   writer with `GENRECOMP_WATCH=<address>` (see the recompiler doc).
+
+## Fail-fast dispatch diagnostics
+
+Missing direct/nested/tail targets, null registrations, a full 4096-entry table,
+unresolved rewritten RTS continuations and the 512-frame call-depth limit print
+an error and terminate with `EXIT_FAILURE`. The diagnostic includes the target,
+context PC, SP, SR, D0-D7/A0-A7 and shadow call stack. The context PC is not an
+exact faulting-instruction PC: generated code does not maintain it per instruction.
+There is no permissive dispatch mode or interpreter fallback.
+
+`func_table_lookup()` remains a nonfatal probe. The call APIs keep their `bool`
+return type for source compatibility, but return true on success; a dispatch
+failure never returns to a caller that might ignore false. Address zero is a
+real tail target, not an empty-tail sentinel.
 
 ## Interrupts (`recomp_m68k_interrupt`, `genrecomp_vblank_irq`)
 
@@ -139,5 +151,7 @@ model is approximate), so align by content, not by frame number.
 `func_table_dump_stack()` prints the shadow call stack; called from the VBlank
 callback it shows where the game's main thread is blocked.
 
-`tests/test_runtime.c` checks the macro-width and tail-jump behaviour
+`tests/test_runtime.c` checks the macro-width and tail-jump behaviour.
+`tests/test_dispatch.c` checks isolated dispatch/RTS success paths; separate
+subprocess tests require exit status 1 and the expected fatal diagnostics
 (`ctest -C Release` from the build directory).
