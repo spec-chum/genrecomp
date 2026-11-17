@@ -751,7 +751,7 @@ class M68KTranslator:
                 for r in reglist:
                     reg_c = self._reg(r)
                     if r == f'a{n}':
-                        stmts.append(f'g_m68k.a[{n}] += {byte_size}; /* {r} itself: memory value discarded */')
+                        stmts.append(f'(void){read_fn}(g_m68k.a[{n}]); g_m68k.a[{n}] += {byte_size}; /* {r} itself: memory value discarded */')
                     elif size == 16:
                         stmts.append(f'{reg_c} = (uint32_t)(int32_t)(int16_t){read_fn}(g_m68k.a[{n}]); g_m68k.a[{n}] += {byte_size};')
                     else:
@@ -806,7 +806,8 @@ class M68KTranslator:
 
     def _gen_pea(self, ops):
         addr_expr = self._ea_addr(ops[0])
-        return f'g_m68k.a[7] -= 4; bus_write32(g_m68k.a[7], {addr_expr});'
+        # A7 may be the EA's base or index: evaluate it before pushing.
+        return f'{{ uint32_t _pea_address = {addr_expr}; g_m68k.a[7] -= 4; bus_write32(g_m68k.a[7], _pea_address); }}'
 
     def _gen_exg(self, ops):
         r1 = self._reg(ops[0])
@@ -869,10 +870,13 @@ class M68KTranslator:
         y, x = self._postinc(ops[0]), self._postinc(ops[1])
         if y is None or x is None:
             return None
-        n = size // 8
-        return (f'{{ uint{size}_t _s = bus_read{size}(g_m68k.a[{y}]); g_m68k.a[{y}] += {n}; '
-                f'uint{size}_t _d = bus_read{size}(g_m68k.a[{x}]); g_m68k.a[{x}] += {n}; '
-                f'M68K_CMP{size}(_d, _s); }}')
+        source_step = 2 if size == 8 and y == 7 else size // 8
+        destination_step = 2 if size == 8 and x == 7 else size // 8
+        # Source is read/updated before the destination, including An aliases.
+        # Avoid names used by the CMP macro's own local variables.
+        return (f'{{ uint{size}_t _compare_source = bus_read{size}(g_m68k.a[{y}]); g_m68k.a[{y}] += {source_step}; '
+                f'uint{size}_t _compare_destination = bus_read{size}(g_m68k.a[{x}]); g_m68k.a[{x}] += {destination_step}; '
+                f'M68K_CMP{size}(_compare_destination, _compare_source); }}')
 
     def _gen_movep(self, ops, size):
         """MOVEP: register <-> alternate bytes at d16(An), high byte first.
@@ -916,6 +920,17 @@ class M68KTranslator:
     def _gen_arith(self, op, ops, size):
         if len(ops) != 2:
             return None
+        if op in ('ADDX', 'SUBX'):
+            y, x = self._predec(ops[0]), self._predec(ops[1])
+            if y is not None and x is not None:
+                source_step = 2 if size == 8 and y == 7 else size // 8
+                destination_step = 2 if size == 8 and x == 7 else size // 8
+                # Complete the source access before decrementing the destination.
+                # Aliased An operands decrement twice; write only the second EA.
+                return (f'{{ g_m68k.a[{y}] -= {source_step}; uint{size}_t _extend_source = bus_read{size}(g_m68k.a[{y}]); '
+                        f'g_m68k.a[{x}] -= {destination_step}; uint32_t _ea = g_m68k.a[{x}]; '
+                        f'uint{size}_t _extend_destination = bus_read{size}(_ea); '
+                        f'M68K_{op}{size}(_extend_destination, _extend_source); bus_write{size}(_ea, _extend_destination); }}')
         src = self._ea_read(ops[0], size)
         dst_r = self._reg(ops[1])
         if dst_r:
@@ -952,10 +967,21 @@ class M68KTranslator:
             if ops[1].strip().lower().startswith('a'):
                 return f'{dst_r} += {imm};'
             return f'M68K_ADD{size}({dst_r}, {imm});'
-        # Memory destination
+        # Predecrement before capturing the EA; postincrement after reading.
+        # Both accesses must use the same saved RMW address.
         ea_addr = self._ea_addr(ops[1])
-        return (f'{{ uint32_t _ea = {ea_addr}; uint{size}_t _tmp = bus_read{size}(_ea); '
-                f'M68K_ADD{size}(_tmp, {imm}); bus_write{size}(_ea, _tmp); }}')
+        before = after_read = ''
+        register = self._postinc(ops[1])
+        if register is not None:
+            step = 2 if size == 8 and register == 7 else size // 8
+            after_read = f' g_m68k.a[{register}] += {step};'
+        else:
+            register = self._predec(ops[1])
+            if register is not None:
+                step = 2 if size == 8 and register == 7 else size // 8
+                before = f'g_m68k.a[{register}] -= {step}; '
+        return (f'{{ {before}uint32_t _ea = {ea_addr}; uint{size}_t _tmp = bus_read{size}(_ea);'
+                f'{after_read} M68K_ADD{size}(_tmp, {imm}); bus_write{size}(_ea, _tmp); }}')
 
     def _gen_subq(self, ops, size):
         imm = self._imm(ops[0])
@@ -966,10 +992,21 @@ class M68KTranslator:
             if ops[1].strip().lower().startswith('a'):
                 return f'{dst_r} -= {imm};'
             return f'M68K_SUB{size}({dst_r}, {imm});'
-        # Memory destination
+        # Predecrement before capturing the EA; postincrement after reading.
+        # Both accesses must use the same saved RMW address.
         ea_addr = self._ea_addr(ops[1])
-        return (f'{{ uint32_t _ea = {ea_addr}; uint{size}_t _tmp = bus_read{size}(_ea); '
-                f'M68K_SUB{size}(_tmp, {imm}); bus_write{size}(_ea, _tmp); }}')
+        before = after_read = ''
+        register = self._postinc(ops[1])
+        if register is not None:
+            step = 2 if size == 8 and register == 7 else size // 8
+            after_read = f' g_m68k.a[{register}] += {step};'
+        else:
+            register = self._predec(ops[1])
+            if register is not None:
+                step = 2 if size == 8 and register == 7 else size // 8
+                before = f'g_m68k.a[{register}] -= {step}; '
+        return (f'{{ {before}uint32_t _ea = {ea_addr}; uint{size}_t _tmp = bus_read{size}(_ea);'
+                f'{after_read} M68K_SUB{size}(_tmp, {imm}); bus_write{size}(_ea, _tmp); }}')
 
     def _gen_cmp(self, ops, size):
         src = self._ea_read(ops[0], size)
@@ -1118,10 +1155,18 @@ class M68KTranslator:
             return (f'{{ uint32_t _ea = {ea_addr}; uint{size}_t _tmp = bus_read{size}(_ea); '
                     f'M68K_{op}{size}(_tmp, {cnt}); bus_write{size}(_ea, _tmp); }}')
         elif len(ops) == 1:
-            # Memory shift by 1 (e.g. LSL.W (An))
+            # Memory shifts/rotates are one-bit word RMW operations.
+            # Capture the address after predecrement, before postincrement.
             ea_addr = self._ea_addr(ops[0])
-            return (f'{{ uint32_t _ea = {ea_addr}; uint16_t _tmp = bus_read16(_ea); '
-                    f'M68K_{op}16(_tmp, 1); bus_write16(_ea, _tmp); }}')
+            before = after_read = ''
+            register = self._predec(ops[0])
+            if register is not None:
+                before = f'g_m68k.a[{register}] -= 2; '
+            register = self._postinc(ops[0])
+            if register is not None:
+                after_read = f' g_m68k.a[{register}] += 2;'
+            return (f'{{ {before}uint32_t _ea = {ea_addr}; uint16_t _tmp = bus_read16(_ea);'
+                    f'{after_read} M68K_{op}16(_tmp, 1); bus_write16(_ea, _tmp); }}')
         return None
 
     def _is_local_target(self, target):
