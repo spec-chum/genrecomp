@@ -175,6 +175,11 @@ add_executable(genrecomp_test_asl tests/test_asl.c)
 target_include_directories(genrecomp_test_asl PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
 add_test(NAME asl_arithmetic COMMAND genrecomp_test_asl)
 
+# Standalone shift/rotate result and CCR oracle (also runnable with UBSan).
+add_executable(genrecomp_test_shifts tests/test_shifts.c)
+target_include_directories(genrecomp_test_shifts PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+add_test(NAME shift_rotate_arithmetic COMMAND genrecomp_test_shifts)
+
 # Directed arithmetic regressions supplement the external instruction vectors.
 add_executable(genrecomp_test_cpu_arithmetic tests/test_cpu_arithmetic.c)
 target_include_directories(genrecomp_test_cpu_arithmetic PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)

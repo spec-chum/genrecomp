@@ -634,7 +634,7 @@ static inline void m68k_update_nz32(uint32_t val) {
         g_m68k.flag_C = false; \
     } else if (_cnt <= 16) { \
         g_m68k.flag_C = g_m68k.flag_X = ((_d >> (16 - _cnt)) & 1) != 0; \
-        _d <<= _cnt; \
+        _d = (uint16_t)((uint32_t)_d << _cnt); \
     } else { \
         g_m68k.flag_C = g_m68k.flag_X = false; \
         _d = 0; \
@@ -751,16 +751,17 @@ static inline uint32_t m68k_asl(uint32_t value, unsigned count, unsigned width) 
     (dst) = _d; \
 } while(0)
 
-/* --- ASR (Arithmetic Shift Right — preserves sign) --- */
+/* --- ASR (Arithmetic Shift Right, unsigned shifts with explicit sign fill) --- */
 #define M68K_ASR8(dst, count) do { \
     uint8_t _cnt = (uint8_t)((count) & 63); \
-    int8_t _d = (int8_t)(uint8_t)(dst); \
+    uint8_t _d = (uint8_t)(dst); \
     if (_cnt == 0) { \
         g_m68k.flag_C = false; \
     } else { \
         uint8_t _sc = (_cnt > 8) ? 8 : _cnt; \
+        bool _negative = (_d & 0x80u) != 0; \
         g_m68k.flag_C = g_m68k.flag_X = ((_d >> (_sc - 1)) & 1) != 0; \
-        _d >>= _sc; \
+        _d = (uint8_t)(((uint32_t)_d >> _sc) | (_negative ? (UINT32_C(0xFF) << (8 - _sc)) : 0)); \
     } \
     g_m68k.flag_V = false; \
     m68k_update_nz8((uint8_t)_d); \
@@ -769,13 +770,14 @@ static inline uint32_t m68k_asl(uint32_t value, unsigned count, unsigned width) 
 
 #define M68K_ASR16(dst, count) do { \
     uint8_t _cnt = (uint8_t)((count) & 63); \
-    int16_t _d = (int16_t)(uint16_t)(dst); \
+    uint16_t _d = (uint16_t)(dst); \
     if (_cnt == 0) { \
         g_m68k.flag_C = false; \
     } else { \
         uint8_t _sc = (_cnt > 16) ? 16 : _cnt; \
+        bool _negative = (_d & 0x8000u) != 0; \
         g_m68k.flag_C = g_m68k.flag_X = ((_d >> (_sc - 1)) & 1) != 0; \
-        _d >>= _sc; \
+        _d = (uint16_t)(((uint32_t)_d >> _sc) | (_negative ? (UINT32_C(0xFFFF) << (16 - _sc)) : 0)); \
     } \
     g_m68k.flag_V = false; \
     m68k_update_nz16((uint16_t)_d); \
@@ -784,13 +786,15 @@ static inline uint32_t m68k_asl(uint32_t value, unsigned count, unsigned width) 
 
 #define M68K_ASR32(dst, count) do { \
     uint8_t _cnt = (uint8_t)((count) & 63); \
-    int32_t _d = (int32_t)(uint32_t)(dst); \
+    uint32_t _d = (uint32_t)(dst); \
     if (_cnt == 0) { \
         g_m68k.flag_C = false; \
     } else { \
         uint8_t _sc = (_cnt > 32) ? 32 : _cnt; \
+        bool _negative = (_d & UINT32_C(0x80000000)) != 0; \
         g_m68k.flag_C = g_m68k.flag_X = ((_d >> (_sc - 1)) & 1) != 0; \
-        _d = (_sc == 32) ? (_d >> 31) : (_d >> _sc); \
+        _d = (_sc == 32) ? (_negative ? UINT32_MAX : 0) \
+                         : ((_d >> _sc) | (_negative ? (UINT32_MAX << (32 - _sc)) : 0)); \
     } \
     g_m68k.flag_V = false; \
     m68k_update_nz32((uint32_t)_d); \
@@ -802,7 +806,7 @@ static inline uint32_t m68k_asl(uint32_t value, unsigned count, unsigned width) 
     uint8_t _cnt = (uint8_t)((count) & 63) % 8; \
     uint8_t _d = (uint8_t)(dst); \
     if ((count) & 63) { \
-        _d = (_d << _cnt) | (_d >> (8 - _cnt)); \
+        if (_cnt) _d = ((uint32_t)_d << _cnt) | ((uint32_t)_d >> (8 - _cnt)); \
         g_m68k.flag_C = (_d & 1) != 0; \
     } else { \
         g_m68k.flag_C = false; \
@@ -816,7 +820,7 @@ static inline uint32_t m68k_asl(uint32_t value, unsigned count, unsigned width) 
     uint8_t _cnt = (uint8_t)((count) & 63) % 16; \
     uint16_t _d = (uint16_t)(dst); \
     if ((count) & 63) { \
-        _d = (_d << _cnt) | (_d >> (16 - _cnt)); \
+        if (_cnt) _d = ((uint32_t)_d << _cnt) | ((uint32_t)_d >> (16 - _cnt)); \
         g_m68k.flag_C = (_d & 1) != 0; \
     } else { \
         g_m68k.flag_C = false; \
@@ -830,7 +834,7 @@ static inline uint32_t m68k_asl(uint32_t value, unsigned count, unsigned width) 
     uint8_t _cnt = (uint8_t)((count) & 63) % 32; \
     uint32_t _d = (uint32_t)(dst); \
     if ((count) & 63) { \
-        _d = (_d << _cnt) | (_d >> (32 - _cnt)); \
+        if (_cnt) _d = (_d << _cnt) | (_d >> (32 - _cnt)); \
         g_m68k.flag_C = (_d & 1) != 0; \
     } else { \
         g_m68k.flag_C = false; \
@@ -845,7 +849,7 @@ static inline uint32_t m68k_asl(uint32_t value, unsigned count, unsigned width) 
     uint8_t _cnt = (uint8_t)((count) & 63) % 8; \
     uint8_t _d = (uint8_t)(dst); \
     if ((count) & 63) { \
-        _d = (_d >> _cnt) | (_d << (8 - _cnt)); \
+        if (_cnt) _d = ((uint32_t)_d >> _cnt) | ((uint32_t)_d << (8 - _cnt)); \
         g_m68k.flag_C = (_d & 0x80) != 0; \
     } else { \
         g_m68k.flag_C = false; \
@@ -859,7 +863,7 @@ static inline uint32_t m68k_asl(uint32_t value, unsigned count, unsigned width) 
     uint8_t _cnt = (uint8_t)((count) & 63) % 16; \
     uint16_t _d = (uint16_t)(dst); \
     if ((count) & 63) { \
-        _d = (_d >> _cnt) | (_d << (16 - _cnt)); \
+        if (_cnt) _d = ((uint32_t)_d >> _cnt) | ((uint32_t)_d << (16 - _cnt)); \
         g_m68k.flag_C = (_d & 0x8000) != 0; \
     } else { \
         g_m68k.flag_C = false; \
@@ -873,7 +877,7 @@ static inline uint32_t m68k_asl(uint32_t value, unsigned count, unsigned width) 
     uint8_t _cnt = (uint8_t)((count) & 63) % 32; \
     uint32_t _d = (uint32_t)(dst); \
     if ((count) & 63) { \
-        _d = (_d >> _cnt) | (_d << (32 - _cnt)); \
+        if (_cnt) _d = (_d >> _cnt) | (_d << (32 - _cnt)); \
         g_m68k.flag_C = (_d & 0x80000000u) != 0; \
     } else { \
         g_m68k.flag_C = false; \
@@ -883,7 +887,8 @@ static inline uint32_t m68k_asl(uint32_t value, unsigned count, unsigned width) 
     (dst) = _d; \
 } while(0)
 
-/* --- ROXL (Rotate Left through eXtend) --- */
+/* --- ROXL (Rotate Left through eXtend) ---
+ * C always equals the final X, including zero counts and whole width+1 cycles. */
 #define M68K_ROXL8(dst, count) do { \
     uint8_t _cnt = (uint8_t)((count) & 63) % 9; \
     uint8_t _d = (uint8_t)(dst); \
@@ -892,7 +897,7 @@ static inline uint32_t m68k_asl(uint32_t value, unsigned count, unsigned width) 
         g_m68k.flag_X = g_m68k.flag_C = (_d & 0x80) != 0; \
         _d = (_d << 1) | (_old_x ? 1u : 0u); \
     } \
-    if (!((count) & 63)) g_m68k.flag_C = g_m68k.flag_X; \
+    g_m68k.flag_C = g_m68k.flag_X; \
     g_m68k.flag_V = false; \
     m68k_update_nz8(_d); \
     (dst) = ((dst) & ~0xFFu) | (uint8_t)(_d); \
@@ -906,7 +911,7 @@ static inline uint32_t m68k_asl(uint32_t value, unsigned count, unsigned width) 
         g_m68k.flag_X = g_m68k.flag_C = (_d & 0x8000) != 0; \
         _d = (_d << 1) | (_old_x ? 1u : 0u); \
     } \
-    if (!((count) & 63)) g_m68k.flag_C = g_m68k.flag_X; \
+    g_m68k.flag_C = g_m68k.flag_X; \
     g_m68k.flag_V = false; \
     m68k_update_nz16(_d); \
     (dst) = ((dst) & ~0xFFFFu) | (uint16_t)(_d); \
@@ -920,7 +925,7 @@ static inline uint32_t m68k_asl(uint32_t value, unsigned count, unsigned width) 
         g_m68k.flag_X = g_m68k.flag_C = (_d & 0x80000000u) != 0; \
         _d = (_d << 1) | (_old_x ? 1u : 0u); \
     } \
-    if (!((count) & 63)) g_m68k.flag_C = g_m68k.flag_X; \
+    g_m68k.flag_C = g_m68k.flag_X; \
     g_m68k.flag_V = false; \
     m68k_update_nz32(_d); \
     (dst) = _d; \
@@ -935,7 +940,7 @@ static inline uint32_t m68k_asl(uint32_t value, unsigned count, unsigned width) 
         g_m68k.flag_X = g_m68k.flag_C = (_d & 1) != 0; \
         _d = (_d >> 1) | (_old_x ? 0x80u : 0u); \
     } \
-    if (!((count) & 63)) g_m68k.flag_C = g_m68k.flag_X; \
+    g_m68k.flag_C = g_m68k.flag_X; \
     g_m68k.flag_V = false; \
     m68k_update_nz8(_d); \
     (dst) = ((dst) & ~0xFFu) | (uint8_t)(_d); \
@@ -949,7 +954,7 @@ static inline uint32_t m68k_asl(uint32_t value, unsigned count, unsigned width) 
         g_m68k.flag_X = g_m68k.flag_C = (_d & 1) != 0; \
         _d = (_d >> 1) | (_old_x ? 0x8000u : 0u); \
     } \
-    if (!((count) & 63)) g_m68k.flag_C = g_m68k.flag_X; \
+    g_m68k.flag_C = g_m68k.flag_X; \
     g_m68k.flag_V = false; \
     m68k_update_nz16(_d); \
     (dst) = ((dst) & ~0xFFFFu) | (uint16_t)(_d); \
@@ -963,7 +968,7 @@ static inline uint32_t m68k_asl(uint32_t value, unsigned count, unsigned width) 
         g_m68k.flag_X = g_m68k.flag_C = (_d & 1) != 0; \
         _d = (_d >> 1) | (_old_x ? 0x80000000u : 0u); \
     } \
-    if (!((count) & 63)) g_m68k.flag_C = g_m68k.flag_X; \
+    g_m68k.flag_C = g_m68k.flag_X; \
     g_m68k.flag_V = false; \
     m68k_update_nz32(_d); \
     (dst) = _d; \

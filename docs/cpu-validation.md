@@ -31,6 +31,30 @@ and `INT32_MIN / -1`, which must set guest overflow rather than invoke C UB.
 The generator tests cover unsupported-code diagnostics, output preservation,
 absolute-short sign extension, BCD temporaries/A7 and indexed instruction sizes.
 
+The standalone shift/rotate oracle adds **1,060,420 result/CCR checks** for
+LSL/LSR/ASR/ROL/ROR/ROXL/ROXR at byte, word and long widths. It covers all byte
+values, bit/sign boundaries, deterministic random word/long values, counts 0-63,
+count-mask wrap, count/destination aliases, preserved upper register bits and
+one-bit word temporaries. Initial C and X include opposite states, exposing stale
+carry on whole extend-rotation cycles. Expected rotates use a 64-bit packed ring;
+expected ASR uses floor division rather than signed right shifts. ASL retains its
+separate closed-form oracle above.
+
+A standalone sanitised build on GCC/Clang can check C undefined behaviour without
+building the hardware backend (from the repository root):
+
+```bash
+mkdir -p build
+cc -std=c17 -O1 -g -fsanitize=undefined -fno-sanitize-recover=all \
+    -Iinclude tests/test_shifts.c -o build/test-shifts-ubsan
+build/test-shifts-ubsan
+```
+
+If GCC's UBSan runtime is unavailable, replace `-fno-sanitize-recover=all` with
+`-fsanitize-undefined-trap-on-error`. This needs no sanitizer runtime, but failures
+produce a CPU trap instead of a diagnostic. Neither oracle establishes exception,
+instruction timing or full-machine correctness.
+
 ## External instruction vectors
 
 The optional runners use [SingleStepTests/m68000](https://github.com/SingleStepTests/m68000),
