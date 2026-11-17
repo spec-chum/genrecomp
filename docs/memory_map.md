@@ -2,7 +2,19 @@
 
 ## Address Space
 
-The Motorola 68000 in the Genesis has a 24-bit address bus (16MB addressable).
+The Motorola 68000 in the Genesis has a 24-bit address bus (16MB addressable),
+not 24-bit address registers. An, A7, saved stack banks and effective-address
+arithmetic remain 32-bit. Only A23-A0 select memory or a translated entry.
+For example, absolute `$8000.w` sign-extends to `$FFFF8000` before selecting
+physical `$FF8000`; `$8000.l` selects `$008000`. LEA/PEA retain the full effective
+address rather than storing its bus-masked value.
+
+`bus_read/write8/16` select the low 24 bits of each access. Longs are two word
+beats: a long at `$FFFFFE` accesses `$FFFFFE` then `$000000`, including when the
+original effective address is `$FFFFFFFE`. This does not implement odd-word
+address-error exceptions. Dispatcher keys use the same 24-bit selection without
+rounding off bit 0. Architectural PC tracking through aliased entry points is
+still incomplete; see `recomp-runtime.md`.
 
 | Address Range       | Size  | Description                          |
 |---------------------|-------|--------------------------------------|

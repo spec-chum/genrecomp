@@ -29,7 +29,10 @@
 #include <stdint.h>
 #include <stdbool.h>
 
-/* Flat 24-bit address space reads/writes (big-endian, like real hardware) */
+/* Accept full 32-bit effective addresses; each byte/word bus beat selects
+ * only A23-A0. Longs are two word beats and wrap at the 24-bit boundary.
+ * This does not truncate address registers or implement alignment faults.
+ * Values are big-endian, like real hardware. */
 uint8_t  bus_read8(uint32_t addr);
 uint16_t bus_read16(uint32_t addr);
 uint32_t bus_read32(uint32_t addr);

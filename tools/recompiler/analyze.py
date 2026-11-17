@@ -22,6 +22,41 @@ import os
 from collections import defaultdict
 from capstone import Cs, CS_ARCH_M68K, CS_MODE_M68K_000
 
+def decode_control_target(code, addr):
+    """Physical 68000 branch/call target, or None for an indirect/invalid EA.
+
+    Decode the actual instruction, not Capstone's operand union: its ``imm``
+    field also exists for register/indexed operands and is not a static target.
+    Absolute-short operands sign-extend before the external 24-bit selection.
+    """
+    if len(code) < 2:
+        return None
+    opcode = int.from_bytes(code[:2], 'big')
+    if opcode & 0xF000 == 0x6000:  # BRA/BSR/Bcc: base is the opcode PC + 2.
+        displacement = int.from_bytes(code[1:2], 'big', signed=True)
+        if displacement == 0:
+            if len(code) < 4:
+                return None
+            displacement = int.from_bytes(code[2:4], 'big', signed=True)
+        return (addr + 2 + displacement) & 0xFFFFFF
+    if opcode & 0xF0F8 == 0x50C8:  # DBcc
+        if len(code) < 4:
+            return None
+        return (addr + 2 + int.from_bytes(code[2:4], 'big', signed=True)) & 0xFFFFFF
+    if opcode & 0xFFC0 not in (0x4E80, 0x4EC0):  # JSR/JMP
+        return None
+    mode, register = (opcode >> 3) & 7, opcode & 7
+    if mode != 7:
+        return None
+    if register == 0 and len(code) >= 4:
+        return int.from_bytes(code[2:4], 'big', signed=True) & 0xFFFFFF
+    if register == 1 and len(code) >= 6:
+        return int.from_bytes(code[2:6], 'big') & 0xFFFFFF
+    if register == 2 and len(code) >= 4:
+        return (addr + 2 + int.from_bytes(code[2:4], 'big', signed=True)) & 0xFFFFFF
+    return None  # PC-relative indexing is computed, not a static target.
+
+
 # ============================================================
 # ROM parsing
 # ============================================================
@@ -58,7 +93,7 @@ class GenesisROM:
         }
         vector_names.update({32 + n: f'trap{n}' for n in range(16)})
         for idx, name in vector_names.items():
-            addr = struct.unpack('>I', self.data[idx*4:(idx+1)*4])[0]
+            addr = struct.unpack('>I', self.data[idx*4:(idx+1)*4])[0] & 0xFFFFFF
             if addr != 0 and addr < self.size:
                 self.vectors[name] = addr
 
@@ -163,7 +198,7 @@ class M68KAnalyzer:
     CODE_RANGES = [(0x200, 0x1000000)]
 
     def load_config(self, cfg):
-        self.EXPLICIT_SEEDS = {int(k, 16): v for k, v in cfg.get('seeds', {}).items()}
+        self.EXPLICIT_SEEDS = {int(k, 16) & 0xFFFFFF: v for k, v in cfg.get('seeds', {}).items()}
         # Dispatch tables the scans can't recognise: count entries of 'size'
         # bytes (2 or 4, signed) at 'table', each an offset from 'base'
         # (0 for absolute addresses). Every target becomes an entry point.
@@ -188,12 +223,14 @@ class M68KAnalyzer:
         $000330). So a guessed target must be an instruction start or lie in
         undecoded bytes.
         """
-        entry_points = {self.rom.initial_pc}
+        reset_target = self.rom.initial_pc & 0xFFFFFF
+        entry_points = {reset_target}
         for name, addr in self.rom.vectors.items():
             entry_points.add(addr)
             self.labels.setdefault(addr, f"vec_{name}")
-        self.labels[self.rom.initial_pc] = "entry_point"
+        self.labels[reset_target] = "entry_point"
         for addr, name in self.EXPLICIT_SEEDS.items():
+            addr &= 0xFFFFFF
             entry_points.add(addr)
             self.labels[addr] = name
         print(f"{len(entry_points)} entry points from vectors and seeds")
@@ -312,6 +349,8 @@ class M68KAnalyzer:
             j = i
             while j < rom.size - 3:
                 val = struct.unpack('>I', rom.data[j:j+4])[0]
+                # Guess only untagged ROM pointers; random data/VDP commands
+                # can have plausible low 24 bits. Explicit tables may alias.
                 if 0x200 <= val < rom.size and (val & 1) == 0:
                     addrs.append(val)
                     j += 4
@@ -347,6 +386,7 @@ class M68KAnalyzer:
                 try:
                     imm_str = op_str.split('#$')[1].split(',')[0].strip()
                     val = int(imm_str, 16)
+                    # An arbitrary immediate is not an authoritative pointer.
                     if 0x200 <= val < self.rom.size and not (val & 1):
                         targets.add(val)
                 except (ValueError, IndexError):
@@ -386,8 +426,15 @@ class M68KAnalyzer:
         Capstone resolves PC-relative operands to absolute ones ("$ff148(pc)").
         Register-based displacements ("$e(a3)") are not addresses.
         """
-        m = re.match(r'\s*\(?\$([0-9a-fA-F]+)\)?(?:\(pc\)|\.[lw])?\s*(?:,|$)', op_str)
-        return int(m.group(1), 16) & 0xFFFFFF if m else None
+        m = re.match(r'\s*\(?\$([0-9a-fA-F]+)\)?(?:\(pc\)|\.([lw]))?\s*(?:,|$)', op_str, re.I)
+        if not m:
+            return None
+        value = int(m.group(1), 16)
+        if m.group(2) and m.group(2).lower() == 'w':
+            value &= 0xFFFF
+            if value & 0x8000:
+                value -= 0x10000
+        return value & 0xFFFFFF
 
     def _disassemble_block(self, start_addr):
         """Disassemble a basic block. Returns list of (target, is_call)."""
@@ -500,57 +547,7 @@ class M68KAnalyzer:
         return cases or None
 
     def _extract_branch_target(self, insn, addr):
-        """Extract absolute target address from branch/call instruction."""
-        op_str = insn.op_str.strip()
-
-        # For DBcc: target is after the comma (e.g. "d1, $238")
-        if ',' in op_str and insn.mnemonic.lower().startswith('db'):
-            target_part = op_str.split(',', 1)[1].strip()
-            if target_part.startswith('$'):
-                try:
-                    return int(target_part[1:], 16) & 0xFFFFFF
-                except ValueError:
-                    pass
-            if target_part.startswith('0x'):
-                try:
-                    return int(target_part, 16) & 0xFFFFFF
-                except ValueError:
-                    pass
-
-        # PC-relative with no index ("$1826(pc)"): Capstone has already
-        # resolved it to the absolute target. With an index it is computed.
-        m = re.fullmatch(r'\$([0-9a-fA-F]+)\(pc\)', op_str.replace(' ', '').lower())
-        if m:
-            return int(m.group(1), 16) & 0xFFFFFF
-        if op_str.startswith('$'):
-            try:
-                return int(op_str[1:], 16) & 0xFFFFFF
-            except ValueError:
-                pass
-        if op_str.startswith('0x'):
-            try:
-                return int(op_str, 16) & 0xFFFFFF
-            except ValueError:
-                pass
-
-        # Absolute addressing modes: ($XXXX).l or ($XXXX).w
-        if '(' in op_str and '$' in op_str:
-            inner = op_str.replace('(', '').replace(')', '').replace('.l', '').replace('.w', '').strip()
-            if inner.startswith('$'):
-                try:
-                    return int(inner[1:], 16) & 0xFFFFFF
-                except ValueError:
-                    pass
-
-        if insn.operands:
-            op = insn.operands[0]
-            if hasattr(op, 'imm'):
-                return op.imm & 0xFFFFFF
-            if hasattr(op, 'mem') and hasattr(op.mem, 'disp'):
-                if op.mem.base == 0:
-                    return op.mem.disp & 0xFFFFFF
-
-        return None
+        return decode_control_target(bytes(insn.bytes), addr)
 
     def _build_functions(self, func_entries):
         """Build function objects from discovered entry points."""

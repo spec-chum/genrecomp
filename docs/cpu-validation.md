@@ -56,6 +56,29 @@ If GCC's UBSan runtime is unavailable, replace `-fno-sanitize-recover=all` with
 produce a CPU trap instead of a diagnostic. Neither oracle establishes exception,
 instruction timing or full-machine correctness.
 
+## 24-bit address-selection regressions
+
+`tests/test_dispatch.c` checks all 256 upper-byte aliases, registration
+replacement/capacity, direct/tail/JSR/RTS paths, aliased zero, bit-0 distinction,
+full-width A7 and pushed return words. Fatal aliased misses also run through the
+existing diagnostic/exit-status subprocess checker.
+
+`tests/test_bus_address.c` exercises the production bus/GPGX map with synthetic
+handlers and direct-base memory. It checks all upper-byte aliases for each
+8/16/32-bit API, callback addresses/values and `$FFFFFE -> $000000` long-word
+wrap, including 32-bit overflow from `$FFFFFFFE`. The test prevents scanline
+advancement and does not claim timing, alignment-fault or peripheral coverage.
+
+Generator tests independently check all 65,536 absolute-short words for both
+JSR and JMP, static versus indirect target decoding, authoritative aliased
+vectors/seeds/tables and rejection of arbitrary tagged data as heuristic code
+pointers. Compiled emitted C uses the production dispatcher, preserving high
+register/stack bits; LEA/PEA and indexed EA arithmetic also run under UBSan trap
+mode. A negative control before dispatcher integration failed at `$AB000300`.
+These are address-selection/translation regressions, not full logical-PC alias
+conformance: PC-relative constants and callee return-word generation still use
+physical translated PCs (see `recomp-runtime.md`).
+
 ## Status and stack banks
 
 `cpu_status` exhausts all 65,536 SR input words starting in both modes, and all

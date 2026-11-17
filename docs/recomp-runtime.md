@@ -93,6 +93,31 @@ does not overwrite saved SSP with USP. Generated RTE still returns to that C
 adapter; arbitrary guest exception returns, precise fault PCs, trace delivery
 and instruction-boundary exception timing remain incomplete.
 
+## 24-bit selection, 32-bit register values
+
+The 68000's external bus selects only A23-A0; address-register values and
+arithmetic are not globally truncated. The bus accepts full 32-bit effective
+addresses and masks each byte/word beat. Long accesses can therefore cross
+`$FFFFFF` into `$000000`. LEA/PEA, A7 and saved stack-bank values retain all
+32 bits. Absolute-short `$8000.w` is `$FFFF8000` internally, selecting `$FF8000`.
+
+Every dispatcher API uses a canonical low-24-bit key. Registering an upper-byte
+alias replaces the same entry instead of allocating another slot. Lookup,
+direct/indirect calls, tail jumps, expected returns and redirected RTS targets
+agree on this selection; zero and bit 0 are not discarded. JSR still writes the
+full 32-bit supplied return word and adjusts A7 in 32-bit arithmetic. Diagnostic
+targets/shadow-stack keys are canonical, but register dumps retain raw values.
+
+**PC limitation:** code is translated once at its physical ROM address. Entering
+it through `$AB000300` reaches the `$000300` translation, but does not propagate
+that logical PC alias into the callee's compiled PC-relative LEA/PEA constants
+or return words. `g_m68k.pc` is not maintained per instruction. GPGX retains a
+raw PC in its core; no full architectural-PC equivalence is claimed here.
+Preserving a supplied return word is not proof that every generated return word
+is architecturally correct under aliased execution. This needs explicit PC
+tracking, not masking all CPU registers. Odd-word faults, executable banking and
+exact prefetch/exception PCs also remain outside this change.
+
 ## Tail jumps (`src/func_table.c`, `func_table_tail`)
 
 68K code jumps between routines with `JMP`/`BRA` and loops through such chains

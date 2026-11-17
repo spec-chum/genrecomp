@@ -5,8 +5,11 @@
  * Recompiled function dispatch table.
  *
  * Register your recompiled C functions at their original M68K 24-bit
- * addresses, then call them by address. All functions use the global
- * CPU state (g_m68k) and bus_read/bus_write for memory access.
+ * addresses, then call them by address. All APIs use the low 24 bits as
+ * the entry key: upper-byte aliases share one registration, including zero.
+ * Bit 0 is preserved; this is not an odd-address exception implementation.
+ * CPU registers, A7 arithmetic and pushed return words stay full 32-bit.
+ * All functions use g_m68k and bus_read/bus_write for memory access.
  */
 
 #include <stdint.h>

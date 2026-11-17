@@ -11,7 +11,7 @@ from types import SimpleNamespace
 import unittest
 
 from generate import CodeGenerator, GenerationError, M68KTranslator, TranslationError
-from analyze import GenesisROM, M68KAnalyzer
+from analyze import GenesisROM, M68KAnalyzer, decode_control_target
 
 
 class GenerationTests(unittest.TestCase):
@@ -592,6 +592,188 @@ int main(void) {
         compile_result = subprocess.run([compiler, '-std=c17', '-O2', '-I', str(Path(__file__).resolve().parents[2] / 'include'),
                                          str(source), '-o', str(executable)], capture_output=True, text=True, timeout=60)
         self.assertEqual(compile_result.returncode, 0, compile_result.stdout + compile_result.stderr)
+        run = subprocess.run([str(executable)], capture_output=True, text=True, timeout=15)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+
+    def test_control_targets_decode_bytes_not_operand_union(self):
+        for raw, address, target in (
+            ('4eb87ffe', 0x200, 0x7FFE), ('4eb88000', 0x200, 0xFF8000),
+            ('4ef8fffe', 0x200, 0xFFFFFE), ('4eb9ab000300', 0x200, 0x300),
+            ('4ef9ffffffff', 0x200, 0xFFFFFF), ('4eba0010', 0x200, 0x212),
+            ('4efafffc', 0x200, 0x1FE), ('6102', 0xFFFFFE, 2),
+            ('6000fffc', 0, 0xFFFFFE), ('66fe', 0x200, 0x200),
+            ('60ff', 0x200, 0x201),  # -1 byte on 68000, NOT a 68020 long branch.
+            ('51c8fffc', 0x1000000, 0xFFFFFE),
+            ('4e90', 0x200, None), ('4ea80002', 0x200, None),
+            ('4eb00802', 0x200, None), ('4ebb0802', 0x200, None),
+            ('6000', 0x200, None), ('4eb9', 0x200, None),
+        ):
+            with self.subTest(raw=raw):
+                code = bytes.fromhex(raw)
+                self.assertEqual(decode_control_target(code, address), target)
+                # The union's imm field and formatted operand must be ignored.
+                insn = SimpleNamespace(bytes=code, op_str='$bad.w', mnemonic='jsr',
+                                       operands=[SimpleNamespace(imm=0xDEADBEEF)])
+                self.assertEqual(M68KAnalyzer._extract_branch_target(None, insn, address), target)
+        for word in range(65536):
+            expected = word if word < 32768 else 0xFF0000 | word
+            for opcode in (0x4EB8, 0x4EF8):
+                self.assertEqual(decode_control_target(struct.pack('>HH', opcode, word), 0x200), expected)
+
+    def test_analysis_masks_code_keys_without_truncating_reset_state(self):
+        data = bytearray(0x400)
+        struct.pack_into('>II', data, 0, 0xA5FFFE00, 0xAB000200)
+        struct.pack_into('>I', data, 30 * 4, 0xCD000220)
+        # JSR (A0), arbitrary immediate, RTS: neither invents a static target.
+        data[0x200:0x20A] = bytes.fromhex('4e90203cab0002604e75')
+        for address in (0x220, 0x230, 0x240, 0x242, 0x244, 0x250, 0x252, 0x254,
+                        0x260, 0x270, 0x272, 0x274):
+            data[address:address + 2] = bytes.fromhex('4e75')
+        struct.pack_into('>III', data, 0x280, 0x240, 0x242, 0x244)  # Untagged heuristic table.
+        struct.pack_into('>III', data, 0x2A0, 0xAB000250, 0xCD000252, 0xEF000254)  # Explicit table.
+        struct.pack_into('>III', data, 0x2C0, 0xAD000270, 0xBE000272, 0xCF000274)  # Not pointers.
+        path = self.root / 'aliased-code.bin'; path.write_bytes(data)
+        rom = GenesisROM(path)
+        analyzer = M68KAnalyzer(rom)
+        analyzer.load_config({'seeds': {'0xEF000230': 'seeded'}, 'offset_tables': [
+            {'table': '0x2a0', 'base': '0', 'size': 4, 'count': 3}]})
+        with contextlib.redirect_stdout(io.StringIO()):
+            analyzer.analyze()
+        self.assertEqual((rom.initial_sp, rom.initial_pc), (0xA5FFFE00, 0xAB000200))
+        self.assertEqual(rom.vectors['irq6_vblank'], 0x220)
+        self.assertEqual(analyzer.labels[0x200], 'entry_point')
+        self.assertEqual(analyzer.labels[0x230], 'seeded')
+        self.assertTrue({0x200, 0x220, 0x230, 0x240, 0x242, 0x244, 0x250, 0x252, 0x254}
+                        <= analyzer.instructions.keys())
+        self.assertTrue({0x260, 0x270, 0x272, 0x274}.isdisjoint(analyzer.instructions))
+        self.assertFalse(any(0x200 in sources for sources in analyzer.xrefs_to.values()))
+        self.assertTrue(all(address <= 0xFFFFFF for address in analyzer.labels))
+        self.assertEqual(analyzer._parse_absolute_addr('$8000.w, a0'), 0xFF8000)
+        self.assertEqual(analyzer._parse_absolute_addr('$ffff8000.w, a0'), 0xFF8000)
+        self.assertEqual(analyzer._parse_absolute_addr('$8000.l, a0'), 0x8000)
+
+    def test_emitted_control_addresses_use_production_dispatcher(self):
+        compiler = shutil.which('gcc') or shutil.which('clang')
+        if not compiler:
+            self.skipTest('compiled emitted-C check requires GCC or Clang')
+        from capstone import Cs, CS_ARCH_M68K, CS_MODE_M68K_000
+        decoder = Cs(CS_ARCH_M68K, CS_MODE_M68K_000)
+        # Target addresses here are independent ISA literals, not decoder output.
+        cases = [
+            ('4eb88000', 0x200, 0, 0, 0xFF8000, True),
+            ('4ef88000', 0x200, 0, 0, 0xFF8000, False),
+            ('4eb9ab000300', 0x200, 0, 0, 0x300, True),
+            ('4ef9ab000300', 0x200, 0, 0, 0x300, False),
+            ('4e90', 0x200, 0xAB000300, 0, 0x300, True),
+            ('4ed0', 0x200, 0xAB000300, 0, 0x300, False),
+            ('4ea8fffe', 0x200, 0xAB000302, 0, 0x300, True),
+            ('4eb00800', 0x200, 0x00FFFFFE, 4, 2, True),
+            ('4ebb0800', 0x200, 0, 0xAB000100, 0x302, True),
+            ('4ebb0800', 0x200, 0, 0x7FFFFFFE, 0x200, True),
+            ('4eba0010', 0x200, 0, 0, 0x212, True),
+            ('4efafffc', 0x200, 0, 0, 0x1FE, False),
+            ('6102', 0xA5000200, 0, 0, 0x204, True),
+            ('6002', 0x200, 0, 0, 0x204, False),
+            ('51c80002', 0x200, 0, 1, 0x204, False),
+        ]
+        functions, rows = [], []
+        for index, (raw, address, a0, d0, target, call) in enumerate(cases):
+            code = bytes.fromhex(raw)
+            insn = next(decoder.disasm(code, address, count=1))
+            translator = M68KTranslator(None, {})
+            body = '\n'.join(translator.translate_instruction(address, insn.mnemonic, insn.op_str,
+                                                               code, 0x800, 0x802))
+            functions.append(f'static void operation_{index}(void) {{\n{body}\n}}')
+            rows.append(f'{{operation_{index}, 0x{a0:08X}u, 0x{d0:08X}u, 0x{target:08X}u, '
+                        f'0x{(address + len(code)) & 0xFFFFFFFF:08X}u, {int(call)}, '
+                        f'0x{(d0 - 1) & 0xFFFFFFFF if raw.startswith("51c8") else d0:08X}u}}')
+        ea_code = {}
+        for name, raw in (('lea', '41fb0800'), ('pea', '487b0800'), ('read', '303b0800')):
+            code = bytes.fromhex(raw)
+            insn = next(decoder.disasm(code, 0x200, count=1))
+            ea_code[name] = '\n'.join(M68KTranslator(None, {}).translate_instruction(
+                0x200, insn.mnemonic, insn.op_str, code, 0x200, 0x204))
+        # The parser also accepts scaled syntax; verify defined C arithmetic,
+        # not the legality of 68020 scale/reserved extension bits on a 68000.
+        translator = M68KTranslator(None, {})
+        indexed = '$2(a0,d0.l*8)'
+        indexed_read = translator._ea_read(indexed, 16)
+        indexed_write = translator._ea_write(indexed, 16, '0xBEEF')
+        indexed_address = translator._ea_addr(indexed)
+        word_address = translator._ea_addr('$2(a0,d0.w*8)')
+        functions.append('''static void effective_addresses(void) {
+    g_m68k.d[0] = 0x7FFFFFFEu; g_m68k.a[7] = 0xA5009000u;
+''' + ea_code['lea'] + '''
+    CHECK(g_m68k.a[0] == 0x80000200u);
+''' + ea_code['pea'] + '''
+    CHECK(g_m68k.a[7] == 0xA5008FFCu && bus_read32(g_m68k.a[7]) == 0x80000200u);
+''' + ea_code['read'] + '''
+    CHECK(operand_address == 0x80000200u && g_m68k.d[0] == 0x7FFF1234u);
+    g_m68k.d[0] = 0xFFFFFFFEu;
+''' + ea_code['lea'] + '''
+    CHECK(g_m68k.a[0] == 0x200u);
+    g_m68k.a[0] = 0xFFFFFFFCu; g_m68k.d[0] = 0x7FFFFFFFu;
+    CHECK((uint32_t)(''' + indexed_address + ''') == 0xFFFFFFF6u);
+    (void)''' + indexed_read + ''';
+    CHECK(operand_address == 0xFFFFFFF6u);
+''' + indexed_write + '''
+    CHECK(write_address == 0xFFFFFFF6u && write_value == 0xBEEF);
+    g_m68k.d[0] = 0x1234FFFFu;
+    CHECK((uint32_t)(''' + word_address + ''') == 0xFFFFFFF6u);
+}''')
+        source, executable = self.root / 'control.c', self.root / 'control.exe'
+        source.write_text('''
+#include <genrecomp/m68k.h>
+#include <genrecomp/func_table.h>
+#include <genrecomp/bus.h>
+#include <stdlib.h>
+#include <stdio.h>
+#include <string.h>
+#define CHECK(c) do { if (!(c)) { fprintf(stderr, "case=%u line=%d\\n", current, __LINE__); exit(2); } } while (0)
+M68kContext g_m68k;
+static unsigned current, hits, call;
+static uint32_t expected_return, operand_address, write_address;
+static uint16_t write_value;
+static uint8_t memory[65536];
+uint16_t bus_read16(uint32_t address) { operand_address = address; return 0x1234; }
+void bus_write16(uint32_t address, uint16_t value) { write_address = address; write_value = value; }
+uint32_t bus_read32(uint32_t address) {
+    address &= 0xFFFFFFu; CHECK(address <= sizeof(memory) - 4);
+    return ((uint32_t)memory[address] << 24) | ((uint32_t)memory[address + 1] << 16)
+        | ((uint32_t)memory[address + 2] << 8) | memory[address + 3];
+}
+void bus_write32(uint32_t address, uint32_t value) {
+    address &= 0xFFFFFFu; CHECK(address <= sizeof(memory) - 4);
+    for (unsigned i = 0; i < 4; ++i) memory[address + 3 - i] = (uint8_t)(value >> (8 * i));
+}
+static void destination(void) {
+    hits++;
+    if (call) { CHECK(bus_read32(g_m68k.a[7]) == expected_return); func_table_rts(); }
+}
+''' + '\n'.join(functions) + '''
+static const struct { gen_func_t function; uint32_t a0, d0, target, ret; unsigned call; uint32_t after_d0; } cases[] = {
+''' + ',\n'.join(rows) + '''
+};
+int main(void) {
+    effective_addresses();
+    for (current = 0; current < sizeof(cases) / sizeof(cases[0]); ++current) {
+        memset(&g_m68k, 0, sizeof(g_m68k)); func_table_init(); hits = 0;
+        g_m68k.a[0] = cases[current].a0; g_m68k.d[0] = cases[current].d0;
+        g_m68k.a[7] = 0xA5009000u; expected_return = cases[current].ret; call = cases[current].call;
+        func_table_register(cases[current].target, destination);
+        cases[current].function();
+        CHECK(hits == 1 && g_m68k.a[7] == 0xA5009000u);
+        CHECK(g_m68k.a[0] == cases[current].a0 && g_m68k.d[0] == cases[current].after_d0);
+    }
+    return 0;
+}
+''', encoding='utf-8')
+        root = Path(__file__).resolve().parents[2]
+        build = subprocess.run([compiler, '-std=c17', '-O2', '-fsanitize=undefined',
+                                '-fsanitize-undefined-trap-on-error', '-I', str(root / 'include'), str(source),
+                                str(root / 'src/func_table.c'), '-o', str(executable)],
+                               capture_output=True, text=True, timeout=60)
+        self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
         run = subprocess.run([str(executable)], capture_output=True, text=True, timeout=15)
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
 

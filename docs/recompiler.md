@@ -56,6 +56,27 @@ Capstone reports sized mnemonics (`bra.b`, `bsr.w`, `lea.l`, `link.w`).
 Compare on `mnemonic.split('.')[0]`; several early bugs were an exact
 comparison against `'bra'` or `'lea'` silently never matching.
 
+### Address keys and control-flow operands
+
+Discovered code, labels, vectors, configured seeds and explicit offset-table
+targets use physical 24-bit keys. The ROM object's initial SP/PC words remain
+raw 32-bit metadata. Heuristic longword-table and `MOVE.L #imm` scans still
+require untagged ROM-range values: arbitrary VDP commands or data must not become
+code pointers merely because their low 24 bits happen to point into the ROM.
+
+`decode_control_target()` reads the original 68000 encoding for branches,
+DBcc, JSR and JMP. Absolute-short targets sign-extend before physical selection;
+PC displacements use opcode PC + 2. An/indexed control operands remain indirect:
+Capstone's overlapping operand-union `imm` field is not evidence of a static
+target. Analyzer discovery and generated control flow share this decoder.
+EA arithmetic remains 32-bit, with unsigned additions/index scaling to avoid
+host signed overflow. A register loaded by LEA or a value pushed by PEA is not
+bus-masked. This is not new support for later-CPU scaled addressing forms.
+
+Regenerate title sources after these changes. The current physical code-key
+model does not track a caller's upper-byte PC alias through the callee's
+PC-relative constants/return-word generation; see `recomp-runtime.md`.
+
 ## Emitting C (`generate.py`)
 
 - **Fall-through regions.** Functions that run into each other form a region.

@@ -170,6 +170,15 @@ target_include_directories(genrecomp_test_runtime PRIVATE ${GPGX_DIR} ${GPGX_DIR
 target_compile_definitions(genrecomp_test_runtime PRIVATE USE_32BPP_RENDERING LSB_FIRST HAVE_NO_SPRITE_LIMIT)
 add_test(NAME runtime COMMAND genrecomp_test_runtime)
 
+# Production bus address selection (low 24 bits) with synthetic handlers.
+add_executable(genrecomp_test_bus_address tests/test_bus_address.c)
+target_link_libraries(genrecomp_test_bus_address PRIVATE genrecomp)
+target_include_directories(genrecomp_test_bus_address PRIVATE ${GPGX_DIR} ${GPGX_DIR}/m68k ${GPGX_DIR}/z80
+    ${GPGX_DIR}/sound ${GPGX_DIR}/cart_hw ${GPGX_DIR}/cart_hw/svp ${GPGX_DIR}/cd_hw
+    ${GPGX_DIR}/input_hw ${GPGX_DIR}/ntsc ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_compile_definitions(genrecomp_test_bus_address PRIVATE USE_32BPP_RENDERING LSB_FIRST HAVE_NO_SPRITE_LIMIT)
+add_test(NAME bus_address COMMAND genrecomp_test_bus_address)
+
 # Standalone closed-form arithmetic oracle: independent of GPGX and SDL.
 add_executable(genrecomp_test_asl tests/test_asl.c)
 target_include_directories(genrecomp_test_asl PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -203,6 +212,7 @@ function(add_dispatch_failure name expected)
         "-DEXPECTED=${expected}" -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_dispatch_failure.cmake)
 endfunction()
 add_dispatch_failure(missing "no function at $DEAD00")
+add_dispatch_failure(alias_missing "no function at $DEAD00")
 add_dispatch_failure(nested "no function at $DEAD00")
 add_dispatch_failure(tail "no function at $DEAD00")
 add_dispatch_failure(zero "no function at $000000")

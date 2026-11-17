@@ -23,7 +23,7 @@ from capstone.m68k import *
 
 # Import the analyzer
 sys.path.insert(0, os.path.dirname(__file__))
-from analyze import GenesisROM, M68KAnalyzer
+from analyze import GenesisROM, M68KAnalyzer, decode_control_target
 
 
 # ============================================================
@@ -95,7 +95,7 @@ class M68KTranslator:
 
     def _translate(self, addr, base, mnemonic, op_str, size, raw_bytes):
         """Core translation dispatch."""
-        self._ret = addr + len(raw_bytes)   # return address for BSR/JSR
+        self._ret = (addr + len(raw_bytes)) & 0xFFFFFFFF  # Full-width BSR/JSR return word.
         ops = self._split_operands(op_str) if op_str else []
 
         # ---- MOVE family ----
@@ -236,13 +236,13 @@ class M68KTranslator:
 
         # ---- Branch ----
         if base == 'bra':
-            return self._gen_bra(ops, addr)
+            return self._gen_bra(ops, addr, raw_bytes)
         if base == 'bsr':
-            return self._gen_bsr(ops, addr)
+            return self._gen_bsr(ops, addr, raw_bytes)
         if base == 'jmp':
-            return self._gen_jmp(ops, addr)
+            return self._gen_jmp(ops, addr, raw_bytes)
         if base == 'jsr':
-            return self._gen_jsr(ops, addr)
+            return self._gen_jsr(ops, addr, raw_bytes)
         if mnemonic == 'rts':
             return '{ func_table_rts(); return; }'
         if mnemonic == 'rte':
@@ -253,14 +253,14 @@ class M68KTranslator:
         # Conditional branches
         for cc_suffix, cc_macro in self.CC_MAP.items():
             if base == f'b{cc_suffix}':
-                return self._gen_bcc(cc_macro, ops, addr)
+                return self._gen_bcc(cc_macro, ops, addr, raw_bytes)
             if base == f's{cc_suffix}':
                 return self._gen_scc(cc_macro, ops)
             if base == f'db{cc_suffix}':
-                return self._gen_dbcc(cc_macro, ops, addr)
+                return self._gen_dbcc(cc_macro, ops, addr, raw_bytes)
 
         if mnemonic == 'dbra':
-            return self._gen_dbcc('0', ops, addr)  # DBRA = DBF
+            return self._gen_dbcc('0', ops, addr, raw_bytes)  # DBRA = DBF
         if base == 'st' or mnemonic == 'st':
             return self._gen_st(ops)
         if base == 'sf' or mnemonic == 'sf':
@@ -410,10 +410,8 @@ class M68KTranslator:
                 idx = f'g_m68k.a[{idx_num}]'
             if idx_size == 'w':
                 idx = f'(int16_t)(uint16_t){idx}'
-            else:
-                idx = f'(int32_t){idx}'
             if scale and scale != '1':
-                idx = f'{idx} * {scale}'
+                idx = f'(uint32_t)({idx}) * {scale}u'
             return f'bus_read{size}(g_m68k.a[{m.group(2)}] + {disp} + {idx})'
 
         # d(PC) - PC relative
@@ -436,11 +434,9 @@ class M68KTranslator:
                 idx = f'g_m68k.a[{idx_num}]'
             if idx_size == 'w':
                 idx = f'(int16_t)(uint16_t){idx}'
-            else:
-                idx = f'(int32_t){idx}'
             if scale and scale != '1':
-                idx = f'{idx} * {scale}'
-            return f'bus_read{size}({disp} + {idx})'
+                idx = f'(uint32_t)({idx}) * {scale}u'
+            return f'bus_read{size}((uint32_t)({disp}) + (uint32_t)({idx}))'
 
         # ($XXXX).w or ($XXXX).l - absolute
         m = re.match(r'^\(\$([0-9A-Fa-f]+)\)\.(w|l)$', op, re.I)
@@ -509,10 +505,8 @@ class M68KTranslator:
                 idx = f'g_m68k.a[{idx_num}]'
             if idx_size == 'w':
                 idx = f'(int16_t)(uint16_t){idx}'
-            else:
-                idx = f'(int32_t){idx}'
             if scale and scale != '1':
-                idx = f'{idx} * {scale}'
+                idx = f'(uint32_t)({idx}) * {scale}u'
             return f'bus_write{size}(g_m68k.a[{m.group(2)}] + {disp} + {idx}, {value_expr});'
 
         # Absolute
@@ -589,10 +583,8 @@ class M68KTranslator:
                 idx = f'g_m68k.a[{idx_num}]'
             if idx_size == 'w':
                 idx = f'(int16_t)(uint16_t){idx}'
-            else:
-                idx = f'(int32_t){idx}'
             if scale and scale != '1':
-                idx = f'{idx} * {scale}'
+                idx = f'(uint32_t)({idx}) * {scale}u'
             return f'(g_m68k.a[{m.group(2)}] + {disp} + {idx})'
 
         m = re.match(r'^(-?\$?[\dA-Fa-f]+)\(pc\)$', op, re.I)
@@ -613,11 +605,9 @@ class M68KTranslator:
                 idx = f'g_m68k.a[{idx_num}]'
             if idx_size == 'w':
                 idx = f'(int16_t)(uint16_t){idx}'
-            else:
-                idx = f'(int32_t){idx}'
             if scale and scale != '1':
-                idx = f'{idx} * {scale}'
-            return f'({disp} + {idx})'
+                idx = f'(uint32_t)({idx}) * {scale}u'
+            return f'((uint32_t)({disp}) + (uint32_t)({idx}))'
 
         m = re.match(r'^\(\$([0-9A-Fa-f]+)\)\.(w|l)$', op, re.I)
         if m:
@@ -1160,8 +1150,8 @@ class M68KTranslator:
         """Check if target address is within current function."""
         return self.func_start <= target < self.func_end
 
-    def _gen_bra(self, ops, addr):
-        target = self._parse_branch_target(ops[0])
+    def _gen_bra(self, ops, addr, raw_bytes):
+        target = decode_control_target(raw_bytes, addr)
         if target is not None and self._is_local_target(target):
             label = self.labels.get(target, f'loc_{target:06X}')
             return f'goto {label};'
@@ -1169,15 +1159,15 @@ class M68KTranslator:
             return f'{{ func_table_call(0x{target:06X}); return; }}'
         raise ValueError(f'unresolved BRA target: {ops[0]}')
 
-    def _gen_bsr(self, ops, addr):
-        target = self._parse_branch_target(ops[0])
+    def _gen_bsr(self, ops, addr, raw_bytes):
+        target = decode_control_target(raw_bytes, addr)
         if target is None:
             raise ValueError(f'unresolved BSR target: {ops[0]}')
         label = self.labels.get(target, f'sub_{target:06X}')
         return f'func_table_jsr(0x{target:06X}, 0x{self._ret:06X}); /* {label} */'
 
-    def _gen_jmp(self, ops, addr):
-        target = self._parse_branch_target(ops[0])
+    def _gen_jmp(self, ops, addr, raw_bytes):
+        target = decode_control_target(raw_bytes, addr)
         if target is not None:
             label = self.labels.get(target, f'sub_{target:06X}')
             if label.startswith('loc_'):
@@ -1194,14 +1184,14 @@ class M68KTranslator:
                 f'case 0x{t:06X}: goto {self.labels[t]};' if self._is_local_target(t)
                 else f'case 0x{t:06X}: {{ func_table_tail(0x{t:06X}); return; }}'
                 for t in sorted(set(cases)) if t < self.rom.size)
-            return (f'switch ({ea_addr}) {{ {body} '
+            return (f'switch ((uint32_t)({ea_addr}) & 0x00FFFFFFu) {{ {body} '
                     f'default: {{ func_table_call({ea_addr}); return; }} }} /* switch via {ops[0]} */')
         # True indirect JMP through register/EA
         ea_addr = self._ea_addr(ops[0])
         return f'{{ func_table_call({ea_addr}); return; }} /* JMP indirect via {ops[0]} */'
 
-    def _gen_jsr(self, ops, addr):
-        target = self._parse_branch_target(ops[0])
+    def _gen_jsr(self, ops, addr, raw_bytes):
+        target = decode_control_target(raw_bytes, addr)
         if target is not None:
             label = self.labels.get(target, f'sub_{target:06X}')
             return f'func_table_jsr(0x{target:06X}, 0x{self._ret:06X}); /* {label} */'
@@ -1209,8 +1199,8 @@ class M68KTranslator:
         ea_addr = self._ea_addr(ops[0])
         return f'{{ uint32_t _t = {ea_addr}; func_table_jsr(_t, 0x{self._ret:06X}); }} /* JSR indirect via {ops[0]} */'
 
-    def _gen_bcc(self, cc_macro, ops, addr):
-        target = self._parse_branch_target(ops[0])
+    def _gen_bcc(self, cc_macro, ops, addr, raw_bytes):
+        target = decode_control_target(raw_bytes, addr)
         if target is not None and self._is_local_target(target):
             label = self.labels.get(target, f'loc_{target:06X}')
             return f'if ({cc_macro}) goto {label};'
@@ -1226,9 +1216,9 @@ class M68KTranslator:
         ea_addr = self._ea_addr(ops[0])
         return f'bus_write8({ea_addr}, {cc_macro} ? 0xFF : 0x00);'
 
-    def _gen_dbcc(self, cc_macro, ops, addr):
+    def _gen_dbcc(self, cc_macro, ops, addr, raw_bytes):
         r = self._reg(ops[0])
-        target = self._parse_branch_target(ops[1]) if len(ops) > 1 else None
+        target = decode_control_target(raw_bytes, addr) if len(ops) > 1 else None
         if r and target is not None:
             if self._is_local_target(target):
                 label = self.labels.get(target, f'loc_{target:06X}')
@@ -1292,27 +1282,6 @@ class M68KTranslator:
             return None
         # Always a long address-register transfer; CCR is unaffected.
         return f'{self._privilege_guard(addr)} {statement}'
-
-    def _parse_branch_target(self, op):
-        op = op.strip()
-        # $XXXX or $XXXX.l or $XXXX.w
-        m = re.match(r'^\$([0-9A-Fa-f]+)(?:\.(w|l))?$', op)
-        if m:
-            try:
-                return int(m.group(1), 16)
-            except ValueError:
-                return None
-        if op.startswith('0x'):
-            try:
-                return int(op.split('.')[0], 16)
-            except ValueError:
-                return None
-        # Absolute with parens: ($XXXX).l
-        m = re.match(r'^\(\$([0-9A-Fa-f]+)\)\.(w|l)$', op)
-        if m:
-            return int(m.group(1), 16)
-        return None
-
 
 # ============================================================
 # Code generator — produces .c and .h files

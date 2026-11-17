@@ -13,6 +13,12 @@
 #define FUNC_TABLE_SIZE  4096  /* Must be power of 2 */
 #define CALL_STACK_SIZE 512
 
+/* The 68000 has 32-bit architectural addresses but only A23-A0 reach the bus,
+ * so upper-byte aliases name the same entry. Keys are canonicalised here; CPU
+ * registers and pushed return words are never masked. Bit 0 is significant. */
+#define ADDR_MASK 0xFFFFFFu
+static uint32_t canon(uint32_t addr) { return addr & ADDR_MASK; }
+
 typedef struct FuncEntry {
     uint32_t    m68k_addr;
     gen_func_t  func;
@@ -34,6 +40,7 @@ void func_table_dump_stack(FILE *f) {
 }
 
 static _Noreturn void dispatch_fail(const char *reason, uint32_t target) {
+    target = canon(target);
     fprintf(stderr, "genrecomp: fatal dispatch error: %s at $%06X\n", reason, target);
     /* The context PC is not maintained at every generated instruction. */
     fprintf(stderr, "context PC=$%08X SP=$%08X SR=$%04X\n",
@@ -64,6 +71,7 @@ static uint32_t hash_addr(uint32_t addr) {
 }
 
 void func_table_register(uint32_t m68k_addr, gen_func_t func) {
+    m68k_addr = canon(m68k_addr);
     if (!func) dispatch_fail("null function registration", m68k_addr);
     uint32_t idx = hash_addr(m68k_addr);
     for (uint32_t i = 0; i < FUNC_TABLE_SIZE; i++) {
@@ -79,6 +87,7 @@ void func_table_register(uint32_t m68k_addr, gen_func_t func) {
 }
 
 gen_func_t func_table_lookup(uint32_t m68k_addr) {
+    m68k_addr = canon(m68k_addr);
     uint32_t idx = hash_addr(m68k_addr);
     for (uint32_t i = 0; i < FUNC_TABLE_SIZE; i++) {
         uint32_t slot = (idx + i) & (FUNC_TABLE_SIZE - 1);
@@ -89,7 +98,7 @@ gen_func_t func_table_lookup(uint32_t m68k_addr) {
 }
 
 void func_table_tail(uint32_t m68k_addr) {
-    s_tail = m68k_addr;
+    s_tail = canon(m68k_addr);
     s_tail_pending = true;
 }
 
@@ -102,7 +111,7 @@ bool func_table_jsr(uint32_t m68k_addr, uint32_t ret) {
 void func_table_rts(void) {
     /* RTS follows a rewritten/pushed continuation, never an invented C
      * return when the requested continuation has no translated entry. */
-    uint32_t r = bus_read32(g_m68k.a[7]) & 0xFFFFFF;
+    uint32_t r = canon(bus_read32(g_m68k.a[7]));
     g_m68k.a[7] += 4;
     int d = s_call_depth - 1;
     if (d >= 0 && s_has_return[d] && r != s_expect[d]) {
@@ -112,10 +121,11 @@ void func_table_rts(void) {
 }
 
 static bool dispatch_call(uint32_t m68k_addr, uint32_t ret, bool has_return) {
+    m68k_addr = canon(m68k_addr);
     if (s_call_depth >= CALL_STACK_SIZE) dispatch_fail("call depth limit exceeded", m68k_addr);
     int frame = s_call_depth++;
     s_stack[frame] = m68k_addr;
-    s_expect[frame] = ret & 0xFFFFFF;
+    s_expect[frame] = canon(ret);
     s_has_return[frame] = has_return;
 
     /* Tail jumps run in the same frame rather than growing the C stack. */
