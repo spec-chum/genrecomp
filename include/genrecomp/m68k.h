@@ -397,15 +397,16 @@ static inline void m68k_update_nz32(uint32_t val) {
         g_m68k.flag_C = false; \
         break; \
     } \
-    int32_t _q = _d / (int32_t)_s; \
-    int32_t _rem = _d % (int32_t)_s; \
+    /* Widen before division: INT32_MIN / -1 is valid guest overflow, not C UB. */ \
+    int64_t _q = (int64_t)_d / (int64_t)_s; \
+    int64_t _rem = (int64_t)_d % (int64_t)_s; \
     if (_q > 32767 || _q < -32768) { \
         g_m68k.flag_V = true; \
         g_m68k.flag_C = false; \
     } else { \
         g_m68k.flag_V = false; \
         g_m68k.flag_C = false; \
-        uint32_t _res = ((uint16_t)_rem << 16) | ((uint16_t)_q & 0xFFFF); \
+        uint32_t _res = ((uint32_t)(uint16_t)_rem << 16) | (uint16_t)_q; \
         m68k_update_nz16((uint16_t)_q); \
         (dst) = _res; \
     } \
@@ -420,7 +421,7 @@ static inline void m68k_update_nz32(uint32_t val) {
     unsigned _s = (uint8_t)(src), _d = (uint8_t)(dst), _x = g_m68k.flag_X ? 1u : 0u; \
     unsigned _r = _d + _s + _x; \
     if (((_d & 0xF) + (_s & 0xF) + _x) > 9) _r += 6; \
-    bool _c = _r > 0x99; \
+    bool _c = (_r & 0x3F0u) > 0x90u; \
     if (_c) _r += 0x60; \
     g_m68k.flag_C = g_m68k.flag_X = _c; \
     g_m68k.flag_V = false; \

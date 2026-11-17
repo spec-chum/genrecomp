@@ -10,6 +10,7 @@ from types import SimpleNamespace
 import unittest
 
 from generate import CodeGenerator, GenerationError, M68KTranslator, TranslationError
+from analyze import GenesisROM, M68KAnalyzer
 
 
 class GenerationTests(unittest.TestCase):
@@ -97,6 +98,45 @@ class GenerationTests(unittest.TestCase):
         with self.assertRaisesRegex(GenerationError, 'unregistered ROM targets.*000300'):
             self.generate(generator)
         self.assertFalse(Path(generator.output_dir).exists())
+
+    def test_absolute_short_addresses_are_sign_extended(self):
+        translator = M68KTranslator(None, {})
+        for operand, expected in (
+            ('$7fff.w', '0x00007FFFu'), ('$8000.w', '0xFFFF8000u'),
+            ('($ffff).w', '0xFFFFFFFFu'), ('$ffff8000.w', '0xFFFF8000u'),
+            ('$8000.l', '0x00008000u'), ('$8000', '0x00008000u'),
+        ):
+            with self.subTest(operand=operand):
+                self.assertIn(expected, translator._ea_read(operand, 16))
+                self.assertIn(expected, translator._ea_write(operand, 16, '42'))
+                self.assertEqual(translator._ea_addr(operand), expected)
+
+    def test_bcd_memory_uses_aligned_stack_and_noncolliding_temporaries(self):
+        translator = M68KTranslator(None, {})
+        for mnemonic, raw in [('abcd', 'cf0f'), ('sbcd', '8f0f')]:
+            code = '\n'.join(translator.translate_instruction(
+                0x200, mnemonic, '-(a7), -(a7)', bytes.fromhex(raw), 0x200, 0x202))
+            self.assertEqual(code.count('g_m68k.a[7] -= 2'), 2)
+            self.assertIn(f'M68K_{mnemonic.upper()}(_bcd_destination, _bcd_source)', code)
+
+    def test_division_brief_extensions_preserve_next_instruction(self):
+        for raw, mnemonic, operands in (
+            ('87f5f11c', 'divs.w', '$1c(a5, a7.w), d3'),
+            ('86f5f11c', 'divu.w', '$1c(a5, a7.w), d3'),
+            ('83fb0500', 'divs.w', '$202(pc, d0.w), d1'),
+            ('87fbf5fc', 'divs.w', '$1fe(pc, a7.w), d3'),
+        ):
+            with self.subTest(raw=raw):
+                rom = bytearray(0x400)
+                struct.pack_into('>II', rom, 0, 0xFFFE00, 0x200)
+                rom[0x200:0x206] = bytes.fromhex(raw + '4e75')
+                path = self.root / 'brief.bin'
+                path.write_bytes(rom)
+                analyzer = M68KAnalyzer(GenesisROM(path))
+                with contextlib.redirect_stdout(io.StringIO()):
+                    analyzer.analyze()
+                self.assertEqual(analyzer.instructions[0x200][:3], (mnemonic, operands, 4))
+                self.assertEqual(analyzer.instructions[0x204][0], 'rts')
 
     def test_cli_exits_nonzero_without_partial_output(self):
         rom = bytearray(0x400)

@@ -175,6 +175,11 @@ add_executable(genrecomp_test_asl tests/test_asl.c)
 target_include_directories(genrecomp_test_asl PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
 add_test(NAME asl_arithmetic COMMAND genrecomp_test_asl)
 
+# Directed arithmetic regressions supplement the external instruction vectors.
+add_executable(genrecomp_test_cpu_arithmetic tests/test_cpu_arithmetic.c)
+target_include_directories(genrecomp_test_cpu_arithmetic PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+add_test(NAME cpu_arithmetic COMMAND genrecomp_test_cpu_arithmetic)
+
 # Dispatcher success paths and fatal errors, without a hardware dependency.
 add_executable(genrecomp_test_dispatch tests/test_dispatch.c src/func_table.c)
 target_include_directories(genrecomp_test_dispatch PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)

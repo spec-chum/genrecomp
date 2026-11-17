@@ -21,8 +21,8 @@ The local build fix removes `SDL2::SDL2main` from targets whose sources define o
 ## What actually passed
 
 1. All native targets built.
-2. CTest: 12/12 passed, including the upstream runtime check, the independent ASL oracle (9,659,548 comparisons), isolated dispatch/RTS success paths and nine fatal-dispatch subprocess tests. This is not a full CPU conformance suite. The old RTS helpers in `tests/test_runtime.c` remain uncalled; the new isolated dispatcher test exercises those continuation scenarios.
-3. Python synthetic analyser self-check passed in the earlier evaluation. The fail-fast change additionally passes six generator tests, including unsupported forms, contextual diagnostics, CLI failure, preservation of previous output and unresolved static calls.
+2. CTest: 13/13 passed, including the upstream runtime check, the independent ASL oracle (9,659,548 comparisons), directed ABCD/DIVS arithmetic regressions, isolated dispatch/RTS success paths and nine fatal-dispatch subprocess tests. This is not a full CPU conformance suite. The old RTS helpers in `tests/test_runtime.c` remain uncalled; the new isolated dispatcher test exercises those continuation scenarios.
+3. Python synthetic analyser self-check passed in the earlier evaluation. The generator suite now passes nine tests, including unsupported forms, contextual diagnostics, CLI failure, preservation of previous output, unresolved static calls, absolute-short addressing, BCD temporaries/A7 and division brief-extension decoding.
 4. The **interpreter-backed reference runner** completed 120 headless frames of our original `Framework/build/hello.bin`.
 5. The generator produced 16 C functions for that ROM, with no TODO markers. The generated C compiled. Function count includes heuristic discoveries and is not a claim that every inferred function is genuine code.
 6. `tools/evaluation/framework_main.c` ran that generated C through the dispatcher for 120 frames, **without running the 68000 interpreter**. It is a fixture-specific host, not a finished generic title launcher. The Framework frame counter advanced (117 at the 120th presentation).
@@ -77,6 +77,8 @@ A subsequent SingleStepTests pilot confirmed an ASL V-flag defect: 1727 of 1890 
 
 The fail-fast change was build/tested once, then Hello was freshly regenerated/compiled and completed a 120-frame smoke run (counter 117). No reference/state comparison was repeated for that change.
 
-Best next work: expand CPU/control-flow vector coverage, turn the Framework probe into a repeatable differential test, then make a per-title configuration for a selected game. Do not replace the hardware backend with Tilengine or rewrite into C# before establishing a working C recompilation.
+CPU-first expansion now passes all 2500 ABCD vectors (1256 register, 1244 memory) and all 1518 ordinary DIVS vectors through a new isolated sparse bus; 982 DIVS address-error exceptions remain skipped. Fixes cover invalid-digit ABCD carry, a generated BCD source-variable collision, A7 byte predecrement, shared absolute-short sign extension, DIVU/DIVS brief indexed decoding, and signed-division/remainder-packing host UB. The vector comparison deliberately excludes undefined ABCD N/V and DIVS-overflow N/Z flags and reports those differences separately. Together with the older selected ADD/ASL vectors, 11,472 architectural cases pass. See the toolkit validation document for commands and exact exclusions. No graphical test was used for this CPU batch.
+
+Best next work: continue CPU-only instruction-family/addressing coverage, then exceptions and control flow. CPU correctness comes before VDP glitch investigation or per-title game work. The Framework probe can later become a repeatable differential integration test. Do not replace the hardware backend with Tilengine or rewrite into C# before establishing a working C recompilation.
 
 The toolkit is MIT, but its GPGX dependency restricts commercial use. Original game rights remain separate. See `NOTICE` and the dependency licences before redistribution.

@@ -458,14 +458,14 @@ class M68KTranslator:
         # ($XXXX).w or ($XXXX).l - absolute
         m = re.match(r'^\(\$([0-9A-Fa-f]+)\)\.(w|l)$', op, re.I)
         if m:
-            addr_val = int(m.group(1), 16)
-            return f'bus_read{size}(0x{addr_val:06X})'
+            addr_val = self._absolute_address(m)
+            return f'bus_read{size}(0x{addr_val:08X}u)'
 
         # $XXXX.l or $XXXX - absolute (no parens)
         m = re.match(r'^\$([0-9A-Fa-f]+)(?:\.(w|l))?$', op, re.I)
         if m:
-            addr_val = int(m.group(1), 16)
-            return f'bus_read{size}(0x{addr_val:06X})'
+            addr_val = self._absolute_address(m)
+            return f'bus_read{size}(0x{addr_val:08X}u)'
 
         raise ValueError(f'unsupported read operand: {op}')
 
@@ -531,15 +531,24 @@ class M68KTranslator:
         # Absolute
         m = re.match(r'^\(\$([0-9A-Fa-f]+)\)\.(w|l)$', op, re.I)
         if m:
-            addr_val = int(m.group(1), 16)
-            return f'bus_write{size}(0x{addr_val:06X}, {value_expr});'
+            addr_val = self._absolute_address(m)
+            return f'bus_write{size}(0x{addr_val:08X}u, {value_expr});'
 
         m = re.match(r'^\$([0-9A-Fa-f]+)(?:\.(w|l))?$', op, re.I)
         if m:
-            addr_val = int(m.group(1), 16)
-            return f'bus_write{size}(0x{addr_val:06X}, {value_expr});'
+            addr_val = self._absolute_address(m)
+            return f'bus_write{size}(0x{addr_val:08X}u, {value_expr});'
 
         raise ValueError(f'unsupported write operand: {op}')
+
+    @staticmethod
+    def _absolute_address(match):
+        value = int(match.group(1), 16)
+        if (match.group(2) or '').lower() == 'w':
+            value &= 0xFFFF
+            if value & 0x8000:
+                value |= 0xFFFF0000
+        return value
 
     def _parse_disp(self, s):
         """Parse displacement value."""
@@ -625,11 +634,11 @@ class M68KTranslator:
 
         m = re.match(r'^\(\$([0-9A-Fa-f]+)\)\.(w|l)$', op, re.I)
         if m:
-            return f'0x{int(m.group(1), 16):06X}'
+            return f'0x{self._absolute_address(m):08X}u'
 
         m = re.match(r'^\$([0-9A-Fa-f]+)(?:\.(w|l))?$', op, re.I)
         if m:
-            return f'0x{int(m.group(1), 16):06X}'
+            return f'0x{self._absolute_address(m):08X}u'
 
         raise ValueError(f'unsupported effective address: {op}')
 
@@ -841,9 +850,12 @@ class M68KTranslator:
         y, x = self._predec(ops[0]), self._predec(ops[1])
         if y is None or x is None:
             return None
-        return (f'{{ g_m68k.a[{y}] -= 1; uint8_t _s = bus_read8(g_m68k.a[{y}]); '
-                f'g_m68k.a[{x}] -= 1; uint8_t _t = bus_read8(g_m68k.a[{x}]); '
-                f'M68K_{op}(_t, _s); bus_write8(g_m68k.a[{x}], _t); }}')
+        # Keep source/destination temporaries distinct from the ALU macro's
+        # own locals. Byte predecrement on A7 still moves a word.
+        source_step, destination_step = (2 if y == 7 else 1), (2 if x == 7 else 1)
+        return (f'{{ g_m68k.a[{y}] -= {source_step}; uint8_t _bcd_source = bus_read8(g_m68k.a[{y}]); '
+                f'g_m68k.a[{x}] -= {destination_step}; uint8_t _bcd_destination = bus_read8(g_m68k.a[{x}]); '
+                f'M68K_{op}(_bcd_destination, _bcd_source); bus_write8(g_m68k.a[{x}], _bcd_destination); }}')
 
     def _gen_nbcd(self, ops):
         r = self._reg(ops[0])

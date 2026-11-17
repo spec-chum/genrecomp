@@ -111,6 +111,32 @@ def decode_asl_brief(code):
     return ('asl.w', f'{disp}(a{opcode & 7}, {index_kind}{index}.{index_size})', 4, bytes(code[:4]))
 
 
+def decode_div_brief(code, addr):
+    """DIVU/DIVS indexed sources use a 68000 brief extension, not 68020 format."""
+    if len(code) < 4:
+        return None
+    opcode = int.from_bytes(code[:2], 'big')
+    if (opcode & 0xF0C0) != 0x80C0:
+        return None
+    mode, register = (opcode >> 3) & 7, opcode & 7
+    if mode != 6 and not (mode == 7 and register == 3):
+        return None
+    extension = int.from_bytes(code[2:4], 'big')
+    displacement = int.from_bytes(code[3:4], 'big', signed=True)
+    index_kind = 'a' if extension & 0x8000 else 'd'
+    index = (extension >> 12) & 7
+    index_size = 'l' if extension & 0x0800 else 'w'
+    if mode == 7:
+        base = 'pc'
+        disp = f'${(addr + 2 + displacement) & 0xFFFFFFFF:x}'
+    else:
+        base = f'a{register}'
+        disp = f'-${-displacement:x}' if displacement < 0 else f'${displacement:x}'
+    mnemonic = 'divs.w' if opcode & 0x0100 else 'divu.w'
+    operands = f'{disp}({base}, {index_kind}{index}.{index_size}), d{(opcode >> 9) & 7}'
+    return mnemonic, operands, 4, bytes(code[:4])
+
+
 class M68KAnalyzer:
     CALL_MNEMONICS = {'bsr', 'jsr'}
     UNCONDITIONAL_ENDS = {'bra', 'jmp', 'rts', 'rte', 'rtr'}
@@ -377,10 +403,10 @@ class M68KAnalyzer:
 
             self.visited.add(addr)
             code = bytes(self.rom.data[addr:min(addr+10, self.rom.size)])
-            asl_brief = decode_asl_brief(code)
-            if asl_brief:
-                self.instructions[addr] = asl_brief
-                addr += asl_brief[2]
+            brief = decode_asl_brief(code) or decode_div_brief(code, addr)
+            if brief:
+                self.instructions[addr] = brief
+                addr += brief[2]
                 continue
             insns = list(self.cs.disasm(code, addr, count=1))
 
