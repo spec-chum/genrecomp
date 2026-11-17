@@ -1,18 +1,25 @@
 # Contributing to genrecomp
 
-genrecomp is the Genesis toolkit in the sp00nznet recomp family (ps3recomp,
-xboxrecomp, snesrecomp, lynxrecomp, ...). It shares their house style: the same
-CLI flags, a headless mode, and no game data in the repo.
+This is spec-chum's customised fork of sp00nznet/genrecomp. Our priority is a
+reliable reverse-engineering and static-recompilation workflow, retaining useful
+upstream implementations without requiring compatible defaults. See the fork
+direction in [README](README.md). No game data belongs in this repository.
 
 ## Setup
 
 Run `Setup.cmd` (Windows) or `setup.sh` (Linux), or follow Getting Started in the
-[README](README.md). Before opening a PR:
+[README](README.md). Validate changes with:
 
 ```
 cmake --build build --config Release
-cd build && ctest -C Release
+ctest --test-dir build -C Release --output-on-failure
 ```
+
+For recompiler changes, also run the Python analyser/generator tests. CPU fixes
+should include a focused regression and report external-vector coverage/skips
+where relevant. Commands, data provenance and current limitations are in
+[docs/cpu-validation.md](docs/cpu-validation.md); the optional external runners
+live in `tools/validation/` and do not require game data.
 
 ## What helps most
 
@@ -31,8 +38,12 @@ cd build && ctest -C Release
 
 - C17. It must build with MSVC 2022; GCC and Clang are checked in CI.
 - 4-space indentation. Comments explain why, not what.
-- Don't change behaviour for every title without saying so in the PR. If it
-  can't be the default, make it opt-in.
+- Document deliberate behaviour/default changes and retain regression coverage.
+  Strict diagnostics are intentional defaults in this fork, not compatibility
+  options. Avoid unrelated refactoring or divergence without a workflow benefit.
+- Keep CPU fixes and their tests identifiable in focused commits when approved.
+  Potential upstream contributions are optional; do not prepare PR branches or
+  restructure history for hypothetical submissions.
 
 ## Game data
 

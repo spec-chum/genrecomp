@@ -7,17 +7,33 @@ controllers, and a window or a headless recorder. The chips come from
 [Genesis Plus GX](https://github.com/ekeeke/Genesis-Plus-GX). The 68000 is never
 emulated; the game logic runs as compiled C.
 
-Part of the sp00nznet recomp family (xboxrecomp, ps3recomp, snesrecomp,
-lynxrecomp, ...) and follows its shared house style: the same CLI flags, a
-headless mode, and no game data or generated code in any repo.
+This is [spec-chum's customised fork](https://github.com/spec-chum/genrecomp) of
+[sp00nznet/genrecomp](https://github.com/sp00nznet/genrecomp), originally part of
+the sp00nznet recomp family. It retains the original implementation wherever it
+works well, including the hardware backend, headless tooling and no-game-data policy.
+
+## Fork direction
+
+- Develop in one checkout. `origin` is our fork; `upstream` is the
+  original project, retained for selectively adopting useful improvements.
+- Optimise architecture, defaults and tools for our reverse-engineering workflow,
+  not automatic compatibility with upstream. Strict generation/dispatch diagnostics
+  remain the default; existing fixes and regression coverage must be preserved.
+- Avoid unnecessary divergence. Keep CPU fixes and their regression tests focused
+  and identifiable in history, without reorganising history or preparing branches
+  for hypothetical upstream contributions.
+- CPU correctness comes before diagnosing VDP/rendering differences. Coverage and
+  exclusions are recorded in [CPU validation](docs/cpu-validation.md).
 
 ## Status
 
 **Alpha, unversioned.** Two titles play, both built by the shared
 recompiler in `tools/recompiler/`: Pigskin Footbrawl reaches full one-player
 matches, General Chaos reaches its battles. Audio is generated but not yet
-verified by ear, and there is no conformance harness yet (see
-[ROADMAP.md](ROADMAP.md)).
+verified by ear. CPU validation is now available for selected instruction families,
+not full conformance (see [docs/cpu-validation.md](docs/cpu-validation.md) and
+[ROADMAP.md](ROADMAP.md)). These title results are from upstream; the CPU and
+strict-dispatch changes in this fork have not been revalidated on those games.
 
 | Title | Repo | State |
 |---|---|---|
@@ -60,7 +76,7 @@ with C++" (or GCC/Clang on Linux), and SDL2 2.x (Windows: vcpkg; Linux:
 
 1. Get the source with its submodule:
    ```
-   git clone --recursive https://github.com/sp00nznet/genrecomp.git
+   git clone --recursive https://github.com/spec-chum/genrecomp.git
    cd genrecomp
    ```
    Already cloned without `--recursive`? `git submodule update --init`.
@@ -79,7 +95,7 @@ with C++" (or GCC/Clang on Linux), and SDL2 2.x (Windows: vcpkg; Linux:
    ```
    ctest --test-dir build -C Release
    ```
-   Expected: `100% tests passed, 0 tests failed out of 1`.
+   Expected: `100% tests passed, 0 tests failed`.
 5. Play your ROM on the reference runner, headless, for 10 seconds:
    ```
    build\Release\genrecomp_ref.exe --headless --frames 600 --record smoke.mp4 path\to\your.gen
@@ -127,12 +143,27 @@ with the same `--press` script, see where the pictures diverge, then diff
 - [docs/recompiler.md](docs/recompiler.md): the recompiler, title configs, and
   how to get a new title running
 - [docs/memory_map.md](docs/memory_map.md): the Genesis 68K address space
+- [docs/cpu-validation.md](docs/cpu-validation.md): native regressions and optional
+  external instruction vectors, with exact coverage and exclusions
 
 ## Building from source
 
 Step by step above is the build. CMake options: `GENRECOMP_BUILD_EXAMPLES`
 (default ON). CI builds and runs `ctest` on Windows (MSVC) and Linux (GCC)
 for every push and PR.
+
+For an existing MSYS2 UCRT64 installation with GCC, Ninja, SDL2 and CMake,
+`build-local.sh` is an optional Windows helper (run from Git Bash/MSYS2):
+
+```bash
+UCRT64_BIN=/c/msys64/ucrt64/bin bash build-local.sh
+```
+
+It builds and runs CTest under `build/local/`, without downloading/installing
+anything or changing the global PATH. CMake/CTest are taken from PATH. If CMake
+is installed in a Python environment instead, set `CMAKE_PYTHON` to that Python
+executable. `BUILD_DIR`, `JOBS`, and extra CMake configure arguments are optional.
+The helper has no dependency on a particular parent workspace.
 
 ## License
 

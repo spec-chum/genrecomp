@@ -2,7 +2,6 @@ name: CI
 
 on:
   push:
-    branches: [master]
   pull_request:
 
 jobs:
@@ -31,6 +30,8 @@ jobs:
       - run: pip install capstone
       - name: Analyzer self-check
         run: python tools/recompiler/test_analyze.py
+      - name: Generator self-check
+        run: python tools/recompiler/test_generate.py
 
   linux:
     runs-on: ubuntu-latest
