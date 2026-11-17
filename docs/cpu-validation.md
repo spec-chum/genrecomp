@@ -80,6 +80,85 @@ reset/state initialisation and exception restoration to use it in either mode.
 These tests do not turn the existing exception/interrupt adapters into complete
 68000 exception machinery; see [recomp-runtime.md](recomp-runtime.md).
 
+## Instruction-level GPGX differential probe
+
+`tools/validation/check_differential.py` is an optional, standalone proof of
+concept. It compiles the existing GPGX Musashi core and our actual translator
+output in separate translation units. It does not link the production runtime,
+SDL, VDP or Z80, and needs no game ROM or external vector data. It requires the
+checked-out GPGX submodule, Python/Capstone and a GCC/Clang-compatible C compiler
+(the compiler CLI is not MSVC-compatible).
+
+```bash
+python tools/validation/check_differential.py
+python tools/validation/check_differential.py --families ADD SUB CMP --seed 0x68000 --random-per-op 8
+python tools/validation/test_differential.py
+```
+
+As with the other runners, `--genrecomp`, `--output` and `--cc` override checkout,
+artifact directory and compiler. Default artifacts are ignored under
+`build/validation/differential/`. All inputs are synthetic; the fixed-seed corpus
+covers every D destination, neighbour sources and aliases, byte/word/long widths
+where applicable, boundary values, varied initial CCR and random full registers.
+Families are ADD/SUB/CMP, ADDX/SUBX, immediate/quick arithmetic, NEG/NEGX,
+MULU/MULS, DIVU/DIVS and valid-digit ABCD/SBCD/NBCD. This is not an exhaustive
+operand or opcode matrix.
+
+Each backend receives identical D/A registers, PC, SR and stack-bank values.
+GPGX uses its normal fetch/dispatch loop with a one-master-tick budget and an
+execution hook which rejects a second instruction **before it is fetched**.
+The adapter also checks one dispatch, the decoded opcode, positive cycle use,
+ordinary PC advancement and initial-state round trips. Prefetch is initialised
+from native-endian instruction words; operand reads/writes, unexpected interrupts
+and exception accesses fail the probe rather than reaching Genesis hardware.
+The generated backend executes one emitted instruction block, not handwritten
+substitutes. No expected final values are injected into either backend.
+
+Comparison checks D0-D7 and defined CCR bits. Address registers, stack banks and
+SR control bits must remain unchanged on both sides. Native PC is not maintained
+per instruction, so PC, prefetch and cycle counts are not compared for equivalence.
+BCD N/V are excluded; division-overflow N/Z are excluded using an independent
+input-based quotient calculation, not GPGX's returned V flag. Excluded flag
+changes are logged separately. Divide-by-zero cases are explicitly skipped;
+invalid BCD digits and memory/address-register operands are outside this pilot.
+
+Outputs are `inputs.jsonl`, `mismatches.jsonl`, `undefined-flags.jsonl`,
+`skipped.jsonl`, `summary.json`, build commands/logs and emitted C. Records include
+instruction bytes/text, complete inputs, both output states, expected/reference
+and actual differing values, masks and dispatch/cycle diagnostics. The summary
+records compiler/Python/Capstone versions and source SHA-256s. Build/input/adapter
+errors exit 2; defined disagreements exit 1; agreement exits 0 (inspect executed
+and skipped counts, since skips are not passes). Replay records independently
+of corpus seed/order; masks are always recomputed:
+
+```bash
+python tools/validation/check_differential.py --replay build/validation/differential/mismatches.jsonl --output build/validation/differential-replay
+```
+
+Self-tests include independent arithmetic anchors and compiled negative controls:
+corrupted defined flags/an untouched D register, ignored BCD flags, forbidden data
+access and an oversized GPGX budget caught before a second instruction executes.
+
+Initial default run: **26,560 inputs, 560 encodings, 26,304 executed, 256
+zero-divisor skips, 26,272 matches and 32 defined disagreements**. All disagreements
+are signed `INT32_MIN / -1`: GPGX explicitly produces zero and clears V, whereas
+our helper retains the dividend and sets V. This is an unresolved disagreement,
+not an automatic verdict against either implementation. The available
+SingleStepTests DIVS file has no register/immediate example for that exact corner.
+Excluded-flag differences occur in 409 cases: 377 otherwise match and 32 overlap
+with the DIVS disagreements. These counters are not disjoint. No CPU implementation
+was changed as part of this probe.
+
+The reference is not infallible, and its original configuration/legacy C have
+limitations of their own. Keep independent oracles and external/hardware evidence.
+Memory, SR-changing instructions, exceptions, trace, interrupt timing and bus
+cycles need explicit adapter/comparison extensions, not merely a wider opcode
+allowlist. The neutral snapshot and isolated callbacks leave room for those later.
+The reference binary is **non-commercial**: it compiles unchanged GPGX sources
+in place, preserving GPGX and Karl Stenerud/Musashi notices (see [NOTICE](../NOTICE)
+and the submodule's `core/m68k/readme.txt`). No GPGX instruction implementation is
+copied into the MIT helper library.
+
 ## External instruction vectors
 
 The optional runners use [SingleStepTests/m68000](https://github.com/SingleStepTests/m68000),

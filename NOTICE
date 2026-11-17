@@ -25,3 +25,21 @@ Genesis Plus GX — non-commercial licence
   core (core/sound/ym3438.c) is LGPL-2.1-or-later.
 
   Full text, verbatim from the submodule: LICENSES/Genesis-Plus-GX.txt
+
+
+Musashi 68000 reference core (inside Genesis Plus GX)
+----------------------------------------------------
+
+  Copyright 1998-2001 Karl Stenerud. All rights reserved.
+
+  The checked-in core/m68k/readme.txt identifies Musashi version 3.3 and
+  permits non-commercial use, requests author credit, and requires contacting
+  the author for commercial licensing. GPGX modifications also retain the
+  Genesis Plus GX conditions above. Do not assume the licence of a different
+  or newer Musashi release applies to these sources.
+
+  The optional tools/validation/check_differential.py reference binary compiles
+  this existing core in place with test-only CPU hooks. Its GPGX sources and
+  notices remain in the submodule; instruction implementations are not copied
+  into genrecomp's MIT helpers. This standalone reference binary is also
+  non-commercial, even though it does not link the production genrecomp runtime.
