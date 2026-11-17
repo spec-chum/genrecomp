@@ -350,6 +350,164 @@ int main(void) {
                 ccr_before=0x1F, ccr_after=0x1F, accesses=[('w', 32, stack, value, 7)]))
         self._check_ordered_memory_execution(cases)
 
+    def test_status_and_usp_instructions_execute_correctly(self):
+        cases = []
+        def add(raw, sr, after=None, **state):
+            cases.append(dict(raw=raw, sr=sr, after=sr if after is None else after, **state))
+        for sr in (0xA715, 0x8115):
+            high = sr & 0xA700
+            add('44fcffff', sr, high | 31)
+            add('44fc8000', sr, high)
+            add('44c0', sr, high | 31, d_before={0: 0xABCDFFFF})
+            add('44d0', sr, high | 31, a_before={0: 0x1000}, events=[('r', 0x1000, 0xFFFF)])
+            add('44d8', sr, high, a_before={0: 0x1000}, a_after={0: 0x1002}, events=[('r', 0x1000, 0x8000)])
+            add('44e0', sr, high | 31, a_before={0: 0x1002}, a_after={0: 0x1000}, events=[('r', 0x1000, 0xA71F)])
+            sp = 0x8000 if sr & 0x2000 else 0x2000
+            add('44df', sr, high | 31, a_after={7: sp + 2}, events=[('r', sp, 0xFFFF)])
+            for raw, ccr in (('003c001f', 31), ('023c0000', 0), ('0a3c001f', 10)):
+                add(raw, sr, high | ccr)
+            add('40c0', sr, d_after={0: 0x12340000 | sr})
+            add('40d0', sr, a_before={0: 0x1000}, events=[('w', 0x1000, sr)])
+            add('40df', sr, a_after={7: sp + 2}, events=[('w', sp, sr)])
+        add('46fcffff', 0xA715, 0xA71F)
+        add('46fc4000', 0xA715, 0, a_before={7: 0x8800}, a_after={7: 0x2000}, ssp_after=0x8800)
+        add('46c0', 0xA715, 0x2704, d_before={0: 0xABCD2704})
+        add('46df', 0xA715, 0x871F, a_before={7: 0x8800}, a_after={7: 0x2000}, ssp_after=0x8802, events=[('r', 0x8800, 0x871F)])
+        add('46e7', 0xA715, 0, a_before={7: 0x8800}, a_after={7: 0x2000}, ssp_after=0x87FE, events=[('r', 0x87FE, 0)])
+        add('007cffff', 0xA715, 0xA71F)
+        add('027cdfff', 0xA715, 0x8715, a_after={7: 0x2000})
+        add('0a7c2000', 0xA715, 0x8715, a_after={7: 0x2000})
+        add('027c0000', 0xA715, 0, a_after={7: 0x2000})
+        add('4e60', 0xA715, a_before={0: 0x89ABCDEF}, usp_after=0x89ABCDEF)
+        add('4e67', 0xA715, usp_after=0x8000)
+        add('4e68', 0xA715, usp=0x89ABCDEF, a_after={0: 0x89ABCDEF})
+        add('4e6f', 0xA715, usp=0x89ABCDEF, a_after={7: 0x89ABCDEF})
+        add('4e6f027cdfff', 0xA715, 0x8715, a_after={7: 0x2000}, ssp_after=0x2000)
+        add('4e73', 0xA715)
+        # A preceding SR write can drop S within the same translated function.
+        add('027cdfff46df', 0xA715, 0x8715, a_after={7: 0x2000}, fault_pc=0x204)
+        for raw in ('46fcffff', '46d0', '46df', '46e7', '007cffff', '027c0000', '0a7c2000', '4e60', '4e67', '4e68', '4e6f', '4e73'):
+            add(raw, 0x8115, privilege=True)
+        self._check_status_execution(cases)
+
+    def test_status_forms_fail_closed_and_guarded_rte_is_terminal(self):
+        translator = M68KTranslator(None, {})
+        for operands in ('ccr, d0', 'sr, ccr', 'sr, a0', 'a0, sr', 'a0, ccr', 'd0, usp', 'usp, d0'):
+            with self.subTest(operands=operands):
+                with self.assertRaises(TranslationError):
+                    translator.translate_instruction(0x200, 'move.w', operands,
+                                                     bytes.fromhex('42c0'), 0x200, 0x202)
+        generator = self.generator({0x200: ('rte', '', 2, bytes.fromhex('4e73')),
+                                    0x202: ('rts', '', 2, bytes.fromhex('4e75'))})
+        self.generate(generator)
+        source = (Path(generator.output_dir) / 'recomp_000200_000202.c').read_text()
+        self.assertIn('recomp_m68k_privilege_violation(0x000200)', source)
+        self.assertNotIn('func_table_tail(', source)
+
+    def _check_status_execution(self, cases):
+        compiler = shutil.which('gcc') or shutil.which('clang')
+        if compiler is None:
+            self.skipTest('Status execution regression requires GCC or Clang')
+        from capstone import Cs, CS_ARCH_M68K, CS_MODE_M68K_000
+        disassembler = Cs(CS_ARCH_M68K, CS_MODE_M68K_000)
+        translator = M68KTranslator(None, {})
+        rows, events, operations = [], [], []
+        array = lambda values: '{' + ','.join(f'0x{v:08X}u' for v in values) + '}'
+        for index, case in enumerate(cases):
+            d = [0x12345678 + n for n in range(8)]
+            a = [0xABCD0000 + n for n in range(8)]
+            a[7] = 0x8000 if case['sr'] & 0x2000 else 0x2000
+            for n, value in case.get('d_before', {}).items(): d[n] = value
+            for n, value in case.get('a_before', {}).items(): a[n] = value
+            after_d, after_a = d.copy(), a.copy()
+            for n, value in case.get('d_after', {}).items(): after_d[n] = value
+            for n, value in case.get('a_after', {}).items(): after_a[n] = value
+            first = len(events)
+            for direction, address, value in case.get('events', []):
+                events.append('{' + f"'{direction}',0x{address:08X}u,0x{value:04X}u" + '}')
+            usp, ssp = case.get('usp', 0x2000), 0x8000
+            values = [usp, ssp, case.get('usp_after', usp), case.get('ssp_after', ssp),
+                      case['sr'], case['after'], first, len(events), case.get('fault_pc', 0x200 if case.get('privilege') else 0)]
+            rows.append('{' + ','.join([array(d), array(a), array(after_d), array(after_a), *map(str, values)]) + '}')
+            raw = bytes.fromhex(case['raw'])
+            code, consumed = [], 0
+            for instruction in disassembler.disasm(raw, 0x200):
+                code.extend(translator.translate_instruction(instruction.address, instruction.mnemonic,
+                    instruction.op_str, bytes(instruction.bytes), 0x200, 0x200 + len(raw)))
+                consumed += instruction.size
+            self.assertEqual(consumed, len(raw), case['raw'])
+            operations.append(f'case {index}: {{ ' + '\n'.join(code) + ' } break;')
+        generator = CodeGenerator(None, None, None, str(self.root))
+        generator._generate_registration([])
+        (self.root / 'recomp_funcs.h').write_text(generator.sources['recomp_funcs.h'])
+        source = self.root / 'status.c'
+        executable = self.root / ('status.exe' if sys.platform == 'win32' else 'status')
+        source.write_text('''#include <genrecomp/genrecomp.h>
+#include <setjmp.h>
+#include <stdio.h>
+#include <string.h>
+#include "recomp_funcs.h"
+M68kContext g_m68k;
+static unsigned current, position, end, bad_access;
+static uint32_t fault_address;
+static jmp_buf fault;
+_Noreturn void recomp_m68k_privilege_violation(uint32_t pc) { fault_address = pc; longjmp(fault, 1); }
+#define CHECK(c) do { if (!(c)) { fprintf(stderr, "status case=%u line=%d: %s\\n", current, __LINE__, #c); return 1; } } while (0)
+static const struct { char direction; uint32_t address; uint16_t value; } events[] = {
+''' + ',\n'.join(events) + '''
+};
+static uint16_t access(char direction, uint32_t address, uint16_t value) {
+    if (position >= end) { bad_access = 1; return 0; }
+    unsigned i = position++;
+    if (events[i].direction != direction || events[i].address != address
+        || (direction == 'w' && events[i].value != value)) bad_access = 1;
+    return direction == 'r' ? events[i].value : 0;
+}
+uint16_t bus_read16(uint32_t address) { return access('r', address, 0); }
+void bus_write16(uint32_t address, uint16_t value) { (void)access('w', address, value); }
+uint8_t bus_read8(uint32_t address) { (void)address; bad_access = 1; return 0; }
+uint32_t bus_read32(uint32_t address) { (void)address; bad_access = 1; return 0; }
+void bus_write8(uint32_t address, uint8_t value) { (void)address; (void)value; bad_access = 1; }
+void bus_write32(uint32_t address, uint32_t value) { (void)address; (void)value; bad_access = 1; }
+static void execute(unsigned operation) {
+    switch (operation) {
+''' + '\n'.join(operations) + '''
+    }
+}
+static const struct {
+    uint32_t d[8], a[8], after_d[8], after_a[8];
+    uint32_t usp, ssp, after_usp, after_ssp;
+    unsigned sr, after_sr, first, end, fault_pc;
+} cases[] = {
+''' + ',\n'.join(rows) + '''
+};
+int main(void) {
+    for (current = 0; current < sizeof(cases)/sizeof(cases[0]); current++) {
+        memset(&g_m68k, 0, sizeof(g_m68k));
+        m68k_set_sr((uint16_t)cases[current].sr); /* Initialise mode before raw bank/register state. */
+        memcpy(g_m68k.d, cases[current].d, sizeof(g_m68k.d));
+        memcpy(g_m68k.a, cases[current].a, sizeof(g_m68k.a));
+        g_m68k.usp = cases[current].usp; g_m68k.ssp = cases[current].ssp;
+        g_m68k.pc = 0xDEADBEEF; g_m68k.cycles = 42; g_m68k.target_cycles = 100;
+        position = cases[current].first; end = cases[current].end; bad_access = fault_address = 0;
+        if (!setjmp(fault)) execute(current);
+        CHECK(fault_address == cases[current].fault_pc);
+        CHECK(!bad_access && position == end);
+        CHECK(!memcmp(g_m68k.d, cases[current].after_d, sizeof(g_m68k.d)));
+        CHECK(!memcmp(g_m68k.a, cases[current].after_a, sizeof(g_m68k.a)));
+        CHECK(g_m68k.usp == cases[current].after_usp && g_m68k.ssp == cases[current].after_ssp);
+        CHECK(m68k_get_sr() == cases[current].after_sr);
+        CHECK(g_m68k.pc == 0xDEADBEEF && g_m68k.cycles == 42 && g_m68k.target_cycles == 100);
+    }
+    return 0;
+}
+''', encoding='utf-8')
+        result = subprocess.run([compiler, '-std=c17', '-O2', '-I', str(Path(__file__).resolve().parents[2] / 'include'),
+                                 str(source), '-o', str(executable)], capture_output=True, text=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        run = subprocess.run([str(executable)], capture_output=True, text=True, timeout=15)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+
     def _check_ordered_memory_execution(self, cases):
         compiler = shutil.which('gcc') or shutil.which('clang')
         if compiler is None:

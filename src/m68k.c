@@ -12,6 +12,7 @@
 #include "genrecomp/func_table.h"
 #include <string.h>
 #include <stdio.h>
+#include <stdlib.h>
 
 M68kContext g_m68k;
 
@@ -31,6 +32,12 @@ void recomp_m68k_reset(void) {
     g_m68k.target_cycles = 0;
 }
 
+_Noreturn void recomp_m68k_privilege_violation(uint32_t address) {
+    fprintf(stderr, "genrecomp: privilege violation at $%06X (SR=$%04X): "
+            "architectural privilege exceptions are not implemented\n", address, m68k_get_sr());
+    exit(EXIT_FAILURE);
+}
+
 void recomp_m68k_exception(uint8_t vector) {
     /*
      * M68K exception processing:
@@ -45,12 +52,9 @@ void recomp_m68k_exception(uint8_t vector) {
      */
     uint16_t old_sr = m68k_get_sr();
 
-    /* Enter supervisor mode */
-    if (!g_m68k.flag_S) {
-        g_m68k.usp = g_m68k.a[7];
-        g_m68k.a[7] = g_m68k.ssp;
-        g_m68k.flag_S = true;
-    }
+    /* Select the supervisor stack and disable tracing in the handler. */
+    m68k_set_supervisor(true);
+    g_m68k.flag_T = false;
 
     /* Push PC (long) then SR (word) onto supervisor stack */
     g_m68k.a[7] -= 4;
@@ -77,8 +81,9 @@ void recomp_m68k_exception(uint8_t vector) {
     g_m68k.a[7] += 2;
     g_m68k.pc = bus_read32(g_m68k.a[7]);
     g_m68k.a[7] += 4;
-    m68k_set_sr(restored_sr);
+    /* Save the popped supervisor SP before SR can select the user bank. */
     g_m68k.ssp = g_m68k.a[7];
+    m68k_set_sr(restored_sr);
 }
 
 uint8_t g_m68k_irq_pending;  /* highest requested level not yet taken */
@@ -97,7 +102,8 @@ void recomp_m68k_interrupt(uint8_t level) {
      * middle of a bus access, possibly between setting flags and branching
      * on them, so everything is restored here, not only what RTE would. */
     M68kContext saved = g_m68k;
-    g_m68k.flag_S = true;
+    m68k_set_supervisor(true);
+    g_m68k.flag_T = false;
     g_m68k.int_mask = level;
     func_table_call(bus_read32((uint32_t)(24 + level) * 4));
     g_m68k = saved;

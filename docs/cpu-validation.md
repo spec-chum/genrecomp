@@ -3,7 +3,8 @@
 CPU tests exercise emitted C and the register/flag/bus model without a ROM or
 VDP. Passing these checks is not full 68000 conformance or proof that a game
 works. Exception entry, PC/prefetch state, trace and cycle timing remain outside
-the external runners' current scope.
+the external runners' current scope. Trace-bit storage is tested separately;
+trace-exception delivery is not implemented.
 
 ## Native and generator regressions
 
@@ -54,6 +55,30 @@ If GCC's UBSan runtime is unavailable, replace `-fno-sanitize-recover=all` with
 `-fsanitize-undefined-trap-on-error`. This needs no sanitizer runtime, but failures
 produce a CPU trap instead of a diagnostic. Neither oracle establishes exception,
 instruction timing or full-machine correctness.
+
+## Status and stack banks
+
+`cpu_status` exhausts all 65,536 SR input words starting in both modes, and all
+256 CCR bytes in several control states. It checks the 68000 SR mask `0xA71F`,
+reserved-bit reads, trace-bit storage, unchanged control bits on CCR writes,
+same-mode A7 preservation and live USP/SSP bank switching. It also links the
+production CPU adapter against a stub bus to test reset, exception-frame SR
+restoration and interrupt entry from both modes. A separate subprocess verifies
+that privilege failures terminate with a diagnostic.
+
+Compiled generator regressions cover CCR/SR moves and immediate logic, word-sized
+operand accesses (including A7 updates before an SR bank switch), full-width
+USP transfers without CCR changes, and privilege guards before operand accesses.
+MOVE from SR remains legal in user mode on the 68000; MOVE from CCR is not a
+68000 instruction and fails generation. User-mode SR writes, USP transfers and
+RTE fail closed: architectural privilege-violation delivery is not implemented.
+
+A7 is authoritative for the active stack bank. The `usp`/`ssp` fields hold saved
+bank values and can be stale for the active bank until S changes. Internal
+`m68k_set_sr()` performs the switch but is not itself a privilege check, allowing
+reset/state initialisation and exception restoration to use it in either mode.
+These tests do not turn the existing exception/interrupt adapters into complete
+68000 exception machinery; see [recomp-runtime.md](recomp-runtime.md).
 
 ## External instruction vectors
 
@@ -114,7 +139,7 @@ Other instruction families and broader exception/control-flow coverage remain.
   resulting word and exactly one read/write on an isolated word bus.
 - The ABCD/DIVS runner uses an isolated sparse byte bus populated only from
   initial RAM. It checks D/A registers, unchanged saved USP/SSP fields,
-  implemented supervisor/interrupt-mask bits, defined flags, every resulting
+  implemented trace/supervisor/interrupt-mask bits, defined flags, every resulting
   RAM byte and per-byte operand read/write counts. Unknown addresses or reads
   without initial data fail. Instruction-fetch transactions are excluded from
   operand counts; access ordering and timing are not compared.

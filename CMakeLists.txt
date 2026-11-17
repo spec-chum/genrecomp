@@ -185,6 +185,14 @@ add_executable(genrecomp_test_cpu_arithmetic tests/test_cpu_arithmetic.c)
 target_include_directories(genrecomp_test_cpu_arithmetic PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
 add_test(NAME cpu_arithmetic COMMAND genrecomp_test_cpu_arithmetic)
 
+# Status/control regressions use the production CPU adapter with a stub bus.
+add_executable(genrecomp_test_status tests/test_status.c src/m68k.c)
+target_include_directories(genrecomp_test_status PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+add_test(NAME cpu_status COMMAND genrecomp_test_status)
+add_test(NAME cpu_privilege_guard COMMAND ${CMAKE_COMMAND}
+    "-DPROGRAM=$<TARGET_FILE:genrecomp_test_status>"
+    -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_privilege_failure.cmake)
+
 # Dispatcher success paths and fatal errors, without a hardware dependency.
 add_executable(genrecomp_test_dispatch tests/test_dispatch.c src/func_table.c)
 target_include_directories(genrecomp_test_dispatch PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)

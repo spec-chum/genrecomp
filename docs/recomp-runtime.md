@@ -66,6 +66,33 @@ instead of RAM and the screen went black after the SEGA logo. The macros now
 merge: `(dst) = ((dst) & ~0xFFFFu) | (uint16_t)result`, which is also correct
 for the sized temporaries generated for memory operands.
 
+## CCR, SR and stack banks (`include/genrecomp/m68k.h`)
+
+CCR writes affect only X/N/Z/V/C. The 68000 SR implements T/S/I2-I0 and CCR
+(mask `0xA71F`); reserved bits read as zero. T is stored and cleared on handler
+entry, but trace-exception delivery is not implemented.
+
+A7 is canonical for the active stack. The saved `usp`/`ssp` fields can be stale
+for that bank while A7 changes. An S transition saves the live A7 into the old
+bank and loads the other bank; same-mode SR writes must not reload a stale SP.
+Use `m68k_set_sr()` or `m68k_set_supervisor()` for transitions, not a direct S
+assignment. The SR setter is an internal state operation, not a privilege check.
+
+Generated SR writes, USP transfers and RTE check supervisor mode before operand
+access. A user-mode attempt terminates with the exact instruction address and SR,
+not a fabricated privilege exception. MOVE from SR is legal in user mode on the
+68000, whereas MOVE from CCR requires a later CPU and fails generation. MOVE to
+CCR consumes a word operand but changes only the low five bits; USP moves are
+full-width address-register transfers and do not change CCR. Regenerate and
+rebuild title code to pick up these translations and privilege guards; rebuilding
+the runtime library alone is insufficient.
+
+The synchronous exception adapter saves SR before clearing T/selecting SSP. It
+pops the entire supervisor frame before restoring SR, so a return to user mode
+does not overwrite saved SSP with USP. Generated RTE still returns to that C
+adapter; arbitrary guest exception returns, precise fault PCs, trace delivery
+and instruction-boundary exception timing remain incomplete.
+
 ## Tail jumps (`src/func_table.c`, `func_table_tail`)
 
 68K code jumps between routines with `JMP`/`BRA` and loops through such chains
@@ -118,8 +145,10 @@ real tail target, not an empty-tail sentinel.
 
 The VBlank callback runs inside some bus access of the main thread, which may
 sit between setting flags and branching on them. `recomp_m68k_interrupt`
-saves the whole CPU context and restores it afterwards, which is what the
-hardware's exception frame plus the handler's own saves amount to. It also
+saves the whole CPU context and restores it afterwards. This remains a shortcut:
+it does not build a hardware interrupt frame or support task switching. Handler
+entry selects SSP, clears T and raises the interrupt mask; restoration reinstates
+the original mode and stack-bank state along with the rest of the context. It also
 honours the SR mask: a masked level is held pending, and the bus clock takes
 it as soon as the mask drops. `genrecomp_vblank_irq()` raises level 6 only if
 VDP register 1's IE0 bit is set. Titles call it from their VBlank callback

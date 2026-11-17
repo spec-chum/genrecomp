@@ -99,9 +99,11 @@ class M68KTranslator:
         ops = self._split_operands(op_str) if op_str else []
 
         # ---- MOVE family ----
-        # Check SR/CCR first before generic move
+        # Special-register moves have their own width, flag and privilege rules.
+        if base == 'move' and any(o.strip().lower() == 'usp' for o in ops):
+            return self._gen_move_usp(ops, addr)
         if base == 'move' and any(o.strip().lower() in ('sr', 'ccr') for o in ops):
-            return self._gen_move_sr(ops, mnemonic)
+            return self._gen_move_sr(ops, addr)
         if base == 'move':
             return self._gen_move(ops, size)
         if base == 'movea':
@@ -171,22 +173,13 @@ class M68KTranslator:
         # Check for ANDI/ORI/EORI to SR/CCR first
         if base in ('andi', 'ori', 'eori') and len(ops) == 2:
             dst_lower = ops[1].strip().lower()
-            if dst_lower == 'sr':
+            if dst_lower in ('sr', 'ccr'):
                 imm = self._imm(ops[0])
-                if base == 'andi':
-                    return f'm68k_set_sr(m68k_get_sr() & {imm});'
-                elif base == 'ori':
-                    return f'm68k_set_sr(m68k_get_sr() | {imm});'
-                else:
-                    return f'm68k_set_sr(m68k_get_sr() ^ {imm});'
-            if dst_lower == 'ccr':
-                imm = self._imm(ops[0])
-                if base == 'andi':
-                    return f'm68k_set_ccr(m68k_get_ccr() & {imm});'
-                elif base == 'ori':
-                    return f'm68k_set_ccr(m68k_get_ccr() | {imm});'
-                else:
-                    return f'm68k_set_ccr(m68k_get_ccr() ^ {imm});'
+                if imm is None:
+                    return None
+                operator = {'andi': '&', 'ori': '|', 'eori': '^'}[base]
+                statement = f'm68k_set_{dst_lower}(m68k_get_{dst_lower}() {operator} {imm});'
+                return f'{self._privilege_guard(addr)} {statement}' if dst_lower == 'sr' else statement
         if base in ('and', 'andi'):
             return self._gen_logic('AND', ops, size)
         if base in ('or', 'ori'):
@@ -253,7 +246,7 @@ class M68KTranslator:
         if mnemonic == 'rts':
             return '{ func_table_rts(); return; }'
         if mnemonic == 'rte':
-            return 'return; /* RTE */'
+            return f'{self._privilege_guard(addr)} return; /* RTE */'
         if mnemonic == 'rtr':
             return '{ uint16_t _sr = bus_read16(g_m68k.a[7]); g_m68k.a[7] += 2; m68k_set_ccr((uint8_t)_sr); func_table_rts(); return; }'
 
@@ -276,12 +269,6 @@ class M68KTranslator:
         # ---- Stack ----
         if mnemonic == 'nop':
             return '/* nop */'
-
-        # ---- SR/CCR ----
-        if 'andi' in mnemonic and 'sr' in op_str.lower():
-            return self._gen_andi_sr(ops)
-        if 'ori' in mnemonic and 'sr' in op_str.lower():
-            return self._gen_ori_sr(ops)
 
         # ---- TRAP ----
         if base == 'trap':
@@ -1269,22 +1256,42 @@ class M68KTranslator:
         ea_addr = self._ea_addr(ops[0])
         return f'bus_write8({ea_addr}, 0x00);'
 
-    def _gen_move_sr(self, ops, mnemonic):
-        if 'sr' in ops[0].lower():
-            # MOVE SR, <ea>
+    @staticmethod
+    def _privilege_guard(addr):
+        return f'if (!g_m68k.flag_S) {{ recomp_m68k_privilege_violation(0x{addr:06X}); }}'
+
+    def _gen_move_sr(self, ops, addr):
+        if len(ops) != 2:
+            return None
+        source, destination = (operand.strip().lower() for operand in ops)
+        if source == 'ccr':
+            raise ValueError('MOVE from CCR is not a 68000 instruction')
+        if source == 'sr':
+            # Unlike later processors, the 68000 permits this in user mode.
+            if destination in ('sr', 'ccr', 'usp') or re.fullmatch(r'a[0-7]|sp', destination):
+                return None
             return self._ea_write(ops[1], 16, 'm68k_get_sr()')
+        if re.fullmatch(r'a[0-7]|sp', source):
+            return None
+        src = self._ea_read(ops[0], 16)
+        if destination == 'ccr':
+            return f'm68k_set_ccr((uint8_t)({src}));'
+        if destination == 'sr':
+            return f'{self._privilege_guard(addr)} m68k_set_sr({src});'
+        return None
+
+    def _gen_move_usp(self, ops, addr):
+        if len(ops) != 2:
+            return None
+        source, destination = (operand.strip().lower() for operand in ops)
+        if source == 'usp' and re.fullmatch(r'a[0-7]|sp', destination):
+            statement = f'{self._reg(destination)} = g_m68k.usp;'
+        elif destination == 'usp' and re.fullmatch(r'a[0-7]|sp', source):
+            statement = f'g_m68k.usp = {self._reg(source)};'
         else:
-            # MOVE <ea>, SR
-            src = self._ea_read(ops[0], 16)
-            return f'm68k_set_sr({src});'
-
-    def _gen_andi_sr(self, ops):
-        imm = self._imm(ops[0])
-        return f'm68k_set_sr(m68k_get_sr() & {imm});'
-
-    def _gen_ori_sr(self, ops):
-        imm = self._imm(ops[0])
-        return f'm68k_set_sr(m68k_get_sr() | {imm});'
+            return None
+        # Always a long address-register transfer; CCR is unaffected.
+        return f'{self._privilege_guard(addr)} {statement}'
 
     def _parse_branch_target(self, op):
         op = op.strip()
@@ -1503,7 +1510,7 @@ class CodeGenerator:
             # Conditional returns (inside if) still need fall-through.
             last_code = lines[-1].strip() if lines else ''
             needs_fallthrough = True
-            if last_code == 'return;' or last_code == 'return; /* RTE */':
+            if last_code == 'return;' or last_code.endswith('return; /* RTE */'):
                 needs_fallthrough = False
             elif '{ func_table_call(' in last_code and 'return; }' in last_code and not last_code.startswith('if'):
                 needs_fallthrough = False

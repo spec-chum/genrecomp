@@ -20,7 +20,8 @@ typedef struct M68kContext {
     /* Address registers A0-A7 (A7 aliases current stack pointer) */
     uint32_t a[8];
 
-    /* Stack pointers (A7 switches between these based on supervisor mode) */
+    /* Saved stack banks. A7 is canonical for the active bank; its saved
+     * field may be stale until an S transition saves the current A7. */
     uint32_t usp;   /* User Stack Pointer */
     uint32_t ssp;   /* Supervisor Stack Pointer */
 
@@ -34,7 +35,8 @@ typedef struct M68kContext {
     bool flag_N;    /* Negative */
     bool flag_X;    /* Extend (like carry, but sticky) */
 
-    /* Supervisor state */
+    /* Control state (trace bit storage, not trace-exception delivery) */
+    bool flag_T;    /* 68000 trace bit, SR bit 15 */
     bool flag_S;    /* Supervisor mode */
     uint8_t int_mask; /* Interrupt priority mask (3 bits, 0-7) */
 
@@ -68,17 +70,33 @@ static inline void m68k_set_ccr(uint8_t ccr) {
     g_m68k.flag_X = (ccr & 0x10) != 0;
 }
 
-/* SR = supervisor bits (high byte) + CCR (low byte) */
+/* 68000 SR implements only T/S/I2-I0/XNZVC (mask 0xA71F).
+ * Reserved bits read as zero; CCR writes never change control state. */
 static inline uint16_t m68k_get_sr(void) {
     uint16_t sr = (uint16_t)m68k_get_ccr();
+    if (g_m68k.flag_T) sr |= 0x8000;
     if (g_m68k.flag_S) sr |= 0x2000;
     sr |= (uint16_t)(g_m68k.int_mask & 0x07) << 8;
     return sr;
 }
 
+static inline void m68k_set_supervisor(bool supervisor) {
+    if (g_m68k.flag_S == supervisor) return;
+    if (g_m68k.flag_S) {
+        g_m68k.ssp = g_m68k.a[7];
+        g_m68k.a[7] = g_m68k.usp;
+    } else {
+        g_m68k.usp = g_m68k.a[7];
+        g_m68k.a[7] = g_m68k.ssp;
+    }
+    g_m68k.flag_S = supervisor;
+}
+
+/* Internal state setter: generated privileged instructions must check S first. */
 static inline void m68k_set_sr(uint16_t sr) {
-    m68k_set_ccr((uint8_t)(sr & 0xFF));
-    g_m68k.flag_S = (sr & 0x2000) != 0;
+    m68k_set_supervisor((sr & 0x2000) != 0);
+    m68k_set_ccr((uint8_t)sr);
+    g_m68k.flag_T = (sr & 0x8000) != 0;
     g_m68k.int_mask = (uint8_t)((sr >> 8) & 0x07);
 }
 
@@ -1004,6 +1022,10 @@ static inline uint32_t m68k_asl(uint32_t value, unsigned count, unsigned width) 
 
 /* Reset CPU to power-on state */
 void recomp_m68k_reset(void);
+
+/* Fail closed on privileged instructions in user mode. Does not return;
+ * architectural privilege exception entry/continuation is not implemented. */
+void recomp_m68k_privilege_violation(uint32_t address);
 
 /* Handle exceptions (interrupts, traps, etc.) */
 void recomp_m68k_exception(uint8_t vector);

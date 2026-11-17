@@ -97,10 +97,12 @@ int main(void) {
     for (unsigned i = 0; i < sizeof(cases)/sizeof(cases[0]); i++) {
         const Case *test = &cases[i];
         memset(&g_m68k, 0, sizeof(g_m68k));
+        /* Select mode before restoring raw bank/register state: SR writes
+         * now perform real A7 bank transitions rather than just setting S. */
+        m68k_set_sr(test->sr_before);
         memcpy(g_m68k.d, test->before, sizeof(g_m68k.d));
         memcpy(g_m68k.a, test->before + 8, sizeof(g_m68k.a));
         g_m68k.usp = test->usp; g_m68k.ssp = test->ssp;
-        m68k_set_sr(test->sr_before);
         cell_count = test->count;
         memcpy(memory, initial_cells + test->offset, cell_count * sizeof(*memory));
         memset(read_counts, 0, cell_count * sizeof(*read_counts));
@@ -111,7 +113,7 @@ int main(void) {
                || memcmp(g_m68k.a, test->after + 8, sizeof(g_m68k.a)) != 0
                || g_m68k.usp != test->usp || g_m68k.ssp != test->ssp;
         unsigned difference = m68k_get_sr() ^ test->sr_after;
-        unsigned defined = difference & (test->flag_mask | 0x2700);
+        unsigned defined = difference & (test->flag_mask | 0xA700);
         int flag = defined != 0;
         int bad_memory = 0, bad_access = bus_errors != 0;
         for (unsigned n = 0; n < cell_count; n++) {
