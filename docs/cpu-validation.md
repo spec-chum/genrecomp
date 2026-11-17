@@ -142,8 +142,9 @@ access and an oversized GPGX budget caught before a second instruction executes.
 Initial default run: **26,560 inputs, 560 encodings, 26,304 executed, 256
 zero-divisor skips, 26,272 matches and 32 defined disagreements**. All disagreements
 are signed `INT32_MIN / -1`: GPGX explicitly produces zero and clears V, whereas
-our helper retains the dividend and sets V. This is an unresolved disagreement,
-not an automatic verdict against either implementation. The available
+our helper retains the dividend and sets V. This was not automatically treated
+as a verdict against either implementation; the focused WinUAE milestone below
+now supplies executed corroboration for our handling. The available
 SingleStepTests DIVS file has no register/immediate example for that exact corner.
 Excluded-flag differences occur in 409 cases: 377 otherwise match and 32 overlap
 with the DIVS disagreements. These counters are not disjoint. No CPU implementation
@@ -158,6 +159,63 @@ The reference binary is **non-commercial**: it compiles unchanged GPGX sources
 in place, preserving GPGX and Karl Stenerud/Musashi notices (see [NOTICE](../NOTICE)
 and the submodule's `core/m68k/readme.txt`). No GPGX instruction implementation is
 copied into the MIT helper library.
+
+## Focused WinUAE DIVS corpus
+
+`tools/validation/check_winuae.py` imports an **external**, version-16 WinUAE
+cputest JSONL export and uses the existing generated-C/GPGX runner once. It
+compares WinUAE vs generated C, WinUAE vs GPGX, and GPGX vs generated C. It does
+not compile or link WinUAE into that binary.
+
+```bash
+python tools/validation/check_winuae.py --corpus /path/to/corpus.jsonl --output build/validation/winuae
+python tools/validation/test_winuae.py
+```
+
+The external build/export recipe lives at
+`Tools/megadrive-toolkit/winuae-cputest/README.md` in the companion workspace. It pins `emoon/m68k_cpu_tester_api` revision
+`025b999239800357e95065fe5b9a15ea5b300fa7`, using its **matching bundled generator
+and reader**, not current WinUAE's different data format. The small milestone
+selects `DIVS.W D1,D0`, forces critical operands and nearby overflow/remainder
+boundaries, and exports all 32 initial CCR combinations. No game ROM is used.
+
+Validated corpus: **512 records, 16 operand pairs, all 32 initial CCR values**.
+WinUAE and generated C agree on all 512 defined-state comparisons. GPGX differs
+in 32, all `INT32_MIN / -1`: WinUAE retains `0x80000000`, sets V and clears C,
+agreeing with genrecomp rather than this pinned GPGX result. The three-way run
+therefore exits **1**. An independent wide-integer arithmetic check also agrees
+with all 512 WinUAE D0/defined-CCR expectations (256 ordinary, 256 overflow).
+Excluded-flag differences are 192 WinUAE/native, 144 WinUAE/GPGX and 136
+GPGX/native; these overlapping pairwise counts are not defined failures. Actual
+CLI replay reproduces all 32 GPGX/native disagreements. This is bounded emulator
+and arithmetic evidence, not new hardware verification or full CPU conformance.
+
+Each record has `schema: 1`, a normal differential `input`, an `expected` full
+D/A/PC/SR/USP/SSP snapshot, `exception: 0`, and producer/revision/data-version/CPU
+`provenance`. Source/data/binary hashes and forced operands accompany the export.
+The importer rejects empty, malformed, wrong-version, non-register DIVS,
+zero-divisor and exception inputs before building. Expected values are never
+instruction operands. All three snapshots, comparison masks, excluded-flag
+differences and per-record provenance remain in `results.jsonl`; defined
+failures also enter `mismatches.jsonl`. `summary.json` includes corpus and runner
+source hashes. Exit codes are 0 agreement, 1 defined disagreement, 2 invalid
+input/build/harness failure. Re-run the same corpus with a new `--output` to
+reproduce it independently of a seed or generation order.
+
+Masks are always recomputed from the input using the existing DIVS policy:
+`0x13` for quotient overflow, `0x1f` otherwise. The exporter retains original
+expected flags; neither WinUAE's undefined-flag mask nor another backend's V
+selects the comparison. Native PC is not maintained, and upstream test
+termination may include a neutral NOP, so expected PC remains diagnostic only.
+USP/SSP are carried through as preservation invariants for this register-only
+slice, not observations of a stack-bank transition. No timing, exception-frame,
+memory-EA or hardware-validation claim is made.
+
+The old portable reader is a narrowly adapted offline exporter, not a general
+68000 test runner. Keep UAE/GPL tooling, its notices and generated data external
+to the non-commercial GPGX executable. The wrapper's MIT licence does not
+relicense vendored UAE code; generated-data redistribution terms have not been
+established. Do not bundle the corpus in this repository.
 
 ## External instruction vectors
 
