@@ -22,12 +22,17 @@ import os
 from collections import defaultdict
 from capstone import Cs, CS_ARCH_M68K, CS_MODE_M68K_000
 
-def decode_control_target(code, addr):
-    """Physical 68000 branch/call target, or None for an indirect/invalid EA.
+def decode_control_operand(code, addr):
+    """Decode a static BRA/BSR/Bcc/DBcc/JSR/JMP target from the instruction bytes.
+
+    Returns ``(relative, raw)`` or None for an indirect/invalid EA. ``raw`` is
+    the unmasked 32-bit result: for PC-relative forms ``addr + 2 + displacement``
+    wrapped to 32 bits in physical coordinates (add a logical-PC bias to get the
+    architectural PC), for absolute forms the operand itself (absolute-short
+    sign-extended). Mask with 0xFFFFFF only to select a label/entry key.
 
     Decode the actual instruction, not Capstone's operand union: its ``imm``
     field also exists for register/indexed operands and is not a static target.
-    Absolute-short operands sign-extend before the external 24-bit selection.
     """
     if len(code) < 2:
         return None
@@ -38,23 +43,29 @@ def decode_control_target(code, addr):
             if len(code) < 4:
                 return None
             displacement = int.from_bytes(code[2:4], 'big', signed=True)
-        return (addr + 2 + displacement) & 0xFFFFFF
+        return True, (addr + 2 + displacement) & 0xFFFFFFFF
     if opcode & 0xF0F8 == 0x50C8:  # DBcc
         if len(code) < 4:
             return None
-        return (addr + 2 + int.from_bytes(code[2:4], 'big', signed=True)) & 0xFFFFFF
+        return True, (addr + 2 + int.from_bytes(code[2:4], 'big', signed=True)) & 0xFFFFFFFF
     if opcode & 0xFFC0 not in (0x4E80, 0x4EC0):  # JSR/JMP
         return None
     mode, register = (opcode >> 3) & 7, opcode & 7
     if mode != 7:
         return None
     if register == 0 and len(code) >= 4:
-        return int.from_bytes(code[2:4], 'big', signed=True) & 0xFFFFFF
+        return False, int.from_bytes(code[2:4], 'big', signed=True) & 0xFFFFFFFF
     if register == 1 and len(code) >= 6:
-        return int.from_bytes(code[2:6], 'big') & 0xFFFFFF
+        return False, int.from_bytes(code[2:6], 'big')
     if register == 2 and len(code) >= 4:
-        return (addr + 2 + int.from_bytes(code[2:4], 'big', signed=True)) & 0xFFFFFF
+        return True, (addr + 2 + int.from_bytes(code[2:4], 'big', signed=True)) & 0xFFFFFFFF
     return None  # PC-relative indexing is computed, not a static target.
+
+
+def decode_control_target(code, addr):
+    """Physical 24-bit label/entry key of a static control target, or None."""
+    decoded = decode_control_operand(code, addr)
+    return None if decoded is None else decoded[1] & 0xFFFFFF
 
 
 # ============================================================

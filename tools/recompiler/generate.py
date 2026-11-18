@@ -23,7 +23,7 @@ from capstone.m68k import *
 
 # Import the analyzer
 sys.path.insert(0, os.path.dirname(__file__))
-from analyze import GenesisROM, M68KAnalyzer, decode_control_target
+from analyze import GenesisROM, M68KAnalyzer, decode_control_operand
 
 
 # ============================================================
@@ -418,7 +418,7 @@ class M68KTranslator:
         m = re.match(r'^(-?\$?[\dA-Fa-f]+)\(pc\)$', op, re.I)
         if m:
             disp = self._parse_disp(m.group(1))
-            return f'bus_read{size}({disp})'  # PC-relative resolved by capstone
+            return f'bus_read{size}({self._logical_pc(disp)})'  # capstone resolved the physical address
 
         # d(PC, Xn.s) - PC relative indexed
         m = re.match(r'^(-?\$?[\dA-Fa-f]*)\(pc,\s*([da])([0-7])(?:\.(w|l))?(?:\s*\*\s*(\d+))?\)$', op, re.I)
@@ -436,7 +436,7 @@ class M68KTranslator:
                 idx = f'(int16_t)(uint16_t){idx}'
             if scale and scale != '1':
                 idx = f'(uint32_t)({idx}) * {scale}u'
-            return f'bus_read{size}((uint32_t)({disp}) + (uint32_t)({idx}))'
+            return f'bus_read{size}({self._logical_pc(disp)} + (uint32_t)({idx}))'
 
         # ($XXXX).w or ($XXXX).l - absolute
         m = re.match(r'^\(\$([0-9A-Fa-f]+)\)\.(w|l)$', op, re.I)
@@ -589,7 +589,7 @@ class M68KTranslator:
 
         m = re.match(r'^(-?\$?[\dA-Fa-f]+)\(pc\)$', op, re.I)
         if m:
-            return self._parse_disp(m.group(1))
+            return self._logical_pc(self._parse_disp(m.group(1)))
 
         # d(PC, Xn.s) - PC relative indexed
         m = re.match(r'^(-?\$?[\dA-Fa-f]*)\(pc,\s*([da])([0-7])(?:\.(w|l))?(?:\s*\*\s*(\d+))?\)$', op, re.I)
@@ -607,7 +607,7 @@ class M68KTranslator:
                 idx = f'(int16_t)(uint16_t){idx}'
             if scale and scale != '1':
                 idx = f'(uint32_t)({idx}) * {scale}u'
-            return f'((uint32_t)({disp}) + (uint32_t)({idx}))'
+            return f'({self._logical_pc(disp)} + (uint32_t)({idx}))'
 
         m = re.match(r'^\(\$([0-9A-Fa-f]+)\)\.(w|l)$', op, re.I)
         if m:
@@ -1146,33 +1146,62 @@ class M68KTranslator:
                     f'{after_read} M68K_{op}16(_tmp, 1); bus_write16(_ea, _tmp); }}')
         return None
 
+    @staticmethod
+    def _logical_pc(physical):
+        """Translated PC-relative constant -> current raw logical PC (physical + bias)."""
+        return f'func_table_logical_pc({physical})'
+
     def _is_local_target(self, target):
         """Check if target address is within current function."""
         return self.func_start <= target < self.func_end
 
+    def _control(self, raw_bytes, addr):
+        """Decode a static control target once: (key, C expression, local_ok, absolute_raw).
+
+        ``key`` is the masked 24-bit label/entry selector. The C expression is
+        the unmasked 32-bit physical sum plus the logical-PC bias for relative
+        forms (BRA/BSR/Bcc/DBcc/(d,PC)), or the operand's own raw address for
+        absolute JSR/JMP, which replaces the logical context. A local ``goto``
+        keeps the current bias, so it is only valid for a relative branch that
+        did not wrap through the 24-bit boundary."""
+        decoded = decode_control_operand(raw_bytes, addr)
+        if decoded is None:
+            return None
+        relative, raw = decoded
+        key = raw & 0xFFFFFF
+        expression = self._logical_pc(f'0x{raw:08X}u') if relative else f'0x{raw:08X}u'
+        local = relative and raw == key and self._is_local_target(key)
+        return key, expression, local, None if relative else raw
+
     def _gen_bra(self, ops, addr, raw_bytes):
-        target = decode_control_target(raw_bytes, addr)
-        if target is not None and self._is_local_target(target):
-            label = self.labels.get(target, f'loc_{target:06X}')
-            return f'goto {label};'
-        if target is not None:
-            return f'{{ func_table_call(0x{target:06X}); return; }}'
-        raise ValueError(f'unresolved BRA target: {ops[0]}')
+        control = self._control(raw_bytes, addr)
+        if control is None:
+            raise ValueError(f'unresolved BRA target: {ops[0]}')
+        target, expression, local, _ = control
+        if local:
+            return f'goto {self.labels.get(target, f"loc_{target:06X}")};'
+        return f'{{ func_table_call({expression}); return; }}'
 
     def _gen_bsr(self, ops, addr, raw_bytes):
-        target = decode_control_target(raw_bytes, addr)
-        if target is None:
+        control = self._control(raw_bytes, addr)
+        if control is None:
             raise ValueError(f'unresolved BSR target: {ops[0]}')
+        target, expression, _, _ = control
         label = self.labels.get(target, f'sub_{target:06X}')
-        return f'func_table_jsr(0x{target:06X}, 0x{self._ret:06X}); /* {label} */'
+        return (f'func_table_jsr({expression}, '
+                f'{self._logical_pc(f"0x{self._ret:06X}")}); /* {label} */')
 
     def _gen_jmp(self, ops, addr, raw_bytes):
-        target = decode_control_target(raw_bytes, addr)
-        if target is not None:
+        control = self._control(raw_bytes, addr)
+        if control is not None:
+            target, expression, _, absolute = control
             label = self.labels.get(target, f'sub_{target:06X}')
             if label.startswith('loc_'):
-                return f'goto {label};'
-            return f'{{ func_table_call(0x{target:06X}); return; }} /* {label} */'
+                if absolute is not None:  # Absolute JMP replaces the logical PC.
+                    return f'{{ func_table_set_logical_pc(0x{absolute:08X}u); goto {label}; }}'
+                if decode_control_operand(raw_bytes, addr)[1] == target:
+                    return f'goto {label};'  # No 24-bit wrap: bias is unchanged.
+            return f'{{ func_table_call({expression}); return; }} /* {label} */'
         cases = getattr(self, 'pc_switches', {}).get(addr)
         if cases:
             # Compiled switch: every case is a label in this function
@@ -1180,33 +1209,37 @@ class M68KTranslator:
             # Cases in this region are gotos; the rest become registered
             # entry points reached by tail jump (the region can end at the
             # JMP, leaving the case code in the next one).
+            # The computed raw target is the new logical PC in every case.
             body = ' '.join(
-                f'case 0x{t:06X}: goto {self.labels[t]};' if self._is_local_target(t)
-                else f'case 0x{t:06X}: {{ func_table_tail(0x{t:06X}); return; }}'
+                f'case 0x{t:06X}: {{ func_table_set_logical_pc(_j); goto {self.labels[t]}; }}'
+                if self._is_local_target(t)
+                else f'case 0x{t:06X}: {{ func_table_tail(_j); return; }}'
                 for t in sorted(set(cases)) if t < self.rom.size)
-            return (f'switch ((uint32_t)({ea_addr}) & 0x00FFFFFFu) {{ {body} '
-                    f'default: {{ func_table_call({ea_addr}); return; }} }} /* switch via {ops[0]} */')
+            return (f'{{ uint32_t _j = (uint32_t)({ea_addr}); switch (_j & 0x00FFFFFFu) {{ {body} '
+                    f'default: {{ func_table_call(_j); return; }} }} }} /* switch via {ops[0]} */')
         # True indirect JMP through register/EA
         ea_addr = self._ea_addr(ops[0])
         return f'{{ func_table_call({ea_addr}); return; }} /* JMP indirect via {ops[0]} */'
 
     def _gen_jsr(self, ops, addr, raw_bytes):
-        target = decode_control_target(raw_bytes, addr)
-        if target is not None:
+        control = self._control(raw_bytes, addr)
+        if control is not None:
+            target, expression, _, _ = control
             label = self.labels.get(target, f'sub_{target:06X}')
-            return f'func_table_jsr(0x{target:06X}, 0x{self._ret:06X}); /* {label} */'
+            return (f'func_table_jsr({expression}, '
+                    f'{self._logical_pc(f"0x{self._ret:06X}")}); /* {label} */')
         # True indirect JSR through register/EA: evaluate the EA before the push
         ea_addr = self._ea_addr(ops[0])
-        return f'{{ uint32_t _t = {ea_addr}; func_table_jsr(_t, 0x{self._ret:06X}); }} /* JSR indirect via {ops[0]} */'
+        return f'{{ uint32_t _t = {ea_addr}; func_table_jsr(_t, {self._logical_pc(f"0x{self._ret:06X}")}); }} /* JSR indirect via {ops[0]} */'
 
     def _gen_bcc(self, cc_macro, ops, addr, raw_bytes):
-        target = decode_control_target(raw_bytes, addr)
-        if target is not None and self._is_local_target(target):
-            label = self.labels.get(target, f'loc_{target:06X}')
-            return f'if ({cc_macro}) goto {label};'
-        if target is not None:
-            return f'if ({cc_macro}) {{ func_table_call(0x{target:06X}); return; }}'
-        raise ValueError(f'unresolved conditional branch target: {ops[0]}')
+        control = self._control(raw_bytes, addr)
+        if control is None:
+            raise ValueError(f'unresolved conditional branch target: {ops[0]}')
+        target, expression, local, _ = control
+        if local:
+            return f'if ({cc_macro}) goto {self.labels.get(target, f"loc_{target:06X}")};'
+        return f'if ({cc_macro}) {{ func_table_call({expression}); return; }}'
 
     def _gen_scc(self, cc_macro, ops):
         r = self._reg(ops[0])
@@ -1218,18 +1251,18 @@ class M68KTranslator:
 
     def _gen_dbcc(self, cc_macro, ops, addr, raw_bytes):
         r = self._reg(ops[0])
-        target = decode_control_target(raw_bytes, addr) if len(ops) > 1 else None
-        if r and target is not None:
-            if self._is_local_target(target):
-                label = self.labels.get(target, f'loc_{target:06X}')
-                if cc_macro == '0':
-                    return f'{{ int16_t _cnt = (int16_t)(uint16_t){r}; _cnt--; {r} = ({r} & 0xFFFF0000u) | (uint16_t)_cnt; if (_cnt != -1) goto {label}; }}'
-                return f'if (!({cc_macro})) {{ int16_t _cnt = (int16_t)(uint16_t){r}; _cnt--; {r} = ({r} & 0xFFFF0000u) | (uint16_t)_cnt; if (_cnt != -1) goto {label}; }}'
-            else:
-                # Cross-function DBcc — emit as call
-                if cc_macro == '0':
-                    return f'{{ int16_t _cnt = (int16_t)(uint16_t){r}; _cnt--; {r} = ({r} & 0xFFFF0000u) | (uint16_t)_cnt; if (_cnt != -1) {{ func_table_call(0x{target:06X}); return; }} }}'
-                return f'if (!({cc_macro})) {{ int16_t _cnt = (int16_t)(uint16_t){r}; _cnt--; {r} = ({r} & 0xFFFF0000u) | (uint16_t)_cnt; if (_cnt != -1) {{ func_table_call(0x{target:06X}); return; }} }}'
+        control = self._control(raw_bytes, addr) if len(ops) > 1 else None
+        if r and control is not None:
+            target, expression, local, _ = control
+            decrement = (f'int16_t _cnt = (int16_t)(uint16_t){r}; _cnt--; '
+                         f'{r} = ({r} & 0xFFFF0000u) | (uint16_t)_cnt; ')
+            if local:
+                action = f'goto {self.labels.get(target, f"loc_{target:06X}")};'
+            else:  # Cross-function DBcc, or one that wrapped: emit as a call.
+                action = f'{{ func_table_call({expression}); return; }}'
+            if cc_macro == '0':
+                return f'{{ {decrement}if (_cnt != -1) {action} }}'
+            return f'if (!({cc_macro})) {{ {decrement}if (_cnt != -1) {action} }}'
         return None
 
     def _gen_st(self, ops):
@@ -1486,7 +1519,7 @@ class CodeGenerator:
             if needs_fallthrough:
                 next_name = next_func['name']
                 lines.append(f'    /* Fall through to next function */')
-                lines.append(f'    func_table_tail(0x{next_func["start"]:06X}); /* {next_name} */')
+                lines.append(f'    func_table_tail(func_table_logical_pc(0x{next_func["start"]:06X})); /* {next_name} */')
 
         lines.append(f'}}')
 
@@ -1508,7 +1541,7 @@ class CodeGenerator:
                 self.cross_func_targets.add(addr_val)
                 line = line.replace(
                     f'goto {m.group(1)};',
-                    f'{{ func_table_call(0x{addr_val:06X}); return; }}'
+                    f'{{ func_table_call(func_table_logical_pc(0x{addr_val:06X})); return; }}'
                 )
             fixed_lines.append(line)
 
@@ -1527,7 +1560,9 @@ class CodeGenerator:
         # Also track all func_table_call targets already in the code
         # (from translator's _gen_bsr, _gen_bcc, etc.)
         for line in fixed_lines:
-            for m in re.finditer(r'func_table_(?:call|tail|jsr)\(0x([0-9A-Fa-f]+)[,)]', line):
+            for m in re.finditer(r'func_table_(?:call|tail|jsr)\((?:func_table_logical_pc\()?0x([0-9A-Fa-f]+)u?[,)]', line):
+                self.cross_func_targets.add(int(m.group(1), 16) & 0xFFFFFF)
+            for m in re.finditer(r'case 0x([0-9A-Fa-f]+): \{ func_table_tail\(_j\)', line):
                 self.cross_func_targets.add(int(m.group(1), 16))
 
         return fixed_lines

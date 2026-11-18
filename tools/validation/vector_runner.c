@@ -3,11 +3,16 @@
  * cpu-cases.h is generated under build/validation by check_cpu.py.
  */
 #include <genrecomp/m68k.h>
+#include <genrecomp/func_table.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 M68kContext g_m68k;
+
+/* Standalone vectors decode at their supplied logical PC, so there is no
+ * translated-entry bias to add. No control transfers run in this harness. */
+uint32_t func_table_logical_pc(uint32_t pc) { return pc; }
 typedef struct {
     uint32_t address;
     uint8_t before, after, initialized;

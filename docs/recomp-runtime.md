@@ -108,15 +108,20 @@ agree on this selection; zero and bit 0 are not discarded. JSR still writes the
 full 32-bit supplied return word and adjusts A7 in 32-bit arithmetic. Diagnostic
 targets/shadow-stack keys are canonical, but register dumps retain raw values.
 
-**PC limitation:** code is translated once at its physical ROM address. Entering
-it through `$AB000300` reaches the `$000300` translation, but does not propagate
-that logical PC alias into the callee's compiled PC-relative LEA/PEA constants
-or return words. `g_m68k.pc` is not maintained per instruction. GPGX retains a
-raw PC in its core; no full architectural-PC equivalence is claimed here.
-Preserving a supplied return word is not proof that every generated return word
-is architecturally correct under aliased execution. This needs explicit PC
-tracking, not masking all CPU registers. Odd-word faults, executable banking and
-exact prefetch/exception PCs also remain outside this change.
+**Logical PC:** code is translated once at its physical address, but the
+dispatcher tracks a bias (`raw_entry - canonical_entry`) for the running
+function. PC-relative effective addresses (operands, LEA/PEA) and BSR/JSR return
+words are emitted as `func_table_logical_pc(physical)` (physical + bias, 32-bit
+wrap). Relative BRA/BSR/Bcc/DBcc/`(d,PC)` targets pass such a logical value and
+keep the context; absolute (`JSR/JMP xxx`) and register-derived targets pass
+their own raw address and replace it; redirected RTS passes the raw popped word;
+a normal RTS resumes the caller at its bias plus (popped raw - expected raw), so an exact
+return restores it and a same-physical alias rebases it. Relative control targets keep the
+unmasked 32-bit physical sum until the bias is added. Entry, tail, interrupt/exception handler
+calls and switch cases derive it from the raw target. Dispatch keys, labels and
+shadow-stack entries stay canonical 24-bit. Not covered: odd-word faults,
+exact prefetch/exception PCs (`g_m68k.pc` is still not maintained per
+instruction), executable banking, timing, and RTE (which returns by C unwinding).
 
 ## Tail jumps (`src/func_table.c`, `func_table_tail`)
 

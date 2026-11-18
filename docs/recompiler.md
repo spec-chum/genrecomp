@@ -64,8 +64,8 @@ raw 32-bit metadata. Heuristic longword-table and `MOVE.L #imm` scans still
 require untagged ROM-range values: arbitrary VDP commands or data must not become
 code pointers merely because their low 24 bits happen to point into the ROM.
 
-`decode_control_target()` reads the original 68000 encoding for branches,
-DBcc, JSR and JMP. Absolute-short targets sign-extend before physical selection;
+`decode_control_operand()` reads the original 68000 encoding for branches,
+DBcc, JSR and JMP. `decode_control_target()` takes its low 24 bits for discovery. Absolute-short targets sign-extend before physical selection;
 PC displacements use opcode PC + 2. An/indexed control operands remain indirect:
 Capstone's overlapping operand-union `imm` field is not evidence of a static
 target. Analyzer discovery and generated control flow share this decoder.
@@ -73,9 +73,10 @@ EA arithmetic remains 32-bit, with unsigned additions/index scaling to avoid
 host signed overflow. A register loaded by LEA or a value pushed by PEA is not
 bus-masked. This is not new support for later-CPU scaled addressing forms.
 
-Regenerate title sources after these changes. The current physical code-key
-model does not track a caller's upper-byte PC alias through the callee's
-PC-relative constants/return-word generation; see `recomp-runtime.md`.
+Regenerate title sources after these changes. Translated control flow retains
+32-bit logical PCs alongside 24-bit dispatch keys. Relative targets keep the
+full sum until the logical bias is added; PC-relative operands and return words
+also use the bias. See `recomp-runtime.md` for limits.
 
 ## Emitting C (`generate.py`)
 

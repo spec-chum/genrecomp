@@ -75,9 +75,14 @@ vectors/seeds/tables and rejection of arbitrary tagged data as heuristic code
 pointers. Compiled emitted C uses the production dispatcher, preserving high
 register/stack bits; LEA/PEA and indexed EA arithmetic also run under UBSan trap
 mode. A negative control before dispatcher integration failed at `$AB000300`.
-These are address-selection/translation regressions, not full logical-PC alias
-conformance: PC-relative constants and callee return-word generation still use
-physical translated PCs (see `recomp-runtime.md`).
+`test_logical_pc_propagates_through_emitted_control_flow` runs emitted C through the
+dispatcher for alias entries `$AB000300`/`$FF000300` versus canonical: PC-relative
+LEA/PEA, nested BSR return words, absolute/indirect JSR re-basing, caller-context
+restoration, redirected RTS and 32-bit wrap. Separate compiled tests exercise
+forward and backward targets across the 24-bit boundary and RTS continuations
+whose popped return word changes the alias but not the physical entry. These
+are logical-PC translation regressions, not exception/prefetch PC conformance (see
+`recomp-runtime.md`).
 
 ## Status and stack banks
 

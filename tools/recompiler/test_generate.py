@@ -2,6 +2,7 @@
 import contextlib
 import io
 from pathlib import Path
+import re
 import shutil
 import struct
 import subprocess
@@ -11,7 +12,7 @@ from types import SimpleNamespace
 import unittest
 
 from generate import CodeGenerator, GenerationError, M68KTranslator, TranslationError
-from analyze import GenesisROM, M68KAnalyzer, decode_control_target
+from analyze import GenesisROM, M68KAnalyzer, decode_control_operand, decode_control_target
 
 
 class GenerationTests(unittest.TestCase):
@@ -590,7 +591,7 @@ int main(void) {
 }
 ''', encoding='utf-8')
         compile_result = subprocess.run([compiler, '-std=c17', '-O2', '-I', str(Path(__file__).resolve().parents[2] / 'include'),
-                                         str(source), '-o', str(executable)], capture_output=True, text=True, timeout=60)
+                                         str(source), str(Path(__file__).resolve().parents[2] / 'src/func_table.c'), '-o', str(executable)], capture_output=True, text=True, timeout=60)
         self.assertEqual(compile_result.returncode, 0, compile_result.stdout + compile_result.stderr)
         run = subprocess.run([str(executable)], capture_output=True, text=True, timeout=15)
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
@@ -775,6 +776,325 @@ int main(void) {
                                capture_output=True, text=True, timeout=60)
         self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
         run = subprocess.run([str(executable)], capture_output=True, text=True, timeout=15)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+
+    def test_logical_pc_propagates_through_emitted_control_flow(self):
+        """Alias entry keeps PC-relative values and return words logical.
+
+        Relative BSR/BRA/PEA/LEA inherit the entry's upper byte; absolute and
+        register-derived JSR/RTS targets supply a fresh raw address; a normal
+        return restores the caller's context. Expected values are ISA
+        arithmetic (instruction address + 2 + displacement), not decoder output."""
+        compiler = shutil.which('gcc') or shutil.which('clang')
+        if not compiler:
+            self.skipTest('compiled emitted-C check requires GCC or Clang')
+        from capstone import Cs, CS_ARCH_M68K, CS_MODE_M68K_000
+        decoder = Cs(CS_ARCH_M68K, CS_MODE_M68K_000)
+
+        def emit(address, raw):
+            code = bytes.fromhex(raw)
+            insn = next(decoder.disasm(code, address, count=1))
+            lines = M68KTranslator(None, {}).translate_instruction(
+                address, insn.mnemonic, insn.op_str, code, address & ~0xF, (address & ~0xF) + 0xC)
+            # CodeGenerator turns jumps out of a function into tail calls.
+            return '\n    '.join(re.sub(r'func_table_call\(([^;]*)\); return;',
+                                       r'func_table_tail(\1); return;', line) for line in lines)
+        sequence = lambda *items: '\n    '.join(emit(a, r) for a, r in items)
+        functions = {
+            # entry: LEA (4,PC),A0 / BSR.W $310 / LEA (4,PC),A2 / RTS
+            0x300: sequence((0x300, '41fa0004'), (0x304, '6100000a'), (0x308, '45fa0004'), (0x30c, '4e75')),
+            # callee: LEA, MOVE.L (A7),D2, JSR $340.l, LEA, JSR (A5), RTS
+            0x310: sequence((0x310, '43fa0004'), (0x314, '2417'), (0x316, '4eb900000340'),
+                            (0x31c, '47fa0004')) + '\n    g_m68k.a[5] = 0xCD000350u;\n    '
+                   + sequence((0x320, '4e95'), (0x322, '4e75')),
+            0x340: sequence((0x340, '49fa0004'), (0x344, '2617'), (0x346, '4e75')),
+            0x350: sequence((0x350, '4dfa0004'), (0x354, '2817'), (0x356, '4e75')),
+            # PEA (4,PC); BRA.W $370 -> RTS; continuation $366: LEA (4,PC),A1 / RTS
+            0x360: sequence((0x360, '487a0004'), (0x364, '6000000a')),
+            0x370: sequence((0x370, '4e75')),
+            0x366: sequence((0x366, '43fa0004'), (0x36a, '4e75')),
+        }
+        source = ['''#include <genrecomp/m68k.h>
+#include <genrecomp/func_table.h>
+#include <genrecomp/bus.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#define CHECK(c) do { if (!(c)) { fprintf(stderr, "line=%d: %s\\n", __LINE__, #c); exit(2); } } while (0)
+M68kContext g_m68k;
+static uint8_t memory[0x10000];
+uint32_t bus_read32(uint32_t a) {
+    a &= 0xFFFFFFu; CHECK(a <= sizeof(memory) - 4);
+    return ((uint32_t)memory[a] << 24) | ((uint32_t)memory[a+1] << 16) | ((uint32_t)memory[a+2] << 8) | memory[a+3];
+}
+void bus_write32(uint32_t a, uint32_t v) {
+    a &= 0xFFFFFFu; CHECK(a <= sizeof(memory) - 4);
+    for (unsigned i = 0; i < 4; i++) memory[a + 3 - i] = (uint8_t)(v >> (8 * i));
+}
+uint16_t bus_read16(uint32_t a) { (void)a; CHECK(0); return 0; }
+void bus_write16(uint32_t a, uint16_t v) { (void)a; (void)v; CHECK(0); }
+uint8_t bus_read8(uint32_t a) { (void)a; CHECK(0); return 0; }
+void bus_write8(uint32_t a, uint8_t v) { (void)a; (void)v; CHECK(0); }
+''']
+        for address, body in functions.items():
+            source.append(f'static void f{address:03X}(void) {{\n    {body}\n}}')
+        source.append('''
+/* Redirect source: push a raw continuation word, then BRA to an RTS. */
+static void raw_push(void) {
+    g_m68k.a[7] -= 4; bus_write32(g_m68k.a[7], 0xEF000366u);
+    func_table_tail(func_table_logical_pc(0x370));
+}
+/* Boundary: a function at $FFFFFC entered at raw $FFFFFFFC; +6 wraps to 2. */
+static void boundary(void) {
+    g_m68k.a[0] = func_table_logical_pc(0x1000002u);
+    func_table_tail(func_table_logical_pc(0x1000004u)); /* raw $00000004 */
+}
+static void wrapped(void) { g_m68k.a[1] = func_table_logical_pc(0x6u); }
+
+static void reset(void) {
+    memset(&g_m68k, 0, sizeof g_m68k); func_table_init();
+    func_table_register(0x300, f300); func_table_register(0x310, f310);
+    func_table_register(0x340, f340); func_table_register(0x350, f350);
+    func_table_register(0x360, f360); func_table_register(0x366, f366);
+    func_table_register(0x370, f370); func_table_register(0x380, raw_push);
+    func_table_register(0xFFFFFC, boundary); func_table_register(0x4, wrapped);
+    g_m68k.a[7] = 0x9000;
+}
+static void check_main(uint32_t hi) {
+    reset();
+    CHECK(func_table_jsr(hi | 0x300, hi | 0x400));
+    CHECK(g_m68k.a[0] == (hi | 0x306) && g_m68k.a[2] == (hi | 0x30E));   /* restored after BSR */
+    CHECK(g_m68k.a[1] == (hi | 0x316) && g_m68k.d[2] == (hi | 0x308));   /* nested BSR return word */
+    CHECK(g_m68k.a[3] == (hi | 0x322));                                  /* restored after abs JSR */
+    CHECK(g_m68k.a[4] == 0x346 && g_m68k.d[3] == (hi | 0x31C));          /* abs target: fresh, bias 0 */
+    CHECK(g_m68k.a[6] == 0xCD000356u && g_m68k.d[4] == (hi | 0x322));    /* indirect: fresh $CD */
+    CHECK(g_m68k.a[7] == 0x9000 && func_table_logical_pc(0x10) == 0x10);  /* exact return restores host bias */
+}
+int main(void) {
+    check_main(0); check_main(0xAB000000u); check_main(0xFF000000u);
+    /* PEA continuation: redirected RTS keeps its pushed logical PC. */
+    reset(); CHECK(func_table_jsr(0xAB000360u, 0xAB000400u));
+    CHECK(g_m68k.a[1] == 0xAB00036Cu && g_m68k.a[7] == 0x9000);
+    /* Raw popped target replaces the entry alias. */
+    reset(); CHECK(func_table_jsr(0x00000380u, 0x00000400u));
+    CHECK(g_m68k.a[1] == 0xEF00036Cu && g_m68k.a[7] == 0x9000);
+    /* 32-bit wrap through relative PC arithmetic and canonical lookup. */
+    reset(); CHECK(func_table_call(0xFFFFFFFCu));
+    CHECK(g_m68k.a[0] == 0x00000002u && g_m68k.a[1] == 6u);
+    return 0;
+}
+''')
+        c_file = self.root / 'logical_pc.c'
+        exe = self.root / ('logical_pc.exe' if sys.platform == 'win32' else 'logical_pc')
+        c_file.write_text('\n'.join(source), encoding='utf-8')
+        repo = Path(__file__).resolve().parents[2]
+        build = subprocess.run([compiler, '-std=c17', '-O2', '-fsanitize=undefined',
+                                '-fsanitize-undefined-trap-on-error', '-I', str(repo / 'include'),
+                                str(c_file), str(repo / 'src/func_table.c'), '-o', str(exe)],
+                               capture_output=True, text=True, timeout=60)
+        self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
+        run = subprocess.run([str(exe)], capture_output=True, text=True, timeout=15)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+
+    def test_relative_control_targets_keep_unmasked_physical_sum(self):
+        """BRA/BSR/Bcc/DBcc/JMP/JSR (d,PC) cross $FFFFFF both ways with the bias applied last.
+
+        Expected targets are ISA arithmetic (address + 2 + displacement, 32-bit
+        wrap), computed here independently of the decoder. The label key is the
+        masked sum; the emitted logical PC is the unmasked sum plus the entry
+        alias, so $ABFFFFFC + forward crossing becomes $AC......, not $AB......."""
+        compiler = shutil.which('gcc') or shutil.which('clang')
+        if not compiler:
+            self.skipTest('compiled emitted-C check requires GCC or Clang')
+        from capstone import Cs, CS_ARCH_M68K, CS_MODE_M68K_000
+        decoder = Cs(CS_ARCH_M68K, CS_MODE_M68K_000)
+        cases = []  # (hi, address, raw instruction, displacement, kind)
+        for hi, address, disp in [(h, a, d) for h in (0xAB000000, 0xFF000000)
+                                  for a, d in ((0xFFFFFC, 0x0A), (0x2, -0x100))]:
+            word = f'{disp & 0xFFFF:04x}'
+            cases += [(hi, address, '6100' + word, disp, 'call'), (hi, address, '6000' + word, disp, 'jump'),
+                      (hi, address, '6700' + word, disp, 'jump'), (hi, address, '51c8' + word, disp, 'jump'),
+                      (hi, address, '4efa' + word, disp, 'jump'), (hi, address, '4eba' + word, disp, 'call')]
+        cases += [(0xAB000000, 0x2, '60f0', -0x10, 'jump'), (0xFF000000, 0x2, '60f0', -0x10, 'jump')]
+        rows, functions = [], []
+        for index, (hi, address, raw, disp, kind) in enumerate(cases):
+            code = bytes.fromhex(raw)
+            insn = next(decoder.disasm(code, address, count=1))
+            decoded = decode_control_operand(code, address)
+            raw_target = (address + 2 + disp) & 0xFFFFFFFF
+            self.assertEqual(decoded, (True, raw_target), raw)
+            self.assertEqual(decode_control_target(code, address), raw_target & 0xFFFFFF)
+            lines = M68KTranslator(None, {}).translate_instruction(
+                address, insn.mnemonic, insn.op_str, code, address & ~0xF, (address & ~0xF) + 0xC)
+            # The same bytes with a function range containing the masked key:
+            # a wrapped sum must still dispatch, never `goto` with the old bias.
+            wrapped = M68KTranslator(None, {})
+            wrapped.labels = {}
+            wide = wrapped.translate_instruction(address, insn.mnemonic, insn.op_str, code, 0, 0x1000000)
+            if raw_target != raw_target & 0xFFFFFF:
+                self.assertFalse(any('goto' in line for line in wide), wide)
+            body = '\n'.join(re.sub(r'func_table_call\(([^;]*)\); return;', r'func_table_tail(\1); return;', l)
+                             for l in lines)
+            logical = (raw_target + hi) & 0xFFFFFFFF
+            ret = (address + len(code) + hi) & 0xFFFFFFFF
+            functions.append(f'static void source_{index}(void) {{ g_m68k.flag_Z = true; g_m68k.d[0] = 1; {body} }}')
+            rows.append(f'{{source_{index}, 0x{(hi | address) if address < 0x1000000 else address:08X}u, '
+                        f'0x{raw_target & 0xFFFFFF:08X}u, 0x{logical & 0xFF000000:08X}u, '
+                        f'0x{ret:08X}u, {int(kind == "call")}}}')
+        source = '''#include <genrecomp/m68k.h>
+#include <genrecomp/func_table.h>
+#include <genrecomp/bus.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#define CHECK(c) do { if (!(c)) { fprintf(stderr, "case=%u line=%d: %s\\n", current, __LINE__, #c); exit(2); } } while (0)
+M68kContext g_m68k;
+static unsigned current, reached;
+static uint32_t seen_bias, seen_return;
+static uint8_t memory[0x10000];
+uint32_t bus_read32(uint32_t a) {
+    a &= 0xFFFFFFu; CHECK(a <= sizeof(memory) - 4);
+    return ((uint32_t)memory[a] << 24) | ((uint32_t)memory[a+1] << 16) | ((uint32_t)memory[a+2] << 8) | memory[a+3];
+}
+void bus_write32(uint32_t a, uint32_t v) {
+    a &= 0xFFFFFFu; CHECK(a <= sizeof(memory) - 4);
+    for (unsigned i = 0; i < 4; i++) memory[a + 3 - i] = (uint8_t)(v >> (8 * i));
+}
+uint16_t bus_read16(uint32_t a) { (void)a; CHECK(0); return 0; }
+void bus_write16(uint32_t a, uint16_t v) { (void)a; (void)v; CHECK(0); }
+uint8_t bus_read8(uint32_t a) { (void)a; CHECK(0); return 0; }
+void bus_write8(uint32_t a, uint8_t v) { (void)a; (void)v; CHECK(0); }
+static void target(void) {
+    reached++; seen_bias = func_table_logical_pc(0); seen_return = bus_read32(g_m68k.a[7]);
+}
+''' + '\n'.join(functions) + '''
+static const struct { gen_func_t function; uint32_t entry, key, bias, ret; unsigned call; } cases[] = {
+''' + ',\n'.join(rows) + '''
+};
+int main(void) {
+    for (current = 0; current < sizeof(cases) / sizeof(cases[0]); current++) {
+        memset(&g_m68k, 0, sizeof g_m68k); func_table_init(); reached = 0;
+        g_m68k.a[7] = 0x9000;
+        func_table_register(cases[current].entry & 0xFFFFFF, cases[current].function);
+        func_table_register(cases[current].key, target);
+        CHECK(func_table_call(cases[current].entry));
+        CHECK(reached == 1 && seen_bias == cases[current].bias);
+        if (cases[current].call) CHECK(seen_return == cases[current].ret && g_m68k.a[7] == 0x9000 - 4);
+    }
+    return 0;
+}
+'''
+        c_file = self.root / 'relative_targets.c'
+        exe = self.root / ('relative_targets.exe' if sys.platform == 'win32' else 'relative_targets')
+        c_file.write_text(source, encoding='utf-8')
+        repo = Path(__file__).resolve().parents[2]
+        build = subprocess.run([compiler, '-std=c17', '-O2', '-fsanitize=undefined',
+                                '-fsanitize-undefined-trap-on-error', '-I', str(repo / 'include'),
+                                str(c_file), str(repo / 'src/func_table.c'), '-o', str(exe)],
+                               capture_output=True, text=True, timeout=60)
+        self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
+        run = subprocess.run([str(exe)], capture_output=True, text=True, timeout=15)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+
+    def test_rts_continuation_takes_popped_logical_pc(self):
+        """A same-physical RTS word with another alias rebases the inline caller.
+
+        Covers an alias rewritten to another upper byte and to none, a callee
+        that tail-jumped (absolute JMP) into a rebased frame before RTS, and
+        that the popped word, not the frame's current bias, defines the caller's PC."""
+        compiler = shutil.which('gcc') or shutil.which('clang')
+        if not compiler:
+            self.skipTest('compiled emitted-C check requires GCC or Clang')
+        from capstone import Cs, CS_ARCH_M68K, CS_MODE_M68K_000
+        decoder = Cs(CS_ARCH_M68K, CS_MODE_M68K_000)
+
+        def emit(address, raw):
+            code = bytes.fromhex(raw)
+            insn = next(decoder.disasm(code, address, count=1))
+            lines = M68KTranslator(None, {}).translate_instruction(
+                address, insn.mnemonic, insn.op_str, code, address & ~0xF, (address & ~0xF) + 0xC)
+            return '\n    '.join(re.sub(r'func_table_call\(([^;]*)\); return;',
+                                       r'func_table_tail(\1); return;', line) for line in lines)
+        sequence = lambda *items: '\n    '.join(emit(a, r) for a, r in items)
+        caller = lambda base, callee: sequence(
+            (base, '4eb9' + f'{callee:08x}'), (base + 6, '41fa0004'), (base + 10, '4e75'))
+        functions = {
+            0x500: caller(0x500, 0x540), 0x580: caller(0x580, 0x550), 0x5C0: caller(0x5C0, 0x560),
+            0x5E0: caller(0x5E0, 0x590),
+            # Continuation emitted in unwrapped coordinates ($1000000) after BSR at $FFFFFC.
+            0xFFFFFC: sequence((0xFFFFFC, '6100000a'), (0x1000000, '41fa0004'), (0x1000004, '4e75')),
+            0x8: sequence((0x8, '4e75')),
+            # Rewrite the pushed word's alias (same physical return), then RTS.
+            0x540: sequence((0x540, '2ebccd000506'), (0x546, '4e75')),
+            0x550: sequence((0x550, '2ebc00000586'), (0x556, '4e75')),
+            # Tail-jump (absolute) into a rebased frame, which then returns.
+            0x560: sequence((0x560, '4ef9cd000570')),
+            0x570: sequence((0x570, '4e75')),
+            # Tail into a rebased frame that rewrites the word again.
+            0x590: sequence((0x590, '4ef9ef0005a0')),
+            0x5A0: sequence((0x5A0, '2ebcef0005e6'), (0x5A6, '4e75')),
+        }
+        source = ['''#include <genrecomp/m68k.h>
+#include <genrecomp/func_table.h>
+#include <genrecomp/bus.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#define CHECK(c) do { if (!(c)) { fprintf(stderr, "line=%d: %s\\n", __LINE__, #c); exit(2); } } while (0)
+M68kContext g_m68k;
+static uint8_t memory[0x10000];
+uint32_t bus_read32(uint32_t a) {
+    a &= 0xFFFFFFu; CHECK(a <= sizeof(memory) - 4);
+    return ((uint32_t)memory[a] << 24) | ((uint32_t)memory[a+1] << 16) | ((uint32_t)memory[a+2] << 8) | memory[a+3];
+}
+void bus_write32(uint32_t a, uint32_t v) {
+    a &= 0xFFFFFFu; CHECK(a <= sizeof(memory) - 4);
+    for (unsigned i = 0; i < 4; i++) memory[a + 3 - i] = (uint8_t)(v >> (8 * i));
+}
+uint16_t bus_read16(uint32_t a) { (void)a; CHECK(0); return 0; }
+void bus_write16(uint32_t a, uint16_t v) { (void)a; (void)v; CHECK(0); }
+uint8_t bus_read8(uint32_t a) { (void)a; CHECK(0); return 0; }
+void bus_write8(uint32_t a, uint8_t v) { (void)a; (void)v; CHECK(0); }
+''']
+        for address, body in functions.items():
+            source.append(f'static void f{address:03X}(void) {{\n    {body}\n}}')
+        source.append('''
+static void reset(void) {
+    memset(&g_m68k, 0, sizeof g_m68k); func_table_init();
+''' + '\n'.join(f'    func_table_register(0x{a:X}, f{a:03X});' for a in functions) + '''
+    g_m68k.a[7] = 0x9000;
+}
+int main(void) {
+    /* Entry $AB000500; callee rewrites the pushed $AB000506 to $CD000506. */
+    reset(); CHECK(func_table_jsr(0xAB000500u, 0xAB000600u));
+    CHECK(g_m68k.a[0] == 0xCD00050Cu && g_m68k.a[7] == 0x9000);
+    /* ... to plain $00000586 (alias removed). */
+    reset(); CHECK(func_table_jsr(0xAB000580u, 0xAB000600u));
+    CHECK(g_m68k.a[0] == 0x0000058Cu && g_m68k.a[7] == 0x9000);
+    /* Same word through a rebased tail frame ($CD): the popped $AB word wins. */
+    reset(); CHECK(func_table_jsr(0xAB0005C0u, 0xAB000600u));
+    CHECK(g_m68k.a[0] == 0xAB0005CCu && g_m68k.a[7] == 0x9000);
+    /* Exact return of a straddling continuation: no double-counted carry, also at 2^32. */
+    reset(); CHECK(func_table_jsr(0xABFFFFFCu, 0xAB000600u));
+    CHECK(g_m68k.a[0] == 0xAC000006u && g_m68k.a[7] == 0x9000);
+    reset(); CHECK(func_table_jsr(0xFFFFFFFCu, 0xFF000600u));
+    CHECK(g_m68k.a[0] == 0x00000006u && g_m68k.a[7] == 0x9000);
+    /* Rebased tail frame that rewrites the word ($EF): its popped word wins. */
+    reset(); CHECK(func_table_jsr(0xAB0005E0u, 0xAB000600u));
+    CHECK(g_m68k.a[0] == 0xEF0005ECu && g_m68k.a[7] == 0x9000);
+    return 0;
+}
+''')
+        c_file = self.root / 'rts_logical_pc.c'
+        exe = self.root / ('rts_logical_pc.exe' if sys.platform == 'win32' else 'rts_logical_pc')
+        c_file.write_text('\n'.join(source), encoding='utf-8')
+        repo = Path(__file__).resolve().parents[2]
+        build = subprocess.run([compiler, '-std=c17', '-O2', '-fsanitize=undefined',
+                                '-fsanitize-undefined-trap-on-error', '-I', str(repo / 'include'),
+                                str(c_file), str(repo / 'src/func_table.c'), '-o', str(exe)],
+                               capture_output=True, text=True, timeout=60)
+        self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
+        run = subprocess.run([str(exe)], capture_output=True, text=True, timeout=15)
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
 
     def test_absolute_short_addresses_are_sign_extended(self):

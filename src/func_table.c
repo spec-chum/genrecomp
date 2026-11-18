@@ -30,7 +30,19 @@ static int s_call_depth;
 static uint32_t s_stack[CALL_STACK_SIZE];
 static uint32_t s_expect[CALL_STACK_SIZE];
 static bool s_has_return[CALL_STACK_SIZE];
-static uint32_t s_tail;
+static uint32_t s_expect_raw[CALL_STACK_SIZE];   /* Raw return word the caller pushed. */
+static uint32_t s_caller_bias[CALL_STACK_SIZE];  /* Caller's bias when it called. */
+/* A normal RTS may pop another alias of the same physical return. The caller's
+ * inline C continuation was translated in its own coordinates, so it resumes at
+ * caller_bias + (popped_raw - expected_raw) (mod 2^32): an exact return restores
+ * the caller's bias exactly, and an alias shifts it by the difference. */
+static uint32_t s_return_bias[CALL_STACK_SIZE];
+static bool s_return_bias_set[CALL_STACK_SIZE];
+static uint32_t s_tail;      /* Raw (uncanonicalised) tail target. */
+/* Logical PC minus physical (translated) PC for the running function. Only
+ * A23-A0 select code, so it is the upper byte of the raw entry address
+ * (raw - canon(raw)); PC-relative constants add it with 32-bit wraparound. */
+static uint32_t s_pc_bias;
 static bool s_tail_pending;  /* Address zero is a target, not a sentinel. */
 
 void func_table_dump_stack(FILE *f) {
@@ -58,9 +70,22 @@ void func_table_init(void) {
     memset(s_stack, 0, sizeof(s_stack));
     memset(s_expect, 0, sizeof(s_expect));
     memset(s_has_return, 0, sizeof(s_has_return));
+    memset(s_expect_raw, 0, sizeof(s_expect_raw));
+    memset(s_caller_bias, 0, sizeof(s_caller_bias));
+    memset(s_return_bias, 0, sizeof(s_return_bias));
+    memset(s_return_bias_set, 0, sizeof(s_return_bias_set));
     s_call_depth = 0;
     s_tail = 0;
     s_tail_pending = false;
+    s_pc_bias = 0;
+}
+
+uint32_t func_table_logical_pc(uint32_t physical) {
+    return physical + s_pc_bias;
+}
+
+void func_table_set_logical_pc(uint32_t raw) {
+    s_pc_bias = raw - canon(raw);
 }
 
 static uint32_t hash_addr(uint32_t addr) {
@@ -98,7 +123,7 @@ gen_func_t func_table_lookup(uint32_t m68k_addr) {
 }
 
 void func_table_tail(uint32_t m68k_addr) {
-    s_tail = canon(m68k_addr);
+    s_tail = m68k_addr;
     s_tail_pending = true;
 }
 
@@ -111,22 +136,31 @@ bool func_table_jsr(uint32_t m68k_addr, uint32_t ret) {
 void func_table_rts(void) {
     /* RTS follows a rewritten/pushed continuation, never an invented C
      * return when the requested continuation has no translated entry. */
-    uint32_t r = canon(bus_read32(g_m68k.a[7]));
+    uint32_t raw = bus_read32(g_m68k.a[7]);
+    uint32_t r = canon(raw);
     g_m68k.a[7] += 4;
     int d = s_call_depth - 1;
     if (d >= 0 && s_has_return[d] && r != s_expect[d]) {
         if (!func_table_lookup(r)) dispatch_fail("unresolved RTS continuation", r);
-        func_table_tail(r);
+        func_table_tail(raw); /* The popped word is the new logical PC. */
+    } else if (d >= 0 && s_has_return[d]) {
+        /* Same physical return: resume inline at the popped logical PC. */
+        s_return_bias[d] = s_caller_bias[d] + (raw - s_expect_raw[d]);
+        s_return_bias_set[d] = true;
     }
 }
 
-static bool dispatch_call(uint32_t m68k_addr, uint32_t ret, bool has_return) {
-    m68k_addr = canon(m68k_addr);
+static bool dispatch_call(uint32_t raw_addr, uint32_t ret, bool has_return) {
+    uint32_t m68k_addr = canon(raw_addr);
+    uint32_t caller_bias = s_pc_bias;
     if (s_call_depth >= CALL_STACK_SIZE) dispatch_fail("call depth limit exceeded", m68k_addr);
     int frame = s_call_depth++;
     s_stack[frame] = m68k_addr;
     s_expect[frame] = canon(ret);
+    s_expect_raw[frame] = ret;
+    s_caller_bias[frame] = caller_bias;
     s_has_return[frame] = has_return;
+    s_return_bias_set[frame] = false;
 
     /* Tail jumps run in the same frame rather than growing the C stack. */
     do {
@@ -134,10 +168,15 @@ static bool dispatch_call(uint32_t m68k_addr, uint32_t ret, bool has_return) {
         gen_func_t fn = func_table_lookup(m68k_addr);
         if (!fn) dispatch_fail("no function", m68k_addr);
         s_stack[frame] = m68k_addr;
+        s_pc_bias = raw_addr - m68k_addr;
         fn();
-        m68k_addr = s_tail;
+        raw_addr = s_tail;
+        m68k_addr = canon(raw_addr);
     } while (s_tail_pending);
 
+    /* Normal return: the popped word's logical PC if RTS supplied one, else the
+     * caller's own context (RTE, falling off a function, func_table_call). */
+    s_pc_bias = s_return_bias_set[frame] ? s_return_bias[frame] : caller_bias;
     s_call_depth--;
     return true;
 }

@@ -24,6 +24,20 @@ typedef void (*gen_func_t)(void);
  * they return true on success, never false on a dispatch failure.
  * lookup() remains a nonfatal probe and returns NULL for an unknown address. */
 void        func_table_init(void);
+
+/* Logical PC context. Dispatch keys are the low 24 bits, but a function entered
+ * at raw address $AB000300 runs with a logical PC of $AB...: its PC-relative
+ * effective addresses and BSR/JSR return words must be raw 32-bit values.
+ * Generated code translates at physical addresses and calls this to convert a
+ * physical constant into the current logical one (physical + bias, wrapping at
+ * 32 bits). The bias is raw_entry - canonical_entry for every call, tail and
+ * redirected-RTS target and is restored for the caller on normal return.
+ * Relative branches pass func_table_logical_pc(target), keeping the context;
+ * absolute and register-derived targets pass their raw value, replacing it. */
+uint32_t    func_table_logical_pc(uint32_t physical);
+/* Replace the current logical PC context (an absolute/computed jump inside one
+ * generated function, before its goto). Dispatch targets set it themselves. */
+void        func_table_set_logical_pc(uint32_t raw);
 void        func_table_register(uint32_t m68k_addr, gen_func_t func);
 gen_func_t  func_table_lookup(uint32_t m68k_addr);
 bool        func_table_call(uint32_t m68k_addr);
