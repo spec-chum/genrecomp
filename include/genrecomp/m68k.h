@@ -13,6 +13,14 @@
 #include <stdint.h>
 #include <stdbool.h>
 
+/* Metadata of the instruction being executed, for address-error frames (see
+ * address_error.h). It lives in the context so every save/restore of g_m68k
+ * (interrupt delivery) preserves it and recomp_m68k_reset clears it. */
+typedef struct M68kInsnMeta {
+    uint32_t stacked_pc;  /* Raw logical PC the frame will hold for the NEXT access. */
+    uint16_t opcode;      /* Faulting instruction's first word. */
+} M68kInsnMeta;
+
 typedef struct M68kContext {
     /* Data registers D0-D7 */
     uint32_t d[8];
@@ -43,6 +51,8 @@ typedef struct M68kContext {
     /* Cycle tracking for M68K/Z80/VDP synchronization */
     int64_t cycles;
     int64_t target_cycles;
+
+    M68kInsnMeta insn;
 } M68kContext;
 
 extern M68kContext g_m68k;

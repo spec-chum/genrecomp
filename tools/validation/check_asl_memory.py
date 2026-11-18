@@ -95,10 +95,16 @@ if not cases:
 (args.output / 'ASL.memory.cases.json').write_text(json.dumps(details, indent=2) + '\n', encoding='utf-8')
 source = args.output / 'ASL.memory.c'
 executable = args.output / f'ASL.memory{EXE_SUFFIX}'
-source.write_text('''#include <genrecomp/m68k.h>
+source.write_text('''#include <genrecomp/address_error.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 M68kContext g_m68k;
+/* Emitted ASL.W code uses checked accessors; address-error cases are skipped above. */
+uint32_t func_table_logical_pc(uint32_t pc) { return pc; }
+_Noreturn void m68k_address_error(uint32_t a, bool read, bool program) {
+ (void)read; (void)program; fprintf(stderr, "unexpected address error at %08X\\n", a); exit(2);
+}
 typedef struct { uint32_t before[16], after[16]; uint8_t ccr_before, ccr_after; uint32_t address; uint16_t value_before, value_after, opcode; } Case;
 static const Case cases[] = {
 ''' + ',\n'.join(cases) + '''
@@ -106,10 +112,10 @@ static const Case cases[] = {
 static uint32_t expected_address;
 static uint16_t cell;
 static int reads, writes, wrong_address;
-static uint16_t bus_read16(uint32_t address) {
+uint16_t bus_read16(uint32_t address) {
  reads++; wrong_address |= (address & 0xFFFFFFu) != expected_address; return cell;
 }
-static void bus_write16(uint32_t address, uint16_t value) {
+void bus_write16(uint32_t address, uint16_t value) {
  writes++; wrong_address |= (address & 0xFFFFFFu) != expected_address; cell = value;
 }
 int main(void) {

@@ -23,7 +23,7 @@ from capstone.m68k import *
 
 # Import the analyzer
 sys.path.insert(0, os.path.dirname(__file__))
-from analyze import GenesisROM, M68KAnalyzer, decode_control_operand
+from analyze import GenesisROM, M68KAnalyzer, decode_control_operand, decode_control_target
 
 
 # ============================================================
@@ -61,6 +61,47 @@ class M68KTranslator:
         self.labels = labels  # addr -> label name
         self.func_start = 0
         self.func_end = 0
+        # Emit checked word/long accessors (address_error.h) for the supported forms below.
+        # False reproduces the unchecked bus_* emission for those forms.
+        self.checked_access = True
+
+    # ----------------------------------------------------------------
+    # Address-error (vector 3) support matrix -- deliberately narrow.
+    #
+    # Only these forms use checked accessors with per-access metadata; every other
+    # instruction/EA keeps raw bus_* accesses and silently accepts odd addresses.
+    #   * ASL.W <ea> (memory, RMW): modes (An) (An)+ -(An) d16(An) d8(An,Xn) abs.w abs.l.
+    #   * DIVS.W <ea>,Dn: the same plus d16(PC) and d8(PC,Xn) (program-space FC 2/6).
+    #     DIVU, MULS/MULU, ADD and every other family are NOT wired.
+    #   * MOVE.W/MOVE.L (An),Dn and Dn,(An) only (no other EA, MOVEA or memory-to-memory).
+    # The stacked PC is "instruction address + offset" by EA mode. That table is verified
+    # against local SingleStepTests ASL.w and DIVS ONLY (all 1,261 address errors); ADD.w
+    # shows mixed offsets and must not reuse it. The MOVE offset (+2) is observed from
+    # GPGX on the fixture, not from SingleStepTests.
+    # Side effects at the fault (SST): (An)+ is already incremented by 2, -(An) already
+    # decremented by 2, D registers and CCR unchanged, the write of an RMW never happens.
+    # ----------------------------------------------------------------
+    ADDRESS_ERROR_PC_OFFSET = {
+        # (mode, register-if-mode-7): stacked PC minus instruction address
+        (2, 0): 2, (3, 0): 2, (4, 0): 4, (5, 0): 2, (6, 0): 2,
+        (7, 0): 4, (7, 1): 6,
+        (7, 2): 2, (7, 3): 2,   # PC-relative: DIVS only (ASL has no PC-relative form)
+    }
+    ADDRESS_ERROR_PROGRAM_EA = ((7, 2), (7, 3))
+
+    @staticmethod
+    def _opcode_ea(raw_bytes):
+        """(opcode, mode, register-if-mode-7 else 0) of the first word, or None."""
+        if not raw_bytes or len(raw_bytes) < 2:
+            return None
+        opcode = int.from_bytes(raw_bytes[:2], 'big')
+        mode, register = (opcode >> 3) & 7, opcode & 7
+        return opcode, mode, (register if mode == 7 else 0)
+
+    @staticmethod
+    def _address_error_meta(addr, opcode, offset):
+        """Per-access metadata: raw logical stacked PC (physical + bias) and opcode."""
+        return f'm68k_insn_meta_phys(0x{(addr + offset) & 0xFFFFFFFF:06X}u, 0x{opcode:04X}u);'
 
     def translate_instruction(self, addr, mnemonic, op_str, raw_bytes, func_start, func_end=0):
         """Translate one M68K instruction to C code. Returns list of C lines."""
@@ -105,7 +146,7 @@ class M68KTranslator:
         if base == 'move' and any(o.strip().lower() in ('sr', 'ccr') for o in ops):
             return self._gen_move_sr(ops, addr)
         if base == 'move':
-            return self._gen_move(ops, size)
+            return self._gen_move(ops, size, addr, raw_bytes)
         if base == 'movea':
             return self._gen_movea(ops, size)
         if base == 'moveq':
@@ -167,7 +208,7 @@ class M68KTranslator:
         if base == 'divu':
             return self._gen_div('DIVU', ops)
         if base == 'divs':
-            return self._gen_div('DIVS', ops)
+            return self._gen_div('DIVS', ops, addr, raw_bytes)
 
         # ---- Logic ----
         # Check for ANDI/ORI/EORI to SR/CCR first
@@ -221,7 +262,7 @@ class M68KTranslator:
             # address from the 68000 instruction, rather than depending on
             # Capstone's interpretation of reserved brief-extension bits.
             if len(raw_bytes) >= 2 and (int.from_bytes(raw_bytes[:2], 'big') & 0xFFC0) == 0xE1C0:
-                return self._gen_asl_memory(raw_bytes)
+                return self._gen_asl_memory(raw_bytes, addr)
             return self._gen_shift('ASL', ops, size)
         if base == 'asr':
             return self._gen_shift('ASR', ops, size)
@@ -246,7 +287,10 @@ class M68KTranslator:
         if mnemonic == 'rts':
             return '{ func_table_rts(); return; }'
         if mnemonic == 'rte':
-            return f'{self._privilege_guard(addr)} return; /* RTE */'
+            # One seam for every RTE: a vector-3 handler owner pops its frame and resumes the
+            # faulting dispatch frame; legacy IRQ/TRAP handler activations fall straight back
+            # to `return` (their adapter pops its own frame). Subroutine/outside is fatal.
+            return f'{self._privilege_guard(addr)} {{ m68k_rte(); return; }} /* RTE */'
         if mnemonic == 'rtr':
             return '{ uint16_t _sr = bus_read16(g_m68k.a[7]); g_m68k.a[7] += 2; m68k_set_ccr((uint8_t)_sr); func_table_rts(); return; }'
 
@@ -623,9 +667,36 @@ class M68KTranslator:
     # Instruction generators
     # ================================================================
 
-    def _gen_move(self, ops, size):
+    def _gen_move_checked(self, ops, size, addr, raw_bytes):
+        """MOVE.W/L (An),Dn and Dn,(An) with checked accessors (see support matrix)."""
+        if (not self.checked_access or addr is None or size not in (16, 32) or len(ops) != 2
+                or not raw_bytes or len(raw_bytes) != 2):
+            return None
+        opcode = int.from_bytes(raw_bytes, 'big')
+        if (opcode & 0xF000) != (0x3000 if size == 16 else 0x2000):
+            return None
+        src_mode, src_reg = (opcode >> 3) & 7, opcode & 7
+        dst_mode, dst_reg = (opcode >> 6) & 7, (opcode >> 9) & 7
+        meta = self._address_error_meta(addr, opcode, 2)
+        if src_mode == 2 and dst_mode == 0:   # read: nothing is written if it faults
+            dn = f'g_m68k.d[{dst_reg}]'
+            store = f'{dn} = ({dn} & 0xFFFF0000u) | _mv;' if size == 16 else f'{dn} = _mv;'
+            return (f'{{ {meta} uint{size}_t _mv = m68k_read{size}(g_m68k.a[{src_reg}]); '
+                    f'{store} M68K_TST{size}(_mv); }}')
+        if src_mode == 0 and dst_mode == 2:
+            # write: N/Z/V/C come from the source and are applied BEFORE the write, so a
+            # faulting write stacks the updated CCR (observed from GPGX on the fixture; no
+            # SingleStepTests MOVE evidence). The write itself never happens on a fault.
+            return (f'{{ uint{size}_t _mv = (uint{size}_t)(g_m68k.d[{src_reg}]); M68K_TST{size}(_mv); {meta} '
+                    f'm68k_write{size}(g_m68k.a[{dst_reg}], _mv); }}')
+        return None
+
+    def _gen_move(self, ops, size, addr=None, raw_bytes=None):
         if len(ops) != 2:
             return None
+        checked = self._gen_move_checked(ops, size, addr, raw_bytes)
+        if checked:
+            return checked
         src = self._ea_read(ops[0], size)
         # MOVE updates N, Z, clears V, C
         r = self._reg(ops[1])
@@ -1015,9 +1086,36 @@ class M68KTranslator:
             return f'M68K_{op}({r}, {src});'
         return None
 
-    def _gen_div(self, op, ops):
-        src = self._ea_read(ops[0], 16)
+    def _checked_divs_source(self, ops, addr, raw_bytes):
+        """(metadata statement, checked source expression) for supported DIVS.W EAs."""
+        fields = self._opcode_ea(raw_bytes)
+        if not self.checked_access or addr is None or fields is None:
+            return None
+        opcode, mode, register = fields
+        key = (mode, register)
+        if (opcode & 0xF1C0) != 0x81C0 or key not in self.ADDRESS_ERROR_PC_OFFSET:
+            return None
+        meta = self._address_error_meta(addr, opcode, self.ADDRESS_ERROR_PC_OFFSET[key])
+        n = opcode & 7
+        if mode == 2:
+            return meta, f'm68k_read16(g_m68k.a[{n}])'
+        if mode == 3:
+            return meta, f'm68k_read16_postinc({n})'
+        if mode == 4:
+            return meta, f'm68k_read16_predec({n})'
+        source = self._ea_read(ops[0], 16)
+        if not source.startswith('bus_read16('):
+            return None
+        accessor = 'm68k_read16_program(' if key in self.ADDRESS_ERROR_PROGRAM_EA else 'm68k_read16('
+        return meta, accessor + source[len('bus_read16('):]
+
+    def _gen_div(self, op, ops, addr=None, raw_bytes=None):
         r = self._reg(ops[1])
+        if op == 'DIVS' and r:
+            checked = self._checked_divs_source(ops, addr, raw_bytes)
+            if checked:
+                return f'{{ {checked[0]} M68K_{op}({r}, {checked[1]}); }}'
+        src = self._ea_read(ops[0], 16)
         if r:
             return f'M68K_{op}({r}, {src});'
         return None
@@ -1085,7 +1183,7 @@ class M68KTranslator:
         return (f'{{ uint32_t _ea = {ea_addr}; uint8_t _b = 1u << (({bit}) & 7); uint8_t _v = bus_read8(_ea); '
                 f'g_m68k.flag_Z = !(_v & _b); bus_write8(_ea, _v ^ _b); }}')
 
-    def _gen_asl_memory(self, raw_bytes):
+    def _gen_asl_memory(self, raw_bytes, addr=None):
         """ASL.W memory RMW, including 68000 address-register side effects."""
         opcode = int.from_bytes(raw_bytes[:2], 'big')
         mode, register = (opcode >> 3) & 7, opcode & 7
@@ -1118,7 +1216,16 @@ class M68KTranslator:
             ea = f'0x{address:08X}u'
         else:
             return None
-        return (f'{{ {before}uint32_t _ea = {ea}; uint16_t _tmp = bus_read16(_ea);'
+        meta, read, pre_read = '', 'bus_read16(_ea)', ''
+        if self.checked_access and addr is not None:
+            # Every mode accepted above is in the SST-verified ASL.w matrix. Only the read can
+            # fault (the write has the same address and is never reached after a fault).
+            meta = self._address_error_meta(
+                addr, opcode, self.ADDRESS_ERROR_PC_OFFSET[(mode, register if mode == 7 else 0)]) + ' '
+            read = 'm68k_read16(_ea)'
+            if mode == 3:   # SST: An is already +2 at the fault; aligned path still adds it after the read
+                pre_read = f'if (_ea & 1u) g_m68k.a[{register}] += 2; '
+        return (f'{{ {before}uint32_t _ea = {ea}; {meta}{pre_read}uint16_t _tmp = {read};'
                 f'{after_read} M68K_ASL16(_tmp, 1); bus_write16(_ea, _tmp); }}')
 
     def _gen_shift(self, op, ops, size):
@@ -1512,7 +1619,7 @@ class CodeGenerator:
             # Conditional returns (inside if) still need fall-through.
             last_code = lines[-1].strip() if lines else ''
             needs_fallthrough = True
-            if last_code == 'return;' or last_code.endswith('return; /* RTE */'):
+            if last_code == 'return;' or last_code.endswith('return; } /* RTE */'):
                 needs_fallthrough = False
             elif '{ func_table_call(' in last_code and 'return; }' in last_code and not last_code.startswith('if'):
                 needs_fallthrough = False
@@ -1632,13 +1739,10 @@ def main():
         for call_addr in func['calls']:
             if call_addr not in analyzer.functions and 0x200 <= call_addr < rom.size:
                 extra_entries.add(call_addr)
-    # Also scan generated code patterns for func_table_call references
-    for addr, (mnemonic, op_str, size, raw) in analyzer.instructions.items():
-        if mnemonic in ('jmp', 'jsr', 'bra', 'bsr'):
-            target = analyzer._extract_branch_target(
-                type('obj', (), {'op_str': op_str, 'operands': [], 'mnemonic': mnemonic})(),
-                addr
-            )
+    # Also scan decoded instructions for static transfers.
+    for addr, (mnemonic, _, _, raw) in analyzer.instructions.items():
+        if mnemonic.split('.')[0] in ('jmp', 'jsr', 'bra', 'bsr'):
+            target = decode_control_target(raw, addr)
             if target and target not in analyzer.functions and 0x200 <= target < rom.size and not (target & 1):
                 extra_entries.add(target)
 

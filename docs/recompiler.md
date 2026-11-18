@@ -136,3 +136,30 @@ The loop that got General Chaos from black screen to battles:
    `func_table_jsr(addr, 0)` from `main` on a guarded buffer, before the game
    starts. That separated a correct memset, modulo and qsort from the real
    bug.
+
+## Address errors (vector 3): narrow support matrix
+
+Only these forms are emitted with checked accessors (`m68k_read16/32`, `m68k_write16/32`,
+`m68k_read16_program`, `m68k_read16_postinc/predec`) and per-access metadata
+(`m68k_insn_meta_phys(stacked PC, opcode)`); everything else still uses raw `bus_*` and
+silently accepts odd addresses. `M68KTranslator.checked_access = False` restores raw emission.
+
+| Instruction | EAs | Stacked PC (instruction + n) | Evidence |
+|---|---|---|---|
+| `ASL.W <ea>` (memory) | `(An)` `(An)+` `d16(An)` `d8(An,Xn)` +2; `-(An)` abs.w +4; abs.l +6 | by EA mode | local SingleStepTests `ASL.w` (279 faults) |
+| `DIVS.W <ea>,Dn` | the same, plus `d16(PC)` `d8(PC,Xn)` +2 (program FC 2/6) | by EA mode | local SingleStepTests `DIVS` (982 faults) |
+| `MOVE.W/L (An),Dn`, `MOVE.W/L Dn,(An)` | only these two forms | +2 | GPGX fixture only |
+
+Not wired: DIVU, MULS/MULU, ADD (its offsets are mixed per direction), LSL/ASR/... memory,
+MOVE with any other EA, byte accesses, odd instruction targets/fetches. Do not reuse the offset
+table outside ASL/DIVS. SST shows `(An)+` already `+2` and `-(An)` already `-2` when the fault is
+taken, D registers and CCR unchanged, and no RMW write. For `(An)+` the aligned path still adds
+after the read. A faulting MOVE write stacks the CCR already updated from the source
+(GPGX-observed); a faulting read leaves registers and flags untouched.
+
+`RTE` is emitted as the privilege guard plus one seam, `{ m68k_rte(); return; }`: the owner of a
+pending vector-3 frame pops it and resumes the same dispatch frame at the stacked PC (which must be a
+registered entry); a `func_table_call`-entered activation that owns nothing (the legacy IRQ/TRAP
+adapters' handler activations) behaves exactly like the old `return;`; a JSR/BSR subroutine or
+code outside dispatch is fatal. See `include/genrecomp/address_error.h` for frame layout and
+lifecycle. Not claimed: frame-write bus order or SSW details beyond the local evidence.

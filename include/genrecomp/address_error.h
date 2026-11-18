@@ -1,0 +1,133 @@
+#ifndef GENRECOMP_ADDRESS_ERROR_H
+#define GENRECOMP_ADDRESS_ERROR_H
+
+/*
+ * 68000 address-error (vector 3) runtime, stage 2: checked word/long accessors,
+ * the per-instruction metadata seam, vector-3 delivery and the RTE seam.
+ *
+ * Nothing here is wired into generated code yet. Generated code will, before an
+ * access that can fault, call m68k_insn_meta() and then use these accessors
+ * instead of bus_read16/32 and bus_write16/32 (raw bus stays the backend/host
+ * interface: it keeps accepting odd addresses).
+ *
+ * An odd word/long access is rejected BEFORE the backend and before the bus
+ * clock tick, then delivers vector 3 through the raw bus:
+ *
+ *   final A7 (= SSP - 14)
+ *     +0  word  SSW   (opcode & $FFE0) | R/W (bit 4, 1 = read) | FC (bits 2:0)
+ *     +2  long  full raw 32-bit fault address
+ *     +6  word  opcode of the faulting instruction
+ *     +8  word  SR before the exception
+ *     +10 long  stacked PC (raw logical, supplied by the metadata seam)
+ *
+ * FC is the old supervisor state and the access space: data 1/5, program 2/6.
+ * The SSW composition follows local SingleStepTests (upper bits = opcode bits
+ * 15:5, I/N clear); it is not copied from any emulator.
+ * Then S is set (banks switch), T is cleared, the interrupt mask is kept, and the
+ * innermost dispatch frame is re-entered at the raw vector-3 target. Nothing
+ * after the faulting access in the interrupted generated function runs.
+ *
+ * Return: the handler skips the extra 8 bytes (68000 RTE pops only SR+PC) and ends
+ * with the single RTE seam `{ m68k_rte(); return; }`:
+ *  - in the activation that owns a pending vector-3 frame it validates (supervisor,
+ *    A7 == frame base + 8), pops SR+PC, sets the SSP/USP banks and resumes the SAME
+ *    dispatch frame at the raw popped PC, which needs a registered entry (its upper
+ *    byte becomes the logical PC bias); the frame's expected guest return is untouched;
+ *  - in an activation entered by func_table_call that owns nothing (the separate
+ *    IRQ/TRAP handler activations of the legacy adapters) it does nothing, exactly
+ *    like today's `return;`: the adapter pops its own frame;
+ *  - in a JSR/BSR subroutine activation, or outside dispatch, it is fatal.
+ *
+ * Lifecycle: the unwind marks the innermost dispatch activation as owning the
+ * frame until its RTE. That activation returning to its caller first (handler
+ * abandoned by RTS/fall-through) terminates with a dispatch diagnostic; nothing is
+ * ever discarded or ordered by stack address, so aliased, wrapped or switched
+ * stacks are fine. At most 32 frames may be pending at once.
+ *
+ * Fail-closed (stderr diagnostic, EXIT_FAILURE): odd SSP is rejected before
+ * any frame writes; an odd vector-3 target is rejected after stacking. An
+ * unavailable unwind frame or invalid RTE also terminates.
+ * A fault in the handler body is an ordinary new vector-3 exception.
+ *
+ * Not claimed: the order of the five frame writes relative to hardware (they go
+ * through the raw bus in the listed order, which is unverified against real bus
+ * order), instruction-fetch/odd-PC faults, byte accesses, or bus errors.
+ */
+
+#include <stdint.h>
+#include <stdbool.h>
+#include "genrecomp/bus.h"
+#include "genrecomp/m68k.h"
+
+/* Set (or update, per access: the stacked PC depends on the EA) the metadata. It is
+ * part of g_m68k, so an interrupt taken between two accesses of one instruction
+ * restores it; reset clears it. */
+static inline void m68k_insn_meta(uint32_t raw_logical_stacked_pc, uint16_t opcode) {
+    g_m68k.insn.stacked_pc = raw_logical_stacked_pc;
+    g_m68k.insn.opcode = opcode;
+}
+/* Same, from a translated (physical) PC: adds the current logical-PC bias. */
+uint32_t func_table_logical_pc(uint32_t physical);
+static inline void m68k_insn_meta_phys(uint32_t physical_stacked_pc, uint16_t opcode) {
+    m68k_insn_meta(func_table_logical_pc(physical_stacked_pc), opcode);
+}
+
+/* Slow path; does not return. read: access direction; program: program space FC. */
+_Noreturn void m68k_address_error(uint32_t address, bool read, bool program_space);
+
+static inline uint16_t m68k_read16(uint32_t a) {
+    if (a & 1u) m68k_address_error(a, true, false);
+    return bus_read16(a);
+}
+static inline uint32_t m68k_read32(uint32_t a) {
+    if (a & 1u) m68k_address_error(a, true, false);
+    return bus_read32(a);
+}
+static inline void m68k_write16(uint32_t a, uint16_t v) {
+    if (a & 1u) m68k_address_error(a, false, false);
+    bus_write16(a, v);
+}
+static inline void m68k_write32(uint32_t a, uint32_t v) {
+    if (a & 1u) m68k_address_error(a, false, false);
+    bus_write32(a, v);
+}
+/* Program-space operand reads (PC-relative EAs): FC 2/6. */
+static inline uint16_t m68k_read16_program(uint32_t a) {
+    if (a & 1u) m68k_address_error(a, true, true);
+    return bus_read16(a);
+}
+static inline uint32_t m68k_read32_program(uint32_t a) {
+    if (a & 1u) m68k_address_error(a, true, true);
+    return bus_read32(a);
+}
+
+/* Word source operands with An side effects, for generated EA modes (An)+ and -(An).
+ * SingleStepTests show the register update of the EA calculation is already visible when
+ * the address error is taken (An+2 / An-2, D registers and CCR untouched); on the aligned
+ * path (An)+ still increments only after the read, exactly like the unchecked emission. */
+static inline uint16_t m68k_read16_postinc(unsigned n) {
+    uint32_t a = g_m68k.a[n];
+    if (a & 1u) g_m68k.a[n] = a + 2u;
+    uint16_t v = m68k_read16(a);
+    g_m68k.a[n] = a + 2u;
+    return v;
+}
+static inline uint16_t m68k_read16_predec(unsigned n) {
+    g_m68k.a[n] -= 2u;
+    return m68k_read16(g_m68k.a[n]);
+}
+
+/* The RTE seam; generated code: { m68k_rte(); return; } */
+void m68k_rte(void);
+
+/* Bus critical section: non-zero while a vector-3 frame is built or popped. bus.c defers the
+ * VBlank callback while it is set (scanline/VDP/Z80/audio accounting is NOT deferred) and calls it
+ * once, at the first bus tick after the section, once ownership/SR/A7/PC bias are consistent. A
+ * deferral is coalesced to one call. If execution makes no further bus access,
+ * the callback remains pending. */
+extern unsigned g_m68k_bus_critical;
+
+/* Discard pending vector-3 records (test/reset use). */
+void m68k_address_error_reset(void);
+
+#endif /* GENRECOMP_ADDRESS_ERROR_H */

@@ -127,6 +127,7 @@ add_library(genrecomp STATIC
     src/m68k.c
     src/bus.c
     src/func_table.c
+    src/address_error.c
     src/io.c
     src/platform_sdl.c
     src/input.c
@@ -221,6 +222,46 @@ add_dispatch_failure(full "function table full")
 add_dispatch_failure(depth "call depth limit exceeded")
 add_dispatch_failure(rts "unresolved RTS continuation at $DEAD00")
 add_dispatch_failure(rts_zero_expected "unresolved RTS continuation at $DEAD00")
+
+# Address-error stage 2: production CPU adapter, dispatcher and vector-3 runtime with
+# a stub raw bus (no hardware backend). Failure scenarios must fail closed.
+add_executable(genrecomp_test_address_error tests/test_address_error.c
+    src/m68k.c src/func_table.c src/address_error.c)
+target_include_directories(genrecomp_test_address_error PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+add_test(NAME address_error COMMAND genrecomp_test_address_error)
+function(add_address_error_failure name expected report)
+    if("${ARGN}" STREQUAL "")
+        set(prefix "genrecomp: fatal address error:")
+    else()
+        set(prefix "${ARGN}")
+    endif()
+    add_test(NAME address_error_${name} COMMAND ${CMAKE_COMMAND}
+        "-DPROGRAM=$<TARGET_FILE:genrecomp_test_address_error>" "-DCASE=${name}"
+        "-DEXPECTED=${expected}" "-DREPORT=${report}" "-DPREFIX=${prefix}"
+        -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_address_error_failure.cmake)
+endfunction()
+add_address_error_failure(outside "no unwindable dispatch frame" "raw_writes=0 raw_reads=0")
+add_address_error_failure(barrier "no unwindable dispatch frame" "raw_writes=0 raw_reads=0")
+add_address_error_failure(odd_ssp "double fault: odd SSP" "raw_writes=0 raw_reads=0")
+add_address_error_failure(odd_ssp_user "double fault: odd SSP" "raw_writes=0 raw_reads=0")
+add_address_error_failure(odd_vector "double fault: odd vector-3" "raw_writes=5 raw_reads=1 handler_entries=0")
+add_address_error_failure(odd_ssp_in_handler "double fault: odd SSP" "raw_writes=5 raw_reads=1 handler_entries=1")
+add_address_error_failure(rte_outside "RTE outside dispatch" "raw_writes=0")
+add_address_error_failure(rte_sub "RTE in a JSR/BSR subroutine activation" "raw_writes=1")
+add_address_error_failure(too_many "too many pending vector-3 frames" "handler_entries=32")
+add_address_error_failure(abandon_return "vector-3 handler activation returned without RTE" "raw_writes=5" "genrecomp: fatal dispatch error:")
+add_address_error_failure(rte_unskipped "RTE stack does not match" "raw_writes=5")
+add_address_error_failure(rte_unresolved "no registered entry" "raw_writes=5")
+add_address_error_failure(rte_wrong_frame "RTE in a JSR/BSR subroutine activation" "raw_writes=6")
+
+# VBlank callback vs vector-3 frame build / RTE pops through the production bus clock.
+add_executable(genrecomp_test_address_error_bus tests/test_address_error_bus.c)
+target_link_libraries(genrecomp_test_address_error_bus PRIVATE genrecomp)
+target_include_directories(genrecomp_test_address_error_bus PRIVATE ${GPGX_DIR} ${GPGX_DIR}/m68k ${GPGX_DIR}/z80
+    ${GPGX_DIR}/sound ${GPGX_DIR}/cart_hw ${GPGX_DIR}/cart_hw/svp ${GPGX_DIR}/cd_hw
+    ${GPGX_DIR}/input_hw ${GPGX_DIR}/ntsc ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_compile_definitions(genrecomp_test_address_error_bus PRIVATE USE_32BPP_RENDERING LSB_FIRST HAVE_NO_SPRITE_LIMIT)
+add_test(NAME address_error_bus COMMAND genrecomp_test_address_error_bus)
 
 # --- Reference runner (GPGX interpreter, ground truth for diffing) ---
 add_executable(genrecomp_ref tools/ref_runner/main.c)

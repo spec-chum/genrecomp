@@ -60,6 +60,31 @@ void        func_table_rts(void);
 /* func_table_call with a known return address (used by func_table_jsr) */
 bool        func_table_call_expecting(uint32_t m68k_addr, uint32_t ret);
 
+/* ---- Address-error unwinding support (see address_error.h) ----
+ * Each dispatch frame owns a setjmp target valid only while it runs.
+ * func_table_unwind_to_dispatch() abandons the faulting generated function
+ * (its C frame only), re-enters the INNERMOST frame on raw_target as a tail
+ * jump, and keeps that frame's expected-return bookkeeping, so the guest
+ * caller above it still returns normally. It never crosses a barrier. */
+bool        func_table_can_unwind(void);
+_Noreturn void func_table_unwind_to_dispatch(uint32_t raw_target);
+/* Ownership: the unwind marks the innermost frame as owning one pending vector-3
+ * frame. That activation may not return to its caller until it releases it (the
+ * RTE seam); returning earlier terminates with the dispatch diagnostic. */
+enum { FUNC_TABLE_FRAME_NONE, FUNC_TABLE_FRAME_OWNER,       /* owns a pending vector-3 frame */
+       FUNC_TABLE_FRAME_ENTRY,                              /* entered by func_table_call (host, IRQ, TRAP) */
+       FUNC_TABLE_FRAME_SUBROUTINE };                       /* entered by JSR/BSR */
+int         func_table_frame_kind(void);
+bool        func_table_release_owner(void);                 /* false if the innermost frame owns none */
+/* C code that calls into guest code from the middle of a bus access (bus clock,
+ * interrupt delivery) brackets itself with a barrier: frames entered earlier
+ * are then not unwind targets. Returns the previous floor for _leave(). */
+int         func_table_barrier_enter(void);
+void        func_table_barrier_leave(int previous);
+/* Continue the current frame at raw (like a tail jump) but terminate with the
+ * standard dispatch diagnostic if no entry is registered for it. */
+void        func_table_tail_checked(uint32_t raw, const char *reason);
+
 /* Print the shadow call stack (outermost first). Called from a VBlank
  * callback it shows where the game's main thread is blocked. */
 #include <stdio.h>

@@ -12,6 +12,7 @@
 
 #include "genrecomp/bus.h"
 #include "genrecomp/m68k.h"
+#include "genrecomp/address_error.h"
 #include "genrecomp/platform.h"
 
 /* GenPlusGX headers */
@@ -40,6 +41,7 @@
 
 static bus_vblank_callback_t s_vblank_cb = NULL;
 static bool s_in_tick = false;  /* reentrancy guard */
+static bool s_vblank_deferred;  /* VBlank crossed inside a vector-3 critical section */
 
 void bus_set_vblank_callback(bus_vblank_callback_t cb) {
     s_vblank_cb = cb;
@@ -77,6 +79,18 @@ static void bus_tick_cycles(void) {
     /* Avoid reentrancy: VBlank callback does bus accesses which re-enter */
     if (s_in_tick) return;
     s_in_tick = true;
+    int unwind_floor = func_table_barrier_enter(); /* vector-3 unwinds never cross the clock */
+
+    /* A VBlank callback deferred out of a vector-3 frame build/pop runs at the first tick after
+     * the critical section, as if the crossing had just happened (once; coalesced). */
+    if (s_vblank_deferred && !g_m68k_bus_critical) {
+        s_vblank_deferred = false;
+        if (s_vblank_cb) {
+            M68kInsnMeta insn = g_m68k.insn;
+            s_vblank_cb();
+            g_m68k.insn = insn;
+        }
+    }
 
     /* An interrupt held back by the SR mask is taken once the mask drops */
     if (g_m68k_irq_pending > g_m68k.int_mask)
@@ -103,7 +117,13 @@ static void bus_tick_cycles(void) {
         else Z80.cycles = mcycles_vdp;
         Z80.irq_state = CLEAR_LINE;
 
-        if (vblank_now && s_vblank_cb) s_vblank_cb();
+        if (vblank_now && s_vblank_cb && g_m68k_bus_critical) {
+            s_vblank_deferred = true;   /* accounting above/below continues; only the callback waits */
+        } else if (vblank_now && s_vblank_cb) {
+            M68kInsnMeta insn = g_m68k.insn; /* callback may run guest code mid-instruction */
+            s_vblank_cb();
+            g_m68k.insn = insn;
+        }
 
         if (v_counter >= lines_per_frame) {
             static int16_t s_samples[4096];
@@ -123,6 +143,7 @@ static void bus_tick_cycles(void) {
         }
     }
 
+    func_table_barrier_leave(unwind_floor);
     s_in_tick = false;
 }
 

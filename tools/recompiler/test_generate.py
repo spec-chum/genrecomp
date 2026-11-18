@@ -180,19 +180,26 @@ class GenerationTests(unittest.TestCase):
             operations.append(f'case {index}: {{ {code} }} break;')
         source = self.root / 'memory_operation.c'
         executable = self.root / ('memory_operation.exe' if sys.platform == 'win32' else 'memory_operation')
-        source.write_text('''#include <genrecomp/m68k.h>
+        source.write_text('''#include <genrecomp/address_error.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 M68kContext g_m68k;
+/* Emitted ASL.W memory code uses checked accessors: provide the logical-PC and fault
+ * symbols of the runtime (address errors are never expected in these aligned cases). */
+uint32_t func_table_logical_pc(uint32_t p) { return p; }
+_Noreturn void m68k_address_error(uint32_t a, bool r, bool p) {
+    (void)a; (void)r; (void)p; fprintf(stderr, "unexpected address error\\n"); exit(2);
+}
 static unsigned current, reads, writes, address_register;
 static uint32_t address, cell;
 #define CHECK(c) do { if (!(c)) { fprintf(stderr, "case=%u line=%d: %s\\n", current, __LINE__, #c); return 1; } } while (0)
 #define BUS(bits) \\
-static uint##bits##_t bus_read##bits(uint32_t a) { \\
+uint##bits##_t bus_read##bits(uint32_t a) { \\
     if (a != address || g_m68k.a[address_register] != address || reads || writes) reads += 100; \\
     reads++; return (uint##bits##_t)cell; \\
 } \\
-static void bus_write##bits(uint32_t a, uint##bits##_t v) { \\
+void bus_write##bits(uint32_t a, uint##bits##_t v) { \\
     if (a != address || reads != 1 || writes) writes += 100; \\
     writes++; cell = v; \\
 }
@@ -453,6 +460,8 @@ static unsigned current, position, end, bad_access;
 static uint32_t fault_address;
 static jmp_buf fault;
 _Noreturn void recomp_m68k_privilege_violation(uint32_t pc) { fault_address = pc; longjmp(fault, 1); }
+static unsigned rte_seam_calls;
+void m68k_rte(void) { rte_seam_calls++; }  /* stand-in; real seam: tests/test_address_error.c */
 #define CHECK(c) do { if (!(c)) { fprintf(stderr, "status case=%u line=%d: %s\\n", current, __LINE__, #c); return 1; } } while (0)
 static const struct { char direction; uint32_t address; uint16_t value; } events[] = {
 ''' + ',\n'.join(events) + '''
@@ -817,6 +826,7 @@ int main(void) {
         source = ['''#include <genrecomp/m68k.h>
 #include <genrecomp/func_table.h>
 #include <genrecomp/bus.h>
+#include <genrecomp/address_error.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -890,7 +900,8 @@ int main(void) {
         repo = Path(__file__).resolve().parents[2]
         build = subprocess.run([compiler, '-std=c17', '-O2', '-fsanitize=undefined',
                                 '-fsanitize-undefined-trap-on-error', '-I', str(repo / 'include'),
-                                str(c_file), str(repo / 'src/func_table.c'), '-o', str(exe)],
+                                str(c_file), str(repo / 'src/func_table.c'),
+                                str(repo / 'src/address_error.c'), '-o', str(exe)],
                                capture_output=True, text=True, timeout=60)
         self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
         run = subprocess.run([str(exe)], capture_output=True, text=True, timeout=15)
@@ -1037,6 +1048,7 @@ int main(void) {
         source = ['''#include <genrecomp/m68k.h>
 #include <genrecomp/func_table.h>
 #include <genrecomp/bus.h>
+#include <genrecomp/address_error.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1095,6 +1107,137 @@ int main(void) {
                                capture_output=True, text=True, timeout=60)
         self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
         run = subprocess.run([str(exe)], capture_output=True, text=True, timeout=15)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+
+    # ---------------- address-error (vector 3) integration ----------------
+
+    def _translate_raw(self, raw_hex, address, checked=True):
+        from capstone import Cs, CS_ARCH_M68K, CS_MODE_M68K_000
+        from analyze import decode_div_brief
+        translator = M68KTranslator(None, {})
+        translator.checked_access = checked
+        raw = bytes.fromhex(raw_hex)
+        brief = decode_div_brief(raw, address) if (raw[0] & 0xF1) == 0x81 else None
+        if brief:
+            mnemonic, operands, size = brief[:3]
+        else:
+            instruction = next(Cs(CS_ARCH_M68K, CS_MODE_M68K_000).disasm(raw, address, count=1))
+            mnemonic, operands, size = instruction.mnemonic, instruction.op_str, instruction.size
+        return '\n'.join(translator.translate_instruction(address, mnemonic, operands, raw[:size],
+                                                          address, address + size))
+
+    def test_address_error_support_matrix_emission(self):
+        # (raw, stacked-PC offset, accessor) for every wired form; PC-relative DIVS is program space.
+        wired = [
+            ('e1d0', 2, 'm68k_read16('), ('e1d8', 2, 'm68k_read16('), ('e1e0', 4, 'm68k_read16('),
+            ('e1e80004', 2, 'm68k_read16('), ('e1f00004', 2, 'm68k_read16('),
+            ('e1f82001', 4, 'm68k_read16('), ('e1f900002001', 6, 'm68k_read16('),
+            ('83d0', 2, 'm68k_read16('), ('83d8', 2, 'm68k_read16_postinc('), ('83e0', 4, 'm68k_read16_predec('),
+            ('83e80004', 2, 'm68k_read16('), ('83f00004', 2, 'm68k_read16('),
+            ('83f82001', 4, 'm68k_read16('), ('83f900002001', 6, 'm68k_read16('),
+            ('83fa0001', 2, 'm68k_read16_program('), ('83fb0001', 2, 'm68k_read16_program('),
+            ('3010', 2, 'm68k_read16('), ('2010', 2, 'm68k_read32('),
+            ('3080', 2, 'm68k_write16('), ('2080', 2, 'm68k_write32('),
+        ]
+        for raw, offset, accessor in wired:
+            with self.subTest(raw=raw):
+                code = self._translate_raw(raw, 0x1000)
+                self.assertIn(f'm68k_insn_meta_phys(0x{0x1000 + offset:06X}u, 0x{int(raw[:4], 16):04X}u);', code)
+                self.assertIn(accessor, code)
+                self.assertEqual(code.count('m68k_insn_meta_phys('), 1)
+                # The checked emission is opt-out and the opt-out uses only raw bus accesses.
+                raw_code = self._translate_raw(raw, 0x1000, checked=False)
+                self.assertNotIn('m68k_insn_meta', raw_code)
+                self.assertNotIn('m68k_read', raw_code)
+                self.assertNotIn('m68k_write', raw_code)
+        # Everything outside the narrow matrix keeps raw accesses and gets no metadata:
+        # other families (ADD, DIVU, MULS, LSL memory), MOVE with other EAs/sizes/directions.
+        for raw in ('d050', '82d0', 'c1d0', 'e3d0', '3018', '30280004', '1010', '3290', '3ad0', '3290'):
+            with self.subTest(unwired=raw):
+                code = self._translate_raw(raw, 0x1000)
+                self.assertNotIn('m68k_insn_meta', code)
+                self.assertNotIn('m68k_read', code)
+                self.assertNotIn('m68k_write', code)
+
+    def test_address_error_move_write_applies_flags_before_the_write(self):
+        code = self._translate_raw('3080', 0x1000)
+        self.assertLess(code.index('M68K_TST16(_mv)'), code.index('m68k_write16('))
+        read = self._translate_raw('3010', 0x1000)
+        self.assertLess(read.index('m68k_read16('), read.index('M68K_TST16(_mv)'))
+
+    def test_rte_uses_the_unified_seam_behind_the_privilege_guard(self):
+        code = self._translate_raw('4e73', 0x800)
+        self.assertIn('if (!g_m68k.flag_S) { recomp_m68k_privilege_violation(0x000800); }', code)
+        self.assertIn('{ m68k_rte(); return; } /* RTE */', code)
+        self.assertLess(code.index('privilege_violation'), code.index('m68k_rte'))
+        # TRAP/RTS emission (legacy exception path) is untouched.
+        self.assertIn('recomp_m68k_exception(32 + 0x0)', self._translate_raw('4e40', 0x800))
+        self.assertIn('{ func_table_rts(); return; }', self._translate_raw('4e75', 0x800))
+
+    def test_address_error_instruction_forms_execute_through_the_runtime(self):
+        compiler = shutil.which('gcc') or shutil.which('clang')
+        if compiler is None:
+            self.skipTest('Address-error execution regression requires GCC or Clang')
+        root = Path(__file__).resolve().parents[2]
+        idx = 0x2001 + 4 + 0x3344   # d8/d16 + sign-extended D0.w (D0 = $11223344)
+        def spec(name, raw, a0, offset, a0_fault=None, address=None, rw='r', program=False, user=False,
+                 ccr=0x1F, sccr=None, fault=True):
+            return dict(name=name, raw=raw, a0=a0, offset=offset, rw=rw, program=program, user=user, ccr=ccr,
+                        a0_fault=a0 if a0_fault is None else a0_fault, address=a0 if address is None else address,
+                        sccr=ccr if sccr is None else sccr, fault=fault)
+        cases = [
+            spec('asl (a0)', 'e1d0', 0x2001, 2), spec('asl (a0)+', 'e1d8', 0x2001, 2, 0x2003),
+            spec('asl -(a0)', 'e1e0', 0x2003, 4, 0x2001, 0x2001), spec('asl d16', 'e1e80004', 0x2001, 2, address=0x2005),
+            spec('asl idx', 'e1f00004', 0x2001, 2, address=idx), spec('asl abs.w', 'e1f82001', 0x2000, 4, address=0x2001),
+            spec('asl abs.l', 'e1f900002001', 0x2000, 6, address=0x2001),
+            spec('divs (a0)', '83d0', 0x2001, 2), spec('divs (a0)+', '83d8', 0x2001, 2, 0x2003),
+            spec('divs -(a0)', '83e0', 0x2003, 4, 0x2001, 0x2001), spec('divs d16', '83e80004', 0x2001, 2, address=0x2005),
+            spec('divs idx', '83f00004', 0x2001, 2, address=idx), spec('divs abs.w', '83f82001', 0x2000, 4, address=0x2001),
+            spec('divs abs.l', '83f900002001', 0x2000, 6, address=0x2001),
+            spec('divs d16(pc)', '83fa0001', 0x2000, 2, address='pc', program=True),
+            spec('divs d8(pc,xn)', '83fb0001', 0x2000, 2, address='pc+d0', program=True),
+            spec('divs user (a0)', '83d0', 0x2001, 2, user=True),
+            spec('divs user d16(pc)', '83fa0001', 0x2000, 2, address='pc', program=True, user=True),
+            spec('move.w (a0),d0', '3010', 0x2001, 2), spec('move.l (a0),d0', '2010', 0x2001, 2),
+            spec('move.w d0,(a0)', '3080', 0x2001, 2, rw='w', sccr=0x10),
+            spec('move.l d0,(a0)', '2080', 0x2001, 2, rw='w', sccr=0x10),
+            spec('move.w user (a0),d0', '3010', 0x2001, 2, user=True),
+            # Not wired: no vector 3, the raw odd access happens and the instruction completes.
+            spec('control divu (a0)', '82d0', 0x2001, 2, fault=False),
+            spec('control add.w (a0),d0', 'd050', 0x2001, 2, fault=False),
+            spec('control move.w (a0)+,d0', '3018', 0x2001, 2, fault=False),
+        ]
+        rows, bodies = [], []
+        for i, case in enumerate(cases):
+            entry = 0x1000 + 0x40 * i
+            bodies.append(f'static void case_{i}(void) {{\n{self._translate_raw(case["raw"], entry)}\n'
+                          '    g_m68k.d[6] = 0x5A5A;\n}')
+            address = case['address']
+            if isinstance(address, str):   # PC-relative: EA = (instruction + 2) + 1 [+ D0.w], odd
+                address = entry + 3 + (0x3344 if address.endswith('d0') else 0)
+            fc = (0 if case['user'] else 4) | (2 if case['program'] else 1)
+            ssw = (int(case['raw'][:4], 16) & 0xFFE0) | (0x10 if case['rw'] == 'r' else 0) | fc
+            rows.append('{' + f'0x{entry:X},0x{case["a0"]:X},0x{case["a0_fault"]:X},{int(case["user"])},'
+                        f'{int(case["fault"])},0x{entry + case["offset"]:X},0x{address:X},0x{ssw:04X},'
+                        f'0x{int(case["raw"][:4], 16):04X},0x{case["ccr"]:X},0x{case["sccr"]:X}' + '}')
+        # Generated vector-3 handler: MOVE.L #$900,(10,A7); ADDQ.L #8,A7; RTE (rewrites the stacked PC).
+        handler = '\n'.join(self._translate_raw(raw, address) for raw, address in
+                            (('2f7c00000900000a', 0x800), ('508f', 0x808), ('4e73', 0x80a)))
+        helpers = CodeGenerator(None, None, None, str(self.root))
+        helpers._generate_registration([])   # _postinc16 etc. used by the unwired control cases
+        (self.root / 'recomp_funcs.h').write_text(helpers.sources['recomp_funcs.h'])
+        (self.root / 'forms_cases.h').write_text(
+            '\n'.join(bodies) + '\nstatic void generated_handler(void) {\n' + handler + '\n}\n'
+            'static const fn functions[] = {' + ','.join(f'case_{i}' for i in range(len(cases))) + '};\n'
+            'static const Case cases[] = {\n' + ',\n'.join(rows) + '\n};\n', encoding='utf-8')
+        executable = self.root / ('address_error_forms.exe' if sys.platform == 'win32' else 'address_error_forms')
+        build = subprocess.run([compiler, '-std=c17', '-O2', '-fsanitize=undefined',
+                                '-fsanitize-undefined-trap-on-error', '-I', str(root / 'include'), '-I', str(self.root),
+                                str(Path(__file__).with_name('test_address_error_forms.c')),
+                                str(root / 'src/func_table.c'), str(root / 'src/address_error.c'),
+                                '-o', str(executable)], capture_output=True, text=True, timeout=120)
+        self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
+        run = subprocess.run([str(executable)], capture_output=True, text=True, timeout=15)
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
 
     def test_absolute_short_addresses_are_sign_extended(self):

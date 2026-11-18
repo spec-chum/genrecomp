@@ -62,7 +62,9 @@ const uint8_t *bus_get_rom(uint32_t *size_out);
 /* VBlank callback — called automatically when bus cycle simulation
  * crosses the VBlank boundary (scanline reaches active display height).
  * This allows VBlank-driven code (counters, interrupt handlers) to
- * execute during tight polling loops in recompiled code. */
+ * execute during tight polling loops in recompiled code.
+ * The callback is deferred (once, at the first bus tick afterwards) while a 68000 address-error
+ * frame is being built or popped; see address_error.h (g_m68k_bus_critical). */
 typedef void (*bus_vblank_callback_t)(void);
 void bus_set_vblank_callback(bus_vblank_callback_t cb);
 

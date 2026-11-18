@@ -4,6 +4,7 @@
  */
 #include <genrecomp/m68k.h>
 #include <genrecomp/func_table.h>
+#include <genrecomp/address_error.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -25,12 +26,12 @@ typedef struct {
     uint32_t usp, ssp;
 } Case;
 
-static uint8_t bus_read8(uint32_t address);
-static uint16_t bus_read16(uint32_t address);
-static uint32_t bus_read32(uint32_t address);
-static void bus_write8(uint32_t address, uint8_t value);
-static void bus_write16(uint32_t address, uint16_t value);
-static void bus_write32(uint32_t address, uint32_t value);
+uint8_t bus_read8(uint32_t address);
+uint16_t bus_read16(uint32_t address);
+uint32_t bus_read32(uint32_t address);
+void bus_write8(uint32_t address, uint8_t value);
+void bus_write16(uint32_t address, uint16_t value);
+void bus_write32(uint32_t address, uint32_t value);
 
 #define READ_HELPERS(bits, bytes) \
 static uint##bits##_t _postinc##bits(int n) { \
@@ -49,6 +50,11 @@ READ_HELPERS(32, 4)
 static Cell *memory;
 static unsigned *read_counts, *write_counts;
 static unsigned cell_count, bus_errors;
+/* Emitted ASL.W/DIVS/MOVE code uses checked accessors. check_cpu.py skips address-error cases,
+ * so an odd access reaching the fault path here is a harness error. */
+_Noreturn void m68k_address_error(uint32_t a, bool read, bool program) {
+    (void)read; (void)program; fprintf(stderr, "unexpected address error at %08X\n", a); exit(2);
+}
 
 static int find_cell(uint32_t address) {
     address &= 0xFFFFFF;
@@ -57,35 +63,35 @@ static int find_cell(uint32_t address) {
     bus_errors++;
     return -1;
 }
-static uint8_t bus_read8(uint32_t address) {
+uint8_t bus_read8(uint32_t address) {
     int cell = find_cell(address);
     if (cell < 0) return 0;
     read_counts[cell]++;
     if (!memory[cell].initialized) bus_errors++;
     return memory[cell].before;
 }
-static uint16_t bus_read16(uint32_t address) {
+uint16_t bus_read16(uint32_t address) {
     if (address & 1) bus_errors++;
     uint16_t high = bus_read8(address);
     return (uint16_t)((high << 8) | bus_read8(address + 1));
 }
-static uint32_t bus_read32(uint32_t address) {
+uint32_t bus_read32(uint32_t address) {
     uint32_t high = bus_read16(address);
     return (high << 16) | bus_read16(address + 2);
 }
-static void bus_write8(uint32_t address, uint8_t value) {
+void bus_write8(uint32_t address, uint8_t value) {
     int cell = find_cell(address);
     if (cell < 0) return;
     write_counts[cell]++;
     memory[cell].before = value;
     memory[cell].initialized = 1;
 }
-static void bus_write16(uint32_t address, uint16_t value) {
+void bus_write16(uint32_t address, uint16_t value) {
     if (address & 1) bus_errors++;
     bus_write8(address, (uint8_t)(value >> 8));
     bus_write8(address + 1, (uint8_t)value);
 }
-static void bus_write32(uint32_t address, uint32_t value) {
+void bus_write32(uint32_t address, uint32_t value) {
     bus_write16(address, (uint16_t)(value >> 16));
     bus_write16(address + 2, (uint16_t)value);
 }
