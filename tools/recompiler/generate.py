@@ -56,7 +56,7 @@ class M68KTranslator:
 
     SIZE_SUFFIX = {'.b': 8, '.w': 16, '.l': 32}
 
-    def __init__(self, rom, labels):
+    def __init__(self, rom, labels, instrument_timing=False):
         self.rom = rom
         self.labels = labels  # addr -> label name
         self.func_start = 0
@@ -64,6 +64,10 @@ class M68KTranslator:
         # Emit checked word/long accessors (address_error.h) for the supported forms below.
         # False reproduces the unchecked bus_* emission for those forms.
         self.checked_access = True
+        # Opt-in timing pilot: bracket the narrow instruction forms in _timing_form /
+        # _gen_dbcc with bus_insn_begin/end (see docs/recomp-runtime.md). Everything else
+        # keeps the legacy bus-driven clock and delivery behaviour.
+        self.instrument_timing = instrument_timing
 
     # ----------------------------------------------------------------
     # Address-error (vector 3) support matrix -- deliberately narrow.
@@ -130,9 +134,46 @@ class M68KTranslator:
                 raise ValueError('unsupported instruction or operand form')
         except (ValueError, IndexError) as error:
             raise TranslationError(addr, mnemonic, op_str, raw_bytes, str(error)) from error
+        if self.instrument_timing:
+            # DBRA is bracketed inside _gen_dbcc (its two end boundaries differ);
+            # every other pilot form gets a single straight-line bracket here.
+            if not base_mnem.startswith('db'):
+                form = self._timing_form(mnemonic, op_str, size)
+                if form is not None:
+                    total, beats = form
+                    next_pc = (addr + len(raw_bytes)) & 0xFFFFFFFF
+                    c_code = (f'bus_insn_begin({self._logical_pc(addr)}); {c_code} '
+                              f'bus_insn_end({self._logical_pc(next_pc)}, {total - 4 * beats}u);')
         lines.append(f"    {c_code}")
 
         return lines
+
+    def _timing_form(self, mnemonic, op_str, size):
+        """Pilot timing table: (total_cpu_cycles, bus_data_beats) for the narrow set of
+        instruction forms the acceptance fixture exercises, else None (unbracketed).
+        ``beats`` is the number of 16-bit bus accesses the emitted code already performs,
+        each of which the production bus charges at 4 CPU cycles; bus_insn_end then
+        charges only the remainder, so nothing is double-counted.
+          MOVEQ #i8,Dn            4 cycles, 0 beats
+          ADDQ.W #i8,Dn          4 cycles, 0 beats
+          MOVE.L (An),(An)      20 cycles, 4 beats (two 32-bit accesses)
+        DBRA is handled in _gen_dbcc. ADDQ other than word-to-data-register, every
+        other DBcc variant, the setup MOVEA.L #imm instructions and RTS are
+        deliberately left uninstrumented in this pilot (see
+        Scratch/genrecomp-timing/timing_acceptance.c)."""
+        ops = self._split_operands(op_str) if op_str else []
+        base = mnemonic.split('.')[0]
+        if base == 'moveq' and len(ops) == 2 and self._reg(ops[1]):
+            return 4, 0
+        # Leave other ADDQ sizes and destinations uninstrumented.
+        if mnemonic == 'addq.w' and len(ops) == 2 \
+                and re.fullmatch(r'd[0-7]', ops[1].strip().lower()):
+            return 4, 0
+        if base == 'move' and size == 32 and len(ops) == 2 \
+                and re.fullmatch(r'\(a[0-7]\)', ops[0].strip().lower()) \
+                and re.fullmatch(r'\(a[0-7]\)', ops[1].strip().lower()):
+            return 20, 4
+        return None
 
     def _translate(self, addr, base, mnemonic, op_str, size, raw_bytes):
         """Core translation dispatch."""
@@ -1367,6 +1408,18 @@ class M68KTranslator:
                 action = f'goto {self.labels.get(target, f"loc_{target:06X}")};'
             else:  # Cross-function DBcc, or one that wrapped: emit as a call.
                 action = f'{{ func_table_call({expression}); return; }}'
+            if self.instrument_timing and cc_macro == '0':
+                # DBRA only. Conditional DBcc has a third path when the condition
+                # is true (no decrement); it keeps legacy emission.
+                # DBRA: 10 CPU cycles taken, 14 expired (no bus beats). Each exit is a
+                # safe instruction boundary: the interval closes BEFORE the transfer,
+                # so queued VBlank/IRQ work drains with the correct resume PC.
+                next_pc = (addr + len(raw_bytes)) & 0xFFFFFFFF
+                taken_pc = self._logical_pc(target) if local else expression
+                taken = f'{{ bus_insn_end({taken_pc}, 10u); {action} }}'
+                fallthrough = f'bus_insn_end({self._logical_pc(next_pc)}, 14u);'
+                begin = f'bus_insn_begin({self._logical_pc(addr)}); '
+                return f'{begin}{{ {decrement}if (_cnt != -1) {taken} {fallthrough} }}'
             if cc_macro == '0':
                 return f'{{ {decrement}if (_cnt != -1) {action} }}'
             return f'if (!({cc_macro})) {{ {decrement}if (_cnt != -1) {action} }}'
@@ -1718,6 +1771,10 @@ def main():
     parser.add_argument('rom', help='Path to Genesis ROM file')
     parser.add_argument('--output-dir', '-o', default='src/recomp', help='Output directory for generated C files')
     parser.add_argument('--config', '-c', help='Title config JSON (title, seeds, code_ranges)')
+    parser.add_argument('--instrument-timing', action='store_true',
+                        help='emit opt-in bus_insn_begin/end brackets for the narrow pilot '
+                             'instruction forms (MOVEQ, ADDQ.W #i8,Dn, DBRA, MOVE.L (An),(An)); '
+                             'all other instructions keep the legacy bus-driven behaviour')
     args = parser.parse_args()
 
     import json
@@ -1765,7 +1822,7 @@ def main():
         print(f"Now have {len(analyzer.functions)} functions, {len(analyzer.instructions)} instructions")
 
     print("\n--- Phase 2: Code Generation ---")
-    translator = M68KTranslator(rom, analyzer.labels)
+    translator = M68KTranslator(rom, analyzer.labels, instrument_timing=args.instrument_timing)
     translator.pc_switches = analyzer.pc_switches
     generator = CodeGenerator(rom, analyzer, translator, args.output_dir)
     generator.title = cfg.get('title', rom.title_overseas or 'a Genesis ROM')

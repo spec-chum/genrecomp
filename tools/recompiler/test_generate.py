@@ -1279,6 +1279,54 @@ int main(void) {
                 self.assertEqual(analyzer.instructions[0x200][:3], (mnemonic, operands, 4))
                 self.assertEqual(analyzer.instructions[0x204][0], 'rts')
 
+    def test_timing_pilot_brackets_only_approved_instruction_forms(self):
+        """--instrument-timing restricts brackets to the narrow pilot forms: DBRA
+        (not conditional DBcc, with its third, condition-true path) and
+        ADDQ.W #imm,Dn (not other sizes or destinations)."""
+        labels = {0x202: 'loc_000202'}
+
+        def translated(mnemonic, operands, raw, instrumented):
+            translator = M68KTranslator(None, labels, instrument_timing=instrumented)
+            return '\n'.join(translator.translate_instruction(
+                0x200, mnemonic, operands, raw, 0x200, 0x208))
+
+        # DBRA (the 68000 always form) closes the interval on both exits, before
+        # the transfer, with the taken and expired cycle counts.
+        dbra = translated('dbra', 'd1, $202', bytes.fromhex('51c90000'), True)
+        self.assertIn('bus_insn_begin(func_table_logical_pc(512));', dbra)
+        self.assertIn('bus_insn_end(func_table_logical_pc(514), 10u); goto loc_000202;', dbra)
+        self.assertIn('bus_insn_end(func_table_logical_pc(516), 14u);', dbra)
+        self.assertEqual(dbra.count('bus_insn_begin'), 1)
+
+        # ADDQ.W #imm,Dn charges its 4 CPU cycles at the end boundary.
+        addq = translated('addq.w', '#$1, d0', bytes.fromhex('5240'), True)
+        self.assertIn('bus_insn_begin(func_table_logical_pc(512));', addq)
+        self.assertIn('bus_insn_end(func_table_logical_pc(514), 4u);', addq)
+
+        # DBT and DBF are rejected outright by the fail-closed generator, so
+        # they can never leave a timing interval open either.
+        for raw in (bytes.fromhex('50c90002'), bytes.fromhex('51c90002')):
+            with self.subTest(mnemonic='dbt' if raw[:1] == b'\x50' else 'dbf'):
+                with self.assertRaises(TranslationError):
+                    translated('dbt' if raw[:1] == b'\x50' else 'dbf',
+                               'd1, $204', raw, True)
+
+        # Emitted conditional DBcc variants and the unsupported ADDQ forms
+        # emit byte-identical legacy output with no brackets.
+        for mnemonic, operands, raw in (
+            ('dbcc', 'd1, $204', bytes.fromhex('54c90002')),
+            ('dbeq', 'd1, $204', bytes.fromhex('57c90002')),
+            ('dbgt', 'd1, $204', bytes.fromhex('5ec90002')),
+            ('addq.w', '#$1, a0', bytes.fromhex('5248')),
+            ('addq.w', '#$1, $100', bytes.fromhex('52780100')),
+            ('addq.l', '#$1, d0', bytes.fromhex('5280')),
+        ):
+            with self.subTest(mnemonic=mnemonic, operands=operands):
+                instrumented = translated(mnemonic, operands, raw, True)
+                legacy = translated(mnemonic, operands, raw, False)
+                self.assertNotIn('bus_insn', instrumented)
+                self.assertEqual(instrumented, legacy)
+
     def test_cli_exits_nonzero_without_partial_output(self):
         rom = bytearray(0x400)
         struct.pack_into('>II', rom, 0, 0xFFFE00, 0x200)
