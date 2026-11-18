@@ -36,6 +36,19 @@ bus: cycle counter went backwards (last access $BC8F08) -- unmapped access?
 That warning means the recompiled code built a bad pointer; real hardware would
 hang there. Chase it with the reference runner.
 
+### Opt-in instruction clock pilot
+
+`bus_insn_begin(logical_pc)` and `bus_insn_end(next_logical_pc, extra_cpu_cycles)`
+let a caller bracket a complete instruction. Existing data beats still cost four
+CPU cycles; the caller supplies only the remaining cycles (seven master clocks
+per CPU cycle). VBlank accounting continues during the instruction, but the
+callback and eligible IRQs run at a boundary. An address error abandons the
+interval without charging completion cycles; earlier data beats still count.
+
+No generator output uses this API yet. The pilot does not implement instruction
+fetch timing, hardware IRQ frames, or cycle tables for the full ISA. Unbracketed
+code keeps the legacy bus-driven clock and delivery behavior.
+
 ## DMA completes instantly (`bus_finish_dma`)
 
 `vdp_dma_update()` moves one line's worth of a DMA; `system_frame_gen()` does

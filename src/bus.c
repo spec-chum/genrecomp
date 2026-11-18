@@ -38,6 +38,7 @@
  * a full scanline, since GPGX's vdp_hvc_r() only looks 1 line ahead.
  * ================================================================ */
 #define BUS_CYCLES_PER_ACCESS 28
+#define BUS_MCYCLES_PER_CPU_CYCLE 7u  /* 68000 clock = master clock / 7 */
 
 static bus_vblank_callback_t s_vblank_cb = NULL;
 static bool s_in_tick = false;  /* reentrancy guard */
@@ -49,7 +50,13 @@ void bus_set_vblank_callback(bus_vblank_callback_t cb) {
 
 static uint32_t s_last_addr;  /* previous access, for the warning below */
 
-static void bus_tick_cycles(void) {
+/* Opt-in instruction interval (bus_insn_begin/end, see bus.h). While live, the clock and scanline
+ * accounting run exactly as before, but the VBlank callback and pending-IRQ delivery are queued
+ * until the interval closes. Unused, none of this is reachable and behaviour is unchanged. */
+static bool s_insn_draining;
+static uint32_t s_boundary_pc;
+
+static void bus_clock(unsigned mclk, bool is_access) {
     /* GPGX handlers may move m68k.cycles backwards: an access to an
      * unmapped area "locks up" the CPU by setting it to m68k.cycle_end,
      * which is 0 because m68k_run() never runs. Unsigned, that makes
@@ -62,19 +69,21 @@ static void bus_tick_cycles(void) {
                             "unmapped access?\n", s_last_addr);
         m68k.cycles = mcycles_vdp;
     }
-    m68k.cycles += BUS_CYCLES_PER_ACCESS;
+    m68k.cycles += mclk;
 
-    /* Sync GPGX internal PC with recomp PC.
-     * Some GPGX handlers (e.g. Z80 BUSACK) read m68k.pc for
-     * "prefetched bus data" on unused bits. Keep them in sync. */
-    m68k.pc = g_m68k.pc;
+    if (is_access) {
+        /* Sync GPGX internal PC with recomp PC.
+         * Some GPGX handlers (e.g. Z80 BUSACK) read m68k.pc for
+         * "prefetched bus data" on unused bits. Keep them in sync. */
+        m68k.pc = g_m68k.pc;
 
-    /* Auto-clear DMA busy flag.
-     * In recompiled code, VDP DMA is triggered by register writes but
-     * never "processed" by the emulator's DMA engine. Clear the DMA busy
-     * bit in the VDP status register so games don't spin-wait forever.
-     * DMA effectively completes instantly in recompiled code. */
-    status &= ~0x0002;
+        /* Auto-clear DMA busy flag.
+         * In recompiled code, VDP DMA is triggered by register writes but
+         * never "processed" by the emulator's DMA engine. Clear the DMA busy
+         * bit in the VDP status register so games don't spin-wait forever.
+         * DMA effectively completes instantly in recompiled code. */
+        status &= ~0x0002;
+    }
 
     /* Avoid reentrancy: VBlank callback does bus accesses which re-enter */
     if (s_in_tick) return;
@@ -83,7 +92,7 @@ static void bus_tick_cycles(void) {
 
     /* A VBlank callback deferred out of a vector-3 frame build/pop runs at the first tick after
      * the critical section, as if the crossing had just happened (once; coalesced). */
-    if (s_vblank_deferred && !g_m68k_bus_critical) {
+    if (s_vblank_deferred && !g_m68k_bus_critical && !g_m68k.insn_live && !s_insn_draining) {
         s_vblank_deferred = false;
         if (s_vblank_cb) {
             M68kInsnMeta insn = g_m68k.insn;
@@ -93,7 +102,7 @@ static void bus_tick_cycles(void) {
     }
 
     /* An interrupt held back by the SR mask is taken once the mask drops */
-    if (g_m68k_irq_pending > g_m68k.int_mask)
+    if (g_m68k_irq_pending > g_m68k.int_mask && !g_m68k.insn_live && !s_insn_draining)
         recomp_m68k_interrupt(g_m68k_irq_pending);
 
     /* Advance the scanline clock whenever a full line of cycles has
@@ -117,7 +126,7 @@ static void bus_tick_cycles(void) {
         else Z80.cycles = mcycles_vdp;
         Z80.irq_state = CLEAR_LINE;
 
-        if (vblank_now && s_vblank_cb && g_m68k_bus_critical) {
+        if (vblank_now && s_vblank_cb && (g_m68k_bus_critical || g_m68k.insn_live || s_insn_draining)) {
             s_vblank_deferred = true;   /* accounting above/below continues; only the callback waits */
         } else if (vblank_now && s_vblank_cb) {
             M68kInsnMeta insn = g_m68k.insn; /* callback may run guest code mid-instruction */
@@ -145,6 +154,69 @@ static void bus_tick_cycles(void) {
 
     func_table_barrier_leave(unwind_floor);
     s_in_tick = false;
+}
+
+static void bus_tick_cycles(void) {
+    bus_clock(BUS_CYCLES_PER_ACCESS, true);
+}
+
+/* ================================================================
+ * Opt-in instruction intervals (runtime pilot; nothing emits these yet)
+ * ================================================================ */
+static _Noreturn void insn_fatal(const char *reason) {
+    fprintf(stderr, "genrecomp: bus_insn: %s (boundary PC $%08X)\n", reason, s_boundary_pc);
+    fflush(stderr);
+    exit(EXIT_FAILURE);
+}
+
+/* Safe boundary: run the queued VBlank callback, then take a pending, unmasked IRQ (the SR
+ * mask is re-read, so the callback's own request is seen). Skipped inside a vector-3 critical
+ * section (stays queued) and never recursive. Bracketed by an unwind barrier like the tick. */
+static void bus_insn_drain(void) {
+    if (s_insn_draining || s_in_tick || g_m68k_bus_critical) return;
+    s_insn_draining = true;
+    int unwind_floor = func_table_barrier_enter();
+    M68kInsnMeta insn = g_m68k.insn;
+    uint32_t pc = s_boundary_pc;
+    if (s_vblank_deferred) {
+        s_vblank_deferred = false;
+        if (s_vblank_cb) {
+            g_m68k.irq_deferred = true;
+            s_vblank_cb();
+            g_m68k.irq_deferred = false;
+        }
+    }
+    s_boundary_pc = pc;
+    if (g_m68k_irq_pending > g_m68k.int_mask || g_m68k_irq_pending == 7)
+        recomp_m68k_interrupt(g_m68k_irq_pending);
+    s_boundary_pc = pc;
+    g_m68k.insn = insn;
+    func_table_barrier_leave(unwind_floor);
+    s_insn_draining = false;
+}
+
+void bus_insn_begin(uint32_t logical_pc) {
+    if (g_m68k.insn_live) insn_fatal("bus_insn_begin inside a live interval");
+    s_boundary_pc = logical_pc;
+    bus_insn_drain();           /* an IRQ eligible at entry is taken here */
+    s_boundary_pc = logical_pc; /* handlers/callbacks may have run timed code */
+    g_m68k.insn_live = true;
+}
+
+void bus_insn_end(uint32_t next_logical_pc, unsigned extra_cpu_cycles) {
+    if (!g_m68k.insn_live) insn_fatal("bus_insn_end without a live interval");
+    if (extra_cpu_cycles) bus_clock(extra_cpu_cycles * BUS_MCYCLES_PER_CPU_CYCLE, false);
+    g_m68k.insn_live = false;
+    s_boundary_pc = next_logical_pc;
+    bus_insn_drain();
+}
+
+bool bus_insn_active(void) { return g_m68k.insn_live; }
+uint32_t bus_insn_boundary_pc(void) { return s_boundary_pc; }
+void bus_insn_reset(void) {
+    g_m68k.insn_live = g_m68k.irq_deferred = false;
+    s_insn_draining = s_vblank_deferred = false;
+    s_boundary_pc = 0;
 }
 
 /* ================================================================

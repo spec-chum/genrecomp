@@ -45,6 +45,7 @@ _Noreturn void m68k_address_error(uint32_t address, bool read, bool program_spac
         fatal("no unwindable dispatch frame (outside dispatch or across a barrier)", address);
     if (s_pending_count >= AERR_MAX_PENDING) fatal("too many pending vector-3 frames", address);
 
+    g_m68k.insn_live = false;      /* already charged beats stand; no completion charge or drain */
     g_m68k_bus_critical++;         /* ends right before the unwind: no bus access follows it */
     uint16_t old_sr = m68k_get_sr();
     uint8_t old_mask = g_m68k.int_mask;

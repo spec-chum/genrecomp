@@ -68,4 +68,34 @@ const uint8_t *bus_get_rom(uint32_t *size_out);
 typedef void (*bus_vblank_callback_t)(void);
 void bus_set_vblank_callback(bus_vblank_callback_t cb);
 
+/* ---- Opt-in instruction intervals (runtime pilot; legacy behaviour when unused) ----
+ *
+ * Without these calls every data beat advances the clock by 28 master clocks and may run the
+ * VBlank callback / take a pending IRQ immediately, mid-instruction (unchanged).
+ *
+ *   bus_insn_begin(pc);      boundary: queued work (VBlank callback, then a pending unmasked IRQ)
+ *                            is delivered HERE, so an IRQ eligible at entry is taken before the
+ *                            instruction; then the interval is live.
+ *   ... data beats ...       still 28 master clocks each and full scanline/VDP/Z80/audio
+ *                            accounting, but the VBlank callback, pending-IRQ delivery and
+ *                            recomp_m68k_interrupt() requests are queued, not run.
+ *   bus_insn_end(next, n);   charges n EXTRA CPU cycles (x7 master clocks; the caller subtracts
+ *                            the beats already charged, e.g. MOVE.L (An),(An): 20 - 4*4 = 4),
+ *                            closes the interval and delivers queued work at this boundary.
+ *
+ * pc values are full logical PCs. bus_insn_boundary_pc() is the PC of the boundary being
+ * entered/crossed (the instruction start between begin and end, the next instruction after end);
+ * callbacks and handlers can read it. IRQ delivery itself (recomp_m68k_interrupt: full-context
+ * save, no frame on the guest stack) is unchanged. Call end only after results, flags and the
+ * resume PC are architecturally complete, and before any tail jump. Intervals do not nest;
+ * a nested begin or an end without begin is fatal. A vector-3 fault aborts the live interval
+ * without charging its extra cycles or delivering queued events. Completed bus beats still count.
+ * After exception entry, the next safe bus tick or opted-in boundary can deliver queued work.
+ * Not modelled: instruction fetch/prefetch beats, IRQ priorities beyond the highest pending level. */
+void     bus_insn_begin(uint32_t logical_pc);
+void     bus_insn_end(uint32_t next_logical_pc, unsigned extra_cpu_cycles);
+bool     bus_insn_active(void);
+uint32_t bus_insn_boundary_pc(void);
+void     bus_insn_reset(void);   /* test/reset use */
+
 #endif /* GENRECOMP_BUS_H */

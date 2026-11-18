@@ -53,6 +53,8 @@ typedef struct M68kContext {
     int64_t target_cycles;
 
     M68kInsnMeta insn;
+    bool insn_live;       /* Opt-in interval: deliver guest events at its boundary. */
+    bool irq_deferred;    /* Boundary callback may request, but not immediately take, IRQs. */
 } M68kContext;
 
 extern M68kContext g_m68k;

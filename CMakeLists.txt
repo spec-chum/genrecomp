@@ -263,6 +263,15 @@ target_include_directories(genrecomp_test_address_error_bus PRIVATE ${GPGX_DIR} 
 target_compile_definitions(genrecomp_test_address_error_bus PRIVATE USE_32BPP_RENDERING LSB_FIRST HAVE_NO_SPRITE_LIMIT)
 add_test(NAME address_error_bus COMMAND genrecomp_test_address_error_bus)
 
+# Opt-in instruction intervals (bus_insn_begin/end) through the production bus clock.
+add_executable(genrecomp_test_bus_timing tests/test_bus_timing.c)
+target_link_libraries(genrecomp_test_bus_timing PRIVATE genrecomp)
+target_include_directories(genrecomp_test_bus_timing PRIVATE ${GPGX_DIR} ${GPGX_DIR}/m68k ${GPGX_DIR}/z80
+    ${GPGX_DIR}/sound ${GPGX_DIR}/cart_hw ${GPGX_DIR}/cart_hw/svp ${GPGX_DIR}/cd_hw
+    ${GPGX_DIR}/input_hw ${GPGX_DIR}/ntsc ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_compile_definitions(genrecomp_test_bus_timing PRIVATE USE_32BPP_RENDERING LSB_FIRST HAVE_NO_SPRITE_LIMIT)
+add_test(NAME bus_timing COMMAND genrecomp_test_bus_timing)
+
 # --- Reference runner (GPGX interpreter, ground truth for diffing) ---
 add_executable(genrecomp_ref tools/ref_runner/main.c)
 target_link_libraries(genrecomp_ref PRIVATE genrecomp)

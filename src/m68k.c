@@ -89,6 +89,11 @@ void recomp_m68k_exception(uint8_t vector) {
 uint8_t g_m68k_irq_pending;  /* highest requested level not yet taken */
 
 void recomp_m68k_interrupt(uint8_t level) {
+    /* Queue requests during an instruction or while the boundary callback runs. */
+    if (g_m68k.insn_live || g_m68k.irq_deferred) {
+        if (level > g_m68k_irq_pending) g_m68k_irq_pending = level;
+        return;
+    }
     /* Masked (SR I2-I0 >= level, level 7 excepted): remember it; the bus
      * clock takes it as soon as the mask drops, like the hardware does. */
     if (level <= g_m68k.int_mask && level != 7) {
