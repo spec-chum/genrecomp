@@ -57,6 +57,15 @@ bool        func_table_jsr(uint32_t m68k_addr, uint32_t ret);
  * { func_table_rts(); return; } */
 void        func_table_rts(void);
 
+/* Opt-in timed variants (generator flag --instrument-call-timing). They bracket the complete
+ * instruction with bus_insn_begin(insn_pc) / bus_insn_end(...) around the two stack beats and
+ * charge only `extra` further CPU cycles (instruction total minus 2 x 4). JSR/BSR close after the
+ * return longword is pushed and before the callee runs (boundary PC = raw target); RTS closes
+ * after the longword is popped and A7 updated, before inline resume or redirected dispatch
+ * (boundary PC = the raw popped word). Behaviour and fatal diagnostics match the untimed forms. */
+bool        func_table_jsr_timed(uint32_t m68k_addr, uint32_t ret, uint32_t insn_pc, unsigned extra);
+void        func_table_rts_timed(uint32_t insn_pc, unsigned extra);
+
 /* func_table_call with a known return address (used by func_table_jsr) */
 bool        func_table_call_expecting(uint32_t m68k_addr, uint32_t ret);
 

@@ -45,9 +45,25 @@ per CPU cycle). VBlank accounting continues during the instruction, but the
 callback and eligible IRQs run at a boundary. An address error abandons the
 interval without charging completion cycles; earlier data beats still count.
 
-No generator output uses this API yet. The pilot does not implement instruction
-fetch timing, hardware IRQ frames, or cycle tables for the full ISA. Unbracketed
-code keeps the legacy bus-driven clock and delivery behavior.
+The generator emits these brackets only behind two separate opt-in flags; default output is
+unchanged. `--instrument-timing` brackets MOVEQ, ADDQ.W #imm,Dn, DBRA and MOVE.L (An),(An).
+`--instrument-call-timing` brackets JSR (xxx).L (20 CPU cycles), BSR.B/.W (18) and RTS (16)
+through `func_table_jsr_timed` / `func_table_rts_timed`. Each uses two existing 16-bit stack
+beats (8 cycles), so only 12 / 10 / 8 further cycles are charged at the interval end. Other
+JSR/BSR forms (abs.w, PC-relative, register-indirect) and RTR keep legacy emission. The
+intervals close at the stack-operation boundary, not at the end of the generated statement:
+
+- A call closes after the full return longword is pushed and A7 updated, before the callee's
+  dispatch frame exists. A queued callback or IRQ sees the finished push and the raw 32-bit
+  target as the boundary PC; no callee code has run.
+- A return closes after the full longword is popped and A7 updated, before any dispatch state
+  changes (queued work may run guest code through `dispatch_call`, which rewrites the tail and
+  return-bias state). The boundary PC is the raw popped word, for an inline resume, a rebased
+  alias and a redirected dispatch alike. An unresolved continuation still fails closed first.
+
+Callback and IRQ vector-fetch clocks are charged outside the instruction totals. The pilot does
+not implement instruction fetch timing, hardware IRQ frames, or cycle tables for the full ISA.
+Unbracketed code keeps the legacy bus-driven clock and delivery behavior.
 
 ## DMA completes instantly (`bus_finish_dma`)
 

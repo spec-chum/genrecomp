@@ -190,22 +190,46 @@ bool func_table_jsr(uint32_t m68k_addr, uint32_t ret) {
     return func_table_call_expecting(m68k_addr, ret);
 }
 
-void func_table_rts(void) {
+/* Opt-in timed JSR/BSR (--instrument-call-timing). The interval spans the complete push (A7
+ * update plus both stack beats) and closes BEFORE the callee's dispatch frame exists, so a queued
+ * VBlank callback or IRQ sees the finished push, the callee entry as the resume PC and no callee
+ * code executed. `extra` is the instruction total minus the two 4-cycle stack beats. The
+ * boundary PC is the raw (uncanonicalised, 32-bit) target. */
+bool func_table_jsr_timed(uint32_t m68k_addr, uint32_t ret, uint32_t insn_pc, unsigned extra) {
+    bus_insn_begin(insn_pc);
+    g_m68k.a[7] -= 4;
+    bus_write32(g_m68k.a[7], ret);
+    bus_insn_end(m68k_addr, extra);
+    return func_table_call_expecting(m68k_addr, ret);
+}
+
+static void rts_pop(bool timed, uint32_t insn_pc, unsigned extra) {
     /* RTS follows a rewritten/pushed continuation, never an invented C
      * return when the requested continuation has no translated entry. */
+    if (timed) bus_insn_begin(insn_pc);
     uint32_t raw = bus_read32(g_m68k.a[7]);
     uint32_t r = canon(raw);
     g_m68k.a[7] += 4;
     int d = s_call_depth - 1;
-    if (d >= 0 && s_has_return[d] && r != s_expect[d]) {
-        if (!func_table_lookup(r)) dispatch_fail("unresolved RTS continuation", r);
+    bool has_frame = d >= 0 && s_has_return[d];
+    bool redirect = has_frame && r != s_expect[d];
+    if (redirect && !func_table_lookup(r)) dispatch_fail("unresolved RTS continuation", r);
+    /* Timed: close after the full longword is popped and A7 updated, and BEFORE touching any
+     * dispatch state. The boundary's queued work may run guest code through dispatch_call, which
+     * rewrites s_tail/s_tail_pending; the continuation decision is applied only afterwards. The
+     * boundary PC is the popped word, the logical PC of the resume in every case. */
+    if (timed) bus_insn_end(raw, extra);
+    if (redirect) {
         func_table_tail(raw); /* The popped word is the new logical PC. */
-    } else if (d >= 0 && s_has_return[d]) {
+    } else if (has_frame) {
         /* Same physical return: resume inline at the popped logical PC. */
         s_return_bias[d] = s_caller_bias[d] + (raw - s_expect_raw[d]);
         s_return_bias_set[d] = true;
     }
 }
+
+void func_table_rts(void) { rts_pop(false, 0, 0); }
+void func_table_rts_timed(uint32_t insn_pc, unsigned extra) { rts_pop(true, insn_pc, extra); }
 
 static bool dispatch_call(uint32_t raw_addr, uint32_t ret, bool has_return) {
     uint32_t caller_bias = s_pc_bias;

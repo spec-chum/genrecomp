@@ -59,6 +59,9 @@ uint32_t bus_read32(uint32_t a) { raw_reads++; log_access('R', a); return load(a
 void bus_write8(uint32_t a, uint8_t v) { raw_writes++; log_access('w', a); store(a, 1, v); }
 void bus_write16(uint32_t a, uint16_t v) { raw_writes++; log_access('w', a); store(a, 2, v); }
 void bus_write32(uint32_t a, uint32_t v) { raw_writes++; log_access('W', a); store(a, 4, v); }
+/* func_table.c's opt-in timed helpers reference the interval API; this stub bus never uses them. */
+void bus_insn_begin(uint32_t pc) { (void)pc; }
+void bus_insn_end(uint32_t pc, unsigned extra) { (void)pc; (void)extra; }
 
 /* ---------------- scenario state ---------------- */
 enum { RD16, RD32, WR16, WR32, RDP16, RDP32, KINDS };

@@ -51,6 +51,8 @@ uint32_t bus_read32(uint32_t a) {
     uint32_t hi = bus_read16(a);
     return hi << 16 | bus_read16(a + 2);
 }
+void bus_insn_begin(uint32_t pc) { (void)pc; }
+void bus_insn_end(uint32_t pc, unsigned extra) { (void)pc; (void)extra; }
 void bus_write32(uint32_t a, uint32_t v) {
     bus_write16(a, (uint16_t)(v >> 16)); bus_write16(a + 2, (uint16_t)v);
 }

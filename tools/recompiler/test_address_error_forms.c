@@ -20,6 +20,8 @@ void bus_write8(uint32_t a, uint8_t v) { beat(a); memory[a & 0xFFFF] = v; }
 uint16_t bus_read16(uint32_t a) { if (a & 1) odd_beats++; return (uint16_t)(memory[a & 0xFFFF] << 8 | memory[(a + 1) & 0xFFFF]); }
 void bus_write16(uint32_t a, uint16_t v) { if (a & 1) odd_beats++; memory[a & 0xFFFF] = v >> 8; memory[(a + 1) & 0xFFFF] = (uint8_t)v; }
 uint32_t bus_read32(uint32_t a) { return (uint32_t)bus_read16(a) << 16 | bus_read16(a + 2); }
+void bus_insn_begin(uint32_t pc) { (void)pc; }
+void bus_insn_end(uint32_t pc, unsigned extra) { (void)pc; (void)extra; }
 void bus_write32(uint32_t a, uint32_t v) { bus_write16(a, v >> 16); bus_write16(a + 2, (uint16_t)v); }
 _Noreturn void recomp_m68k_privilege_violation(uint32_t pc) { fprintf(stderr, "privilege %06X\n", pc); exit(3); }
 

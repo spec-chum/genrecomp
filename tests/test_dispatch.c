@@ -25,6 +25,22 @@ void bus_write32(uint32_t addr, uint32_t value) {
     stack[addr / 4] = value;
 }
 
+/* Timed JSR/RTS helpers call the bus interval API. The dispatcher test has no bus clock, so these
+ * stubs record the order and arguments: begin, then the stack beats, then end, then dispatch. */
+static int insn_live, insn_events, last_end_extra;
+static uint32_t last_begin_pc, last_end_pc, a7_at_end, word_at_end;
+void bus_insn_begin(uint32_t pc) { CHECK(!insn_live); insn_live = 1; insn_events++; last_begin_pc = pc; }
+void bus_insn_end(uint32_t pc, unsigned extra) {
+    CHECK(insn_live);
+    insn_live = 0; insn_events++; last_end_pc = pc; last_end_extra = (int)extra;
+    a7_at_end = g_m68k.a[7]; word_at_end = stack[(g_m68k.a[7] & 0xFFFFFF) / 4];
+}
+static int callee_ran_after_end;
+static void timed_callee(void) { CHECK(!insn_live); callee_ran_after_end = insn_events == 2; }
+static void timed_rts(void) { func_table_rts_timed(0x1234, 8); }
+static void timed_alias_rts(void) { bus_write32(g_m68k.a[7], 0x5A003000); func_table_rts_timed(0x1236, 8); }
+static void timed_redirect(void) { bus_write32(g_m68k.a[7], 0x4000); func_table_rts_timed(0x1238, 8); }
+
 static void noop(void) {}
 static void rts(void) { func_table_rts(); }
 static void missing(void) { func_table_call(0xDEAD00); continued++; }
@@ -123,6 +139,41 @@ static void test_aliases(void) {
     g_m68k.a[7] = sizeof(stack);
 }
 
+static void test_timed_calls(void) {
+    func_table_init();
+    g_m68k.a[7] = 0x1000;
+    func_table_register(0x2000, timed_callee);
+    /* JSR: interval spans the push; end fires with A7 and the return word already updated and
+     * before the callee runs; the boundary is the raw (aliased) target. */
+    insn_events = callee_ran_after_end = 0;
+    CHECK(func_table_jsr_timed(0xA5002000, 0x3000, 0x1111, 12));
+    CHECK(insn_events == 2 && last_begin_pc == 0x1111 && last_end_pc == 0xA5002000 && last_end_extra == 12);
+    CHECK(a7_at_end == 0x1000 - 4 && word_at_end == 0x3000 && callee_ran_after_end);
+    CHECK(g_m68k.a[7] == 0x1000 - 4);
+
+    /* Normal RTS and alias RTS: end after pop with A7 updated, boundary = popped raw word. */
+    func_table_register(0x3000, timed_callee);
+    g_m68k.a[7] = 0x1000;
+    func_table_register(0x2000, timed_rts);
+    insn_events = 0;
+    CHECK(func_table_jsr_timed(0x2000, 0x3000, 0x1111, 12));
+    CHECK(insn_events == 4 && last_end_pc == 0x3000 && a7_at_end == 0x1000 && last_end_extra == 8);
+    g_m68k.a[7] = 0x1000;
+    func_table_register(0x2000, timed_alias_rts);
+    insn_events = 0;
+    CHECK(func_table_jsr_timed(0x2000, 0x3000, 0x1111, 12));
+    CHECK(insn_events == 4 && last_end_pc == 0x5A003000 && a7_at_end == 0x1000 && last_begin_pc == 0x1236);
+
+    /* Redirected RTS: boundary is the popped word, resolved before the interval closes. */
+    g_m68k.a[7] = 0x1000;
+    func_table_register(0x4000, timed_callee);
+    func_table_register(0x2000, timed_redirect);
+    insn_events = 0;
+    CHECK(func_table_jsr_timed(0x2000, 0x3000, 0x1111, 12));
+    CHECK(insn_events == 4 && last_end_pc == 0x4000 && a7_at_end == 0x1000);
+    g_m68k.a[7] = sizeof(stack);
+}
+
 int main(int argc, char **argv) {
     func_table_init();
     g_m68k.pc = 0x200;
@@ -171,6 +222,7 @@ int main(int argc, char **argv) {
     func_table_init();
     CHECK(func_table_lookup(0x1000) == NULL);
     test_aliases();
+    test_timed_calls();
     puts("test_dispatch: ok");
     return 0;
 }

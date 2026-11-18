@@ -56,7 +56,12 @@ class M68KTranslator:
 
     SIZE_SUFFIX = {'.b': 8, '.w': 16, '.l': 32}
 
-    def __init__(self, rom, labels, instrument_timing=False):
+    # Documented 68000 totals for the --instrument-call-timing forms (two 16-bit stack beats each).
+    JSR_ABS_L_CYCLES = 20
+    BSR_CYCLES = 18      # BSR.B and BSR.W (taken)
+    RTS_CYCLES = 16
+
+    def __init__(self, rom, labels, instrument_timing=False, instrument_call_timing=False):
         self.rom = rom
         self.labels = labels  # addr -> label name
         self.func_start = 0
@@ -68,6 +73,10 @@ class M68KTranslator:
         # _gen_dbcc with bus_insn_begin/end (see docs/recomp-runtime.md). Everything else
         # keeps the legacy bus-driven clock and delivery behaviour.
         self.instrument_timing = instrument_timing
+        # Separate opt-in (--instrument-call-timing): timed JSR (xxx).L, BSR.B/.W and RTS using the
+        # func_table_*_timed helpers, which close each interval at the stack-operation boundary.
+        # Independent of instrument_timing so the pilot fixture can still measure its pre-RTS loop.
+        self.instrument_call_timing = instrument_call_timing
 
     # ----------------------------------------------------------------
     # Address-error (vector 3) support matrix -- deliberately narrow.
@@ -326,6 +335,10 @@ class M68KTranslator:
         if base == 'jsr':
             return self._gen_jsr(ops, addr, raw_bytes)
         if mnemonic == 'rts':
+            if self.instrument_call_timing:
+                # 16 cycles total; the 2 stack-pop beats (8) are charged by the bus.
+                return (f'{{ func_table_rts_timed({self._logical_pc(f"0x{addr:06X}u")}, '
+                        f'{self.RTS_CYCLES - 8}u); return; }}')
             return '{ func_table_rts(); return; }'
         if mnemonic == 'rte':
             # One seam for every RTE: a vector-3 handler owner pops its frame and resumes the
@@ -1336,8 +1349,13 @@ class M68KTranslator:
             raise ValueError(f'unresolved BSR target: {ops[0]}')
         target, expression, _, _ = control
         label = self.labels.get(target, f'sub_{target:06X}')
-        return (f'func_table_jsr({expression}, '
-                f'{self._logical_pc(f"0x{self._ret:06X}")}); /* {label} */')
+        ret = self._logical_pc(f"0x{self._ret:06X}")
+        opcode = int.from_bytes(raw_bytes[:2], 'big')
+        # BSR.B (len 2, disp != 0) and BSR.W (len 4, disp == 0); 0xFF is the 68020 long form.
+        if self.instrument_call_timing and (opcode & 0xFF) != 0xFF and len(raw_bytes) in (2, 4):
+            return (f'func_table_jsr_timed({expression}, {ret}, '
+                    f'{self._logical_pc(f"0x{addr:06X}u")}, {self.BSR_CYCLES - 8}u); /* {label} */')
+        return f'func_table_jsr({expression}, {ret}); /* {label} */'
 
     def _gen_jmp(self, ops, addr, raw_bytes):
         control = self._control(raw_bytes, addr)
@@ -1374,8 +1392,12 @@ class M68KTranslator:
         if control is not None:
             target, expression, _, _ = control
             label = self.labels.get(target, f'sub_{target:06X}')
-            return (f'func_table_jsr({expression}, '
-                    f'{self._logical_pc(f"0x{self._ret:06X}")}); /* {label} */')
+            ret = self._logical_pc(f"0x{self._ret:06X}")
+            # Only JSR (xxx).L (opcode $4EB9, 6 bytes) is timed; every other form keeps legacy emission.
+            if self.instrument_call_timing and raw_bytes[:2] == bytes.fromhex('4eb9') and len(raw_bytes) == 6:
+                return (f'func_table_jsr_timed({expression}, {ret}, '
+                        f'{self._logical_pc(f"0x{addr:06X}u")}, {self.JSR_ABS_L_CYCLES - 8}u); /* {label} */')
+            return f'func_table_jsr({expression}, {ret}); /* {label} */'
         # True indirect JSR through register/EA: evaluate the EA before the push
         ea_addr = self._ea_addr(ops[0])
         return f'{{ uint32_t _t = {ea_addr}; func_table_jsr(_t, {self._logical_pc(f"0x{self._ret:06X}")}); }} /* JSR indirect via {ops[0]} */'
@@ -1771,6 +1793,10 @@ def main():
     parser.add_argument('rom', help='Path to Genesis ROM file')
     parser.add_argument('--output-dir', '-o', default='src/recomp', help='Output directory for generated C files')
     parser.add_argument('--config', '-c', help='Title config JSON (title, seeds, code_ranges)')
+    parser.add_argument('--instrument-call-timing', action='store_true',
+                        help='separate opt-in: timed JSR (xxx).L (20 cycles), BSR.B/.W (18) and RTS (16) '
+                             'closing each interval at the stack-operation boundary; independent of '
+                             '--instrument-timing, all other forms keep legacy behaviour')
     parser.add_argument('--instrument-timing', action='store_true',
                         help='emit opt-in bus_insn_begin/end brackets for the narrow pilot '
                              'instruction forms (MOVEQ, ADDQ.W #i8,Dn, DBRA, MOVE.L (An),(An)); '
@@ -1822,7 +1848,8 @@ def main():
         print(f"Now have {len(analyzer.functions)} functions, {len(analyzer.instructions)} instructions")
 
     print("\n--- Phase 2: Code Generation ---")
-    translator = M68KTranslator(rom, analyzer.labels, instrument_timing=args.instrument_timing)
+    translator = M68KTranslator(rom, analyzer.labels, instrument_timing=args.instrument_timing,
+                                  instrument_call_timing=args.instrument_call_timing)
     translator.pc_switches = analyzer.pc_switches
     generator = CodeGenerator(rom, analyzer, translator, args.output_dir)
     generator.title = cfg.get('title', rom.title_overseas or 'a Genesis ROM')

@@ -203,6 +203,8 @@ void bus_write##bits(uint32_t a, uint##bits##_t v) { \\
     if (a != address || reads != 1 || writes) writes += 100; \\
     writes++; cell = v; \\
 }
+void bus_insn_begin(uint32_t pc) { (void)pc; }
+void bus_insn_end(uint32_t pc, unsigned extra) { (void)pc; (void)extra; }
 BUS(8)
 BUS(16)
 BUS(32)
@@ -478,6 +480,8 @@ void bus_write16(uint32_t address, uint16_t value) { (void)access('w', address, 
 uint8_t bus_read8(uint32_t address) { (void)address; bad_access = 1; return 0; }
 uint32_t bus_read32(uint32_t address) { (void)address; bad_access = 1; return 0; }
 void bus_write8(uint32_t address, uint8_t value) { (void)address; (void)value; bad_access = 1; }
+void bus_insn_begin(uint32_t pc) { (void)pc; }
+void bus_insn_end(uint32_t pc, unsigned extra) { (void)pc; (void)extra; }
 void bus_write32(uint32_t address, uint32_t value) { (void)address; (void)value; bad_access = 1; }
 static void execute(unsigned operation) {
     switch (operation) {
@@ -572,6 +576,8 @@ static uint32_t access_memory(char direction, unsigned bits, uint32_t address, u
 #define BUS(bits) \\
 uint##bits##_t bus_read##bits(uint32_t address) { return (uint##bits##_t)access_memory('r', bits, address, 0); } \\
 void bus_write##bits(uint32_t address, uint##bits##_t value) { (void)access_memory('w', bits, address, value); }
+void bus_insn_begin(uint32_t pc) { (void)pc; }
+void bus_insn_end(uint32_t pc, unsigned extra) { (void)pc; (void)extra; }
 BUS(8)
 BUS(16)
 BUS(32)
@@ -752,6 +758,8 @@ uint32_t bus_read32(uint32_t address) {
     return ((uint32_t)memory[address] << 24) | ((uint32_t)memory[address + 1] << 16)
         | ((uint32_t)memory[address + 2] << 8) | memory[address + 3];
 }
+void bus_insn_begin(uint32_t pc) { (void)pc; }
+void bus_insn_end(uint32_t pc, unsigned extra) { (void)pc; (void)extra; }
 void bus_write32(uint32_t address, uint32_t value) {
     address &= 0xFFFFFFu; CHECK(address <= sizeof(memory) - 4);
     for (unsigned i = 0; i < 4; ++i) memory[address + 3 - i] = (uint8_t)(value >> (8 * i));
@@ -837,6 +845,8 @@ uint32_t bus_read32(uint32_t a) {
     a &= 0xFFFFFFu; CHECK(a <= sizeof(memory) - 4);
     return ((uint32_t)memory[a] << 24) | ((uint32_t)memory[a+1] << 16) | ((uint32_t)memory[a+2] << 8) | memory[a+3];
 }
+void bus_insn_begin(uint32_t pc) { (void)pc; }
+void bus_insn_end(uint32_t pc, unsigned extra) { (void)pc; (void)extra; }
 void bus_write32(uint32_t a, uint32_t v) {
     a &= 0xFFFFFFu; CHECK(a <= sizeof(memory) - 4);
     for (unsigned i = 0; i < 4; i++) memory[a + 3 - i] = (uint8_t)(v >> (8 * i));
@@ -967,6 +977,8 @@ uint32_t bus_read32(uint32_t a) {
     a &= 0xFFFFFFu; CHECK(a <= sizeof(memory) - 4);
     return ((uint32_t)memory[a] << 24) | ((uint32_t)memory[a+1] << 16) | ((uint32_t)memory[a+2] << 8) | memory[a+3];
 }
+void bus_insn_begin(uint32_t pc) { (void)pc; }
+void bus_insn_end(uint32_t pc, unsigned extra) { (void)pc; (void)extra; }
 void bus_write32(uint32_t a, uint32_t v) {
     a &= 0xFFFFFFu; CHECK(a <= sizeof(memory) - 4);
     for (unsigned i = 0; i < 4; i++) memory[a + 3 - i] = (uint8_t)(v >> (8 * i));
@@ -1059,6 +1071,8 @@ uint32_t bus_read32(uint32_t a) {
     a &= 0xFFFFFFu; CHECK(a <= sizeof(memory) - 4);
     return ((uint32_t)memory[a] << 24) | ((uint32_t)memory[a+1] << 16) | ((uint32_t)memory[a+2] << 8) | memory[a+3];
 }
+void bus_insn_begin(uint32_t pc) { (void)pc; }
+void bus_insn_end(uint32_t pc, unsigned extra) { (void)pc; (void)extra; }
 void bus_write32(uint32_t a, uint32_t v) {
     a &= 0xFFFFFFu; CHECK(a <= sizeof(memory) - 4);
     for (unsigned i = 0; i < 4; i++) memory[a + 3 - i] = (uint8_t)(v >> (8 * i));
@@ -1326,6 +1340,48 @@ int main(void) {
                 legacy = translated(mnemonic, operands, raw, False)
                 self.assertNotIn('bus_insn', instrumented)
                 self.assertEqual(instrumented, legacy)
+
+    def test_call_timing_is_a_separate_opt_in_for_jsr_abs_l_bsr_and_rts(self):
+        """--instrument-call-timing times only JSR (xxx).L (20), BSR.B/.W (18) and RTS (16), charging
+        the cycles left after the two 4-cycle stack beats, and is independent of the pilot flag."""
+        def translated(mnemonic, operands, raw, **flags):
+            translator = M68KTranslator(None, {}, **flags)
+            return chr(10).join(translator.translate_instruction(
+                0x200, mnemonic, operands, raw, 0x200, 0x300))
+
+        pc = 'func_table_logical_pc(0x000200u)'
+        cases = (
+            ('jsr', '$1000', bytes.fromhex('4eb900001000'), 'func_table_jsr_timed(0x00001000u, '
+             'func_table_logical_pc(0x000206), ' + pc + ', 12u);'),
+            ('bsr.b', '$206', bytes.fromhex('6104'), 'func_table_jsr_timed(func_table_logical_pc(0x00000206u), '
+             'func_table_logical_pc(0x000202), ' + pc + ', 10u);'),
+            ('bsr.w', '$212', bytes.fromhex('61000010'), 'func_table_jsr_timed(func_table_logical_pc(0x00000212u), '
+             'func_table_logical_pc(0x000204), ' + pc + ', 10u);'),
+            ('rts', '', bytes.fromhex('4e75'), '{ func_table_rts_timed(' + pc + ', 8u); return; }'),
+        )
+        for mnemonic, operands, raw, expected in cases:
+            with self.subTest(mnemonic=mnemonic):
+                timed = translated(mnemonic, operands, raw, instrument_call_timing=True)
+                self.assertIn(expected, timed)
+                self.assertNotIn('bus_insn', timed)   # the helpers own begin/end
+                legacy = translated(mnemonic, operands, raw)
+                self.assertNotIn('_timed', legacy)
+                self.assertNotIn('bus_insn', legacy)
+                # The existing pilot flag alone never touches these forms.
+                self.assertEqual(translated(mnemonic, operands, raw, instrument_timing=True), legacy)
+                # Both flags together equal the call flag alone for these forms.
+                self.assertEqual(translated(mnemonic, operands, raw, instrument_timing=True,
+                                            instrument_call_timing=True), timed)
+        # Other call forms keep byte-identical legacy emission (no 16/18-cycle claim for them).
+        for mnemonic, operands, raw in (
+            ('jsr', '$1000', bytes.fromhex('4eb81000')),       # JSR abs.w
+            ('jsr', '(a0)', bytes.fromhex('4e90')),
+            ('jsr', '$20c(pc)', bytes.fromhex('4eba000a')),
+            ('rtr', '', bytes.fromhex('4e77')),
+        ):
+            with self.subTest(mnemonic=mnemonic, operands=operands):
+                self.assertEqual(translated(mnemonic, operands, raw, instrument_call_timing=True),
+                                 translated(mnemonic, operands, raw))
 
     def test_cli_exits_nonzero_without_partial_output(self):
         rom = bytearray(0x400)
