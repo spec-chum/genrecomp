@@ -15,10 +15,26 @@ mirroring `system_frame_gen()`:
 - the Z80 runs to the end of the line (`z80_run`), so a sound driver drains the
   68K's mailbox and plays;
 - at the first VBlank line the VBlank flag is set, the Z80 IRQ is raised for
-  one line, and the recomp's VBlank callback runs;
+  one line, and the recomp's VBlank callback is queued for delivery;
 - at the end of the frame the sound chips are mixed (`audio_update`) and every
   counter is rebased: `m68k.cycles`, `Z80.cycles`, `mcycles_vdp`,
   `dma_endCycles`, `fifo_cycles[]`, and `input_end_frame()`.
+
+**Clock advance is separate from guest delivery.** The line loop (`bus_account_lines`) runs on
+every bus clock advance, including the accesses guest code makes inside a VBlank callback or IRQ
+handler, so `m68k.cycles` never runs more than a line ahead of `mcycles_vdp` and the FM/PSG buffers
+are flushed once per frame. Guest events (the queued VBlank callback, then a pending unmasked IRQ) are
+started only from `bus_deliver_queued`, outside the loop, and the clock never starts one while another
+delivery is running (`s_delivering`). That guard covers clock-driven delivery only: an explicit
+`recomp_m68k_interrupt()` call made by an untimed callback (for example through `genrecomp_vblank_irq()`)
+keeps its legacy behaviour. A VBlank that crosses while delivery is blocked (a callback or IRQ already running, a
+vector-3 critical section, or a live timed-instruction interval) is queued and coalesced: any number of
+crossings produce ONE callback, delivered at the first bus tick or timed-instruction boundary at which
+delivery is allowed again. The clock never nests it and the extra crossings are not replayed. A callback
+spanning several frames therefore sees the hardware clock, frame flushes and rebases happen underneath it.
+Previously the loop was skipped while a callback ran: a long Z80 upload from VBlank (Altered Beast, on
+Start) left `m68k.cycles` 154 lines ahead, and the next YM2612 sync asked `fm_buffer` for 619 samples with
+524 slots left.
 
 Rebasing, not zeroing, matters: GPGX stores absolute timestamps. A stale
 `fifo_cycles[]` entry made one VDP data write stall the CPU "until" a timestamp

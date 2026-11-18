@@ -264,7 +264,7 @@ target_compile_definitions(genrecomp_test_address_error_bus PRIVATE USE_32BPP_RE
 add_test(NAME address_error_bus COMMAND genrecomp_test_address_error_bus)
 
 # Opt-in instruction intervals (bus_insn_begin/end) through the production bus clock.
-add_executable(genrecomp_test_bus_timing tests/test_bus_timing.c)
+add_executable(genrecomp_test_bus_timing tests/test_bus_timing.c tests/bus_with_audio_probe.c)
 target_link_libraries(genrecomp_test_bus_timing PRIVATE genrecomp)
 target_include_directories(genrecomp_test_bus_timing PRIVATE ${GPGX_DIR} ${GPGX_DIR}/m68k ${GPGX_DIR}/z80
     ${GPGX_DIR}/sound ${GPGX_DIR}/cart_hw ${GPGX_DIR}/cart_hw/svp ${GPGX_DIR}/cd_hw

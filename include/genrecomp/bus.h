@@ -64,7 +64,11 @@ const uint8_t *bus_get_rom(uint32_t *size_out);
  * This allows VBlank-driven code (counters, interrupt handlers) to
  * execute during tight polling loops in recompiled code.
  * The callback is deferred (once, at the first bus tick afterwards) while a 68000 address-error
- * frame is being built or popped; see address_error.h (g_m68k_bus_critical). */
+ * frame is being built or popped; see address_error.h (g_m68k_bus_critical).
+ * Bus accesses made inside the callback keep advancing scanlines, the Z80 and the frame/audio flush; a
+ * VBlank that crosses while the callback (or a clock-driven IRQ delivery) is still running is queued and
+ * coalesced into one callback after it returns. The bus clock never starts a callback or IRQ delivery while
+ * another is running. An explicit recomp_m68k_interrupt() call made by the callback itself is unaffected. */
 typedef void (*bus_vblank_callback_t)(void);
 void bus_set_vblank_callback(bus_vblank_callback_t cb);
 

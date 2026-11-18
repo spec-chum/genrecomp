@@ -126,6 +126,44 @@ static void fn_handler(void) {
 }
 static void fn_resume(void) { st_moveq(0x1004, 2, 7); resumed++; }
 
+/* ---- VBlank callback that runs across a frame boundary (and a second VBlank line) ----
+ * Guest code inside a callback makes many bus accesses. The hardware clock must keep advancing: scanlines and
+ * the frame counter move, the frame is flushed and rebased exactly once, and m68k.cycles never runs a line ahead
+ * of mcycles_vdp. No guest callback or IRQ is delivered while the callback runs; the second VBlank is queued and
+ * delivered once, after it returns. */
+/* The frame-end flush is counted, not mixed: audio hardware is not initialised in this test, so the executable
+ * links the real src/bus.c through tests/bus_with_audio_probe.c, which routes bus.c's audio_update() call to a
+ * counter. The production bus still decides WHEN the flush happens. */
+extern unsigned g_bus_test_audio_flushes;
+#define audio_flushes g_bus_test_audio_flushes
+#define SPAN_ACCESSES 34000u   /* 952000 mclk = 278 lines from line 224: frame end at +38, VBlank again at +262, next frame end (+300) not reached */
+static unsigned span_entries, span_depth, span_max_depth, span_wraps, span_second_vblank, span_ahead_max;
+static unsigned span_irq_hits_inside, span_flag_seen_after_second;
+static unsigned span_cycles_at_entry, span_rebased;
+static void vblank_span(void) {
+    span_entries++; span_depth++;
+    if (span_depth > span_max_depth) span_max_depth = span_depth;
+    if (span_entries == 1) {
+        snap(&vb);
+        span_cycles_at_entry = (unsigned)m68k.cycles;
+        g_m68k_irq_pending = 6;                  /* deliverable (mask 0), but the bus clock must not deliver it while this
+                                                  * callback runs. (An explicit recomp_m68k_interrupt() call from an untimed
+                                                  * callback keeps its legacy behaviour and is not exercised here.) */
+        unsigned prev_v = v_counter, prev_mv = (unsigned)mcycles_vdp;
+        for (unsigned i = 0; i < SPAN_ACCESSES; i++) {
+            (void)bus_read16(SRC);
+            if (v_counter < prev_v) { span_wraps++; span_rebased += prev_mv + 3420u; }   /* one 28 mclk access moves at most one line */
+            prev_mv = (unsigned)mcycles_vdp;
+            if (v_counter == 224 && prev_v != 224) { span_second_vblank++; span_flag_seen_after_second += (status & 0x08) != 0; }
+            prev_v = v_counter;
+            unsigned ahead = (unsigned)(m68k.cycles - mcycles_vdp);
+            if (ahead > span_ahead_max) span_ahead_max = ahead;
+        }
+        span_irq_hits_inside = irq.hits;
+    }
+    span_depth--;
+}
+
 
 /* ---- VBlank callback during a timed RTS pop: nested call/return + tail dispatch ----
  * The callback runs guest code through the real dispatcher (func_table_call) at the boundary that
@@ -241,6 +279,29 @@ int main(void) {
     CHECK(vb.hits == 1 && vb.boundary_pc == 0xAB000402u);
     CHECK(irq.hits == 1 && irq.dest == 0x11223344u && irq.boundary_pc == 0xAB000402u);
     CHECK(irq.data_beats == 5 && bus_insn_boundary_pc() == 0xAB000402u);
+
+    scenario = "callback-across-frame";
+    reset_world(); bus_set_vblank_callback(vblank_span);
+    span_entries = span_depth = span_max_depth = span_wraps = span_second_vblank = span_ahead_max = 0;
+    span_irq_hits_inside = span_flag_seen_after_second = span_rebased = 0; audio_flushes = 0;
+    arm_beat(1);
+    (void)bus_read16(SRC);                           /* crosses VBlank (line 224): the callback runs the long loop */
+    CHECK(vb.hits == 1 && vb.vcounter == 224 && vb.vblank);   /* delivered at the crossing, as before */
+    CHECK(span_entries >= 1 && span_max_depth == 1);          /* never nested */
+    CHECK(span_wraps == 1 && audio_flushes == 1);             /* one frame boundary: flushed and rebased once */
+    CHECK(span_second_vblank == 1 && span_flag_seen_after_second == 1);   /* hardware reached VBlank again */
+    CHECK(span_ahead_max < 3420);                             /* scanline accounting never fell a line behind */
+    CHECK(span_irq_hits_inside == 0);                         /* pending IRQ not delivered inside the callback */
+    {   /* rebased exactly once, by exactly the line clock: elapsed = accesses x 28 with the folded-back amount added */
+        unsigned long long total = (unsigned long long)span_rebased + (unsigned)m68k.cycles - span_cycles_at_entry;
+        CHECK(total == (unsigned long long)SPAN_ACCESSES * 28u);
+    }
+    CHECK(Z80.cycles <= (unsigned)m68k.cycles + 3420u);       /* Z80 bookkeeping followed the line clock */
+    CHECK(span_entries == 1 && irq.hits == 0);                /* nothing was delivered at return: queued for the next tick */
+    (void)bus_read16(SRC);                                    /* first tick after the callback returned */
+    CHECK(irq.hits == 1);                                     /* the pending IRQ ran now */
+    CHECK(span_entries == 2 && span_depth == 0 && span_max_depth == 1);   /* second VBlank: queued once, delivered after, not nested */
+    CHECK(!bus_insn_active());
 
     scenario = "fault-in-interval";
     reset_world(); bus_set_vblank_callback(vblank_cb);

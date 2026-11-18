@@ -41,8 +41,20 @@
 #define BUS_MCYCLES_PER_CPU_CYCLE 7u  /* 68000 clock = master clock / 7 */
 
 static bus_vblank_callback_t s_vblank_cb = NULL;
-static bool s_in_tick = false;  /* reentrancy guard */
-static bool s_vblank_deferred;  /* VBlank crossed inside a vector-3 critical section */
+/* Two separate guards. s_in_tick: the scanline/frame accounting loop is running (hardware only: Z80,
+ * VDP flags, audio flush, clock rebase; it never runs guest code and is never re-entered).
+ * s_delivering: the bus clock is delivering a queued VBlank callback or pending IRQ to the guest. Bus accesses
+ * made by that guest code still advance the hardware clock (the accounting loop runs on every access), but the
+ * clock will not START another callback or IRQ delivery meanwhile. This guards clock-driven delivery only: an
+ * explicit recomp_m68k_interrupt() call made by guest or callback code is not intercepted and keeps its legacy
+ * behaviour (an untimed callback delivers IRQ6 itself, as genrecomp_vblank_irq() does). */
+static bool s_in_tick = false;
+static bool s_delivering = false;
+/* A VBlank crossed that the guest has not seen yet: it could not be delivered at the crossing (vector-3
+ * critical section, live timed-instruction interval, or a callback/IRQ already running). Coalesced, not
+ * counted: any number of crossings while blocked produce ONE callback, delivered at the first bus tick (or
+ * timed-instruction boundary) at which delivery is allowed again. */
+static bool s_vblank_deferred;
 
 void bus_set_vblank_callback(bus_vblank_callback_t cb) {
     s_vblank_cb = cb;
@@ -55,6 +67,80 @@ static uint32_t s_last_addr;  /* previous access, for the warning below */
  * until the interval closes. Unused, none of this is reachable and behaviour is unchanged. */
 static bool s_insn_draining;
 static uint32_t s_boundary_pc;
+
+/* The bus clock may start a guest delivery only outside the accounting loop and only when none of these hold. */
+static bool bus_can_deliver(void) {
+    return !s_delivering && !g_m68k_bus_critical && !g_m68k.insn_live && !s_insn_draining;
+}
+
+/* Clock-driven delivery: a queued VBlank callback, then (with_irq) a pending unmasked IRQ. The SR mask is
+ * re-read after the callback so its own request is seen. The unwind barrier keeps vector-3 unwinds from
+ * crossing the clock. Not reached for an explicit recomp_m68k_interrupt() call. */
+static void bus_deliver_queued(bool with_irq) {
+    if (s_delivering) return;
+    if (s_vblank_deferred && s_vblank_cb && bus_can_deliver()) {
+        s_vblank_deferred = false;
+        s_delivering = true;
+        int unwind_floor = func_table_barrier_enter();
+        M68kInsnMeta insn = g_m68k.insn; /* callback may run guest code mid-instruction */
+        s_vblank_cb();
+        g_m68k.insn = insn;
+        func_table_barrier_leave(unwind_floor);
+        s_delivering = false;
+    }
+    if (with_irq && g_m68k_irq_pending > g_m68k.int_mask && !g_m68k.insn_live && !s_insn_draining) {
+        s_delivering = true;
+        int unwind_floor = func_table_barrier_enter();
+        recomp_m68k_interrupt(g_m68k_irq_pending);
+        func_table_barrier_leave(unwind_floor);
+        s_delivering = false;
+    }
+}
+
+/* Advance the scanline clock whenever a full line of cycles has accumulated, mirroring system_frame_gen():
+ * the Z80 runs to the end of each line (so its sound driver consumes the 68K's commands and plays), VBlank
+ * raises the Z80 interrupt and queues the recomp's VBlank callback, and at the end of the frame the sound chips
+ * are mixed (audio_update) and every counter is rebased to the new frame. Runs on EVERY bus clock advance,
+ * including those made by guest code inside a callback, so m68k.cycles never runs more than a line ahead of
+ * mcycles_vdp and the FM/PSG buffers are flushed once per frame. */
+static void bus_account_lines(void) {
+    s_in_tick = true;
+    while ((m68k.cycles - mcycles_vdp) >= MCYCLES_PER_LINE) {
+        mcycles_vdp += MCYCLES_PER_LINE;
+        v_counter++;
+
+        int vblank_line = bitmap.viewport.h > 0 ? bitmap.viewport.h : 224;
+        bool vblank_now = (v_counter == vblank_line);
+        if (vblank_now) {
+            status |= 0x08;
+            Z80.irq_state = ASSERT_LINE;
+        }
+
+        if (zstate == 1) z80_run(mcycles_vdp);
+        else Z80.cycles = mcycles_vdp;
+        Z80.irq_state = CLEAR_LINE;
+
+        if (vblank_now && s_vblank_cb) s_vblank_deferred = true;  /* delivered by bus_deliver_queued */
+
+        if (v_counter >= lines_per_frame) {
+            static int16_t s_samples[4096];
+            int n = audio_update(s_samples);
+            if (n > 0) platform_queue_audio(s_samples, n);
+            v_counter = 0;
+            status &= ~0x08;
+            /* Rebase like system_frame_gen. The FIFO timestamps matter:
+             * a full FIFO stalls the CPU by setting m68k.cycles to one,
+             * and a stale one from last frame jumps hundreds of lines. */
+            input_end_frame(mcycles_vdp);
+            m68k.cycles -= mcycles_vdp;
+            Z80.cycles -= mcycles_vdp;
+            mcycles_vdp = 0;
+            dma_endCycles = 0;
+            fifo_cycles[0] = fifo_cycles[1] = fifo_cycles[2] = fifo_cycles[3] = 0;
+        }
+    }
+    s_in_tick = false;
+}
 
 static void bus_clock(unsigned mclk, bool is_access) {
     /* GPGX handlers may move m68k.cycles backwards: an access to an
@@ -85,75 +171,12 @@ static void bus_clock(unsigned mclk, bool is_access) {
         status &= ~0x0002;
     }
 
-    /* Avoid reentrancy: VBlank callback does bus accesses which re-enter */
+    /* The accounting loop is not re-entrant, and nothing it runs can reach the bus. */
     if (s_in_tick) return;
-    s_in_tick = true;
-    int unwind_floor = func_table_barrier_enter(); /* vector-3 unwinds never cross the clock */
 
-    /* A VBlank callback deferred out of a vector-3 frame build/pop runs at the first tick after
-     * the critical section, as if the crossing had just happened (once; coalesced). */
-    if (s_vblank_deferred && !g_m68k_bus_critical && !g_m68k.insn_live && !s_insn_draining) {
-        s_vblank_deferred = false;
-        if (s_vblank_cb) {
-            M68kInsnMeta insn = g_m68k.insn;
-            s_vblank_cb();
-            g_m68k.insn = insn;
-        }
-    }
-
-    /* An interrupt held back by the SR mask is taken once the mask drops */
-    if (g_m68k_irq_pending > g_m68k.int_mask && !g_m68k.insn_live && !s_insn_draining)
-        recomp_m68k_interrupt(g_m68k_irq_pending);
-
-    /* Advance the scanline clock whenever a full line of cycles has
-     * accumulated, mirroring system_frame_gen(): the Z80 runs to the end
-     * of each line (so its sound driver consumes the 68K's commands and
-     * plays), VBlank raises the Z80 interrupt and fires the recomp's
-     * VBlank callback, and at the end of the frame the sound chips are
-     * mixed and every cycle counter is rebased to the new frame. */
-    while ((m68k.cycles - mcycles_vdp) >= MCYCLES_PER_LINE) {
-        mcycles_vdp += MCYCLES_PER_LINE;
-        v_counter++;
-
-        int vblank_line = bitmap.viewport.h > 0 ? bitmap.viewport.h : 224;
-        bool vblank_now = (v_counter == vblank_line);
-        if (vblank_now) {
-            status |= 0x08;
-            Z80.irq_state = ASSERT_LINE;
-        }
-
-        if (zstate == 1) z80_run(mcycles_vdp);
-        else Z80.cycles = mcycles_vdp;
-        Z80.irq_state = CLEAR_LINE;
-
-        if (vblank_now && s_vblank_cb && (g_m68k_bus_critical || g_m68k.insn_live || s_insn_draining)) {
-            s_vblank_deferred = true;   /* accounting above/below continues; only the callback waits */
-        } else if (vblank_now && s_vblank_cb) {
-            M68kInsnMeta insn = g_m68k.insn; /* callback may run guest code mid-instruction */
-            s_vblank_cb();
-            g_m68k.insn = insn;
-        }
-
-        if (v_counter >= lines_per_frame) {
-            static int16_t s_samples[4096];
-            int n = audio_update(s_samples);
-            if (n > 0) platform_queue_audio(s_samples, n);
-            v_counter = 0;
-            status &= ~0x08;
-            /* Rebase like system_frame_gen. The FIFO timestamps matter:
-             * a full FIFO stalls the CPU by setting m68k.cycles to one,
-             * and a stale one from last frame jumps hundreds of lines. */
-            input_end_frame(mcycles_vdp);
-            m68k.cycles -= mcycles_vdp;
-            Z80.cycles -= mcycles_vdp;
-            mcycles_vdp = 0;
-            dma_endCycles = 0;
-            fifo_cycles[0] = fifo_cycles[1] = fifo_cycles[2] = fifo_cycles[3] = 0;
-        }
-    }
-
-    func_table_barrier_leave(unwind_floor);
-    s_in_tick = false;
+    bus_deliver_queued(true);   /* events left pending by an earlier tick (VBlank deferral, masked IRQ) */
+    bus_account_lines();
+    bus_deliver_queued(false);  /* a VBlank this very tick crossed */
 }
 
 static void bus_tick_cycles(void) {
@@ -173,7 +196,7 @@ static _Noreturn void insn_fatal(const char *reason) {
  * mask is re-read, so the callback's own request is seen). Skipped inside a vector-3 critical
  * section (stays queued) and never recursive. Bracketed by an unwind barrier like the tick. */
 static void bus_insn_drain(void) {
-    if (s_insn_draining || s_in_tick || g_m68k_bus_critical) return;
+    if (s_insn_draining || s_in_tick || s_delivering || g_m68k_bus_critical) return;
     s_insn_draining = true;
     int unwind_floor = func_table_barrier_enter();
     M68kInsnMeta insn = g_m68k.insn;
