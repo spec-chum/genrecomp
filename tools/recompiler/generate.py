@@ -1408,8 +1408,37 @@ class M68KTranslator:
             raise ValueError(f'unresolved conditional branch target: {ops[0]}')
         target, expression, local, _ = control
         if local:
-            return f'if ({cc_macro}) goto {self.labels.get(target, f"loc_{target:06X}")};'
-        return f'if ({cc_macro}) {{ func_table_call({expression}); return; }}'
+            action = f'goto {self.labels.get(target, f"loc_{target:06X}")};'
+        else:
+            action = f'{{ func_table_call({expression}); return; }}'
+        timed = self._bne_timing(cc_macro, raw_bytes)
+        if timed is not None:
+            # BNE.B / BNE.W under --instrument-timing. No operand bus beats, so the whole total is
+            # charged at the closing boundary. The interval opens BEFORE the condition is evaluated and
+            # closes exactly once on each path, before the goto / tail dispatch, with the full logical
+            # PC of wherever execution continues (taken: the target; otherwise the fallthrough).
+            taken_cycles, not_taken_cycles = timed
+            next_pc = (addr + len(raw_bytes)) & 0xFFFFFFFF
+            return (f'bus_insn_begin({self._logical_pc(addr)}); '
+                    f'if ({cc_macro}) {{ bus_insn_end({expression}, {taken_cycles}u); {action} }} '
+                    f'bus_insn_end({self._logical_pc(next_pc)}, {not_taken_cycles}u);')
+        return f'if ({cc_macro}) {action}'
+
+    BNE_TAKEN_CYCLES = 10
+    BNE_B_NOT_TAKEN_CYCLES = 8
+    BNE_W_NOT_TAKEN_CYCLES = 12
+
+    def _bne_timing(self, cc_macro, raw_bytes):
+        """(taken, not_taken) CPU cycles for BNE.B / BNE.W when --instrument-timing is on, else None.
+        Every other Bcc condition, and the 68020 BNE.L form (displacement byte $FF), stay untimed."""
+        if not self.instrument_timing or cc_macro != 'M68K_CC_NE':
+            return None
+        displacement = raw_bytes[1] if len(raw_bytes) > 1 else None
+        if displacement == 0 and len(raw_bytes) == 4:      # BNE.W
+            return self.BNE_TAKEN_CYCLES, self.BNE_W_NOT_TAKEN_CYCLES
+        if displacement not in (None, 0, 0xFF) and len(raw_bytes) == 2:   # BNE.B
+            return self.BNE_TAKEN_CYCLES, self.BNE_B_NOT_TAKEN_CYCLES
+        return None
 
     def _gen_scc(self, cc_macro, ops):
         r = self._reg(ops[0])
@@ -1696,7 +1725,9 @@ class CodeGenerator:
             needs_fallthrough = True
             if last_code == 'return;' or last_code.endswith('return; } /* RTE */'):
                 needs_fallthrough = False
-            elif '{ func_table_call(' in last_code and 'return; }' in last_code and not last_code.startswith('if'):
+            elif ('{ func_table_call(' in last_code and 'return; }' in last_code
+                  and not last_code.startswith('if') and 'bus_insn_begin' not in last_code):
+                # A timed conditional (BNE, DBRA) starts with its bus_insn_begin and keeps a fall-through.
                 needs_fallthrough = False
             if needs_fallthrough:
                 next_name = next_func['name']
@@ -1799,7 +1830,7 @@ def main():
                              '--instrument-timing, all other forms keep legacy behaviour')
     parser.add_argument('--instrument-timing', action='store_true',
                         help='emit opt-in bus_insn_begin/end brackets for the narrow pilot '
-                             'instruction forms (MOVEQ, ADDQ.W #i8,Dn, DBRA, MOVE.L (An),(An)); '
+                             'instruction forms (MOVEQ, ADDQ.W #i8,Dn, DBRA, BNE.B/.W, MOVE.L (An),(An)); '
                              'all other instructions keep the legacy bus-driven behaviour')
     args = parser.parse_args()
 

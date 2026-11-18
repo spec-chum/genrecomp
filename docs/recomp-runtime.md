@@ -46,7 +46,9 @@ callback and eligible IRQs run at a boundary. An address error abandons the
 interval without charging completion cycles; earlier data beats still count.
 
 The generator emits these brackets only behind two separate opt-in flags; default output is
-unchanged. `--instrument-timing` brackets MOVEQ, ADDQ.W #imm,Dn, DBRA and MOVE.L (An),(An).
+unchanged. `--instrument-timing` brackets MOVEQ, ADDQ.W #imm,Dn, DBRA, BNE.B/.W and
+MOVE.L (An),(An). Taken BNE costs 10 CPU cycles; not taken costs 8 (byte) or 12 (word).
+Both paths close the interval with the full logical PC before transferring control.
 `--instrument-call-timing` brackets JSR (xxx).L (20 CPU cycles), BSR.B/.W (18) and RTS (16)
 through `func_table_jsr_timed` / `func_table_rts_timed`. Each uses two existing 16-bit stack
 beats (8 cycles), so only 12 / 10 / 8 further cycles are charged at the interval end. Other

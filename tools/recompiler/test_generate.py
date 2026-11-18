@@ -1383,6 +1383,62 @@ int main(void) {
                 self.assertEqual(translated(mnemonic, operands, raw, instrument_call_timing=True),
                                  translated(mnemonic, operands, raw))
 
+    def test_bne_timing_brackets_both_sizes_and_paths_under_the_pilot_flag(self):
+        """BNE.B/.W (--instrument-timing only): 10 cycles taken, 8 (B) / 12 (W) not taken, no operand
+        beats to subtract. The interval opens before the condition and closes once per path, before the
+        goto / tail dispatch, with full logical PCs. Other Bcc forms and the call flag are untouched."""
+        def translated(mnemonic, operands, raw, labels, **flags):
+            translator = M68KTranslator(None, labels, **flags)
+            return chr(10).join(translator.translate_instruction(
+                0x200, mnemonic, operands, raw, 0x200, 0x210))
+
+        pc = 'bus_insn_begin(func_table_logical_pc(0x200)); if (M68K_CC_NE) {'
+        local = {0x206: 'loc_000206'}
+        for mnemonic, raw, target, fall, not_taken in (
+            ('bne.b', bytes.fromhex('6604'), 'func_table_logical_pc(0x00000206u)', 0x202, 8),
+            ('bne.w', bytes.fromhex('66000004'), 'func_table_logical_pc(0x00000206u)', 0x204, 12),
+        ):
+            with self.subTest(mnemonic=mnemonic, form='local'):
+                code = translated(mnemonic, '$206', raw, local, instrument_timing=True)
+                self.assertEqual(code.strip(),
+                    f'bus_insn_begin(func_table_logical_pc(512)); if (M68K_CC_NE) {{ bus_insn_end({target}, 10u); '
+                    f'goto loc_000206; }} bus_insn_end(func_table_logical_pc({fall}), {not_taken}u);')
+                self.assertEqual(code.count('bus_insn_begin'), 1)
+                self.assertEqual(code.count('bus_insn_end'), 2)
+                self.assertLess(code.index('bus_insn_begin'), code.index('M68K_CC_NE'))
+                self.assertLess(code.index('bus_insn_end'), code.index('goto'))
+            with self.subTest(mnemonic=mnemonic, form='non-local'):
+                far = raw[:1] + b' ' + raw[2:] if len(raw) == 2 else raw[:3] + b' '   # target $222
+                target = 'func_table_logical_pc(0x00000222u)'
+                code = translated(mnemonic, '$222', far, {}, instrument_timing=True)
+                self.assertIn(f'bus_insn_end({target}, 10u); {{ func_table_call({target}); return; }} }}', code)
+                self.assertTrue(code.endswith(f'bus_insn_end(func_table_logical_pc({fall}), {not_taken}u);'))
+                self.assertLess(code.index('bus_insn_end'), code.index('func_table_call'))
+            with self.subTest(mnemonic=mnemonic, form='default and other flags'):
+                legacy = translated(mnemonic, '$206', raw, local)
+                self.assertEqual(legacy.strip(), 'if (M68K_CC_NE) goto loc_000206;')
+                self.assertEqual(translated(mnemonic, '$206', raw, local, instrument_call_timing=True), legacy)
+        # Other conditions and the 68020 long form are not timed.
+        for mnemonic, raw in (('beq.b', '6704'), ('bcc.b', '6404'), ('blt.w', '6D000004'), ('bne.l', '66FF00000004')):
+            with self.subTest(mnemonic=mnemonic):
+                self.assertNotIn('bus_insn', translated(mnemonic, '$206', bytes.fromhex(raw), local,
+                                                        instrument_timing=True))
+
+    def test_timed_non_local_bne_at_function_end_keeps_its_fall_through(self):
+        """A timed non-local BNE ending a function that has no return must still fall through to the next
+        function (its emitted line contains an inner func_table_call but is conditional)."""
+        for flags in ({}, {'instrument_timing': True}):
+            with self.subTest(**flags):
+                instructions = {0x200: ('bne.w', '$300', 4, bytes.fromhex('660000fe')),
+                                0x300: ('rts', '', 2, bytes.fromhex('4e75'))}
+                generator = self.generator(instructions)
+                generator.translator = M68KTranslator(None, {}, **flags)
+                generator.analyzer.functions[0x200]['has_return'] = False
+                self.generate(generator)
+                source = ''.join(p.read_text() for p in sorted(Path(generator.output_dir).glob('recomp_*.c')))
+                self.assertIn('Fall through to next function', source)
+                self.assertIn('func_table_tail(func_table_logical_pc(0x000300));', source)
+
     def test_cli_exits_nonzero_without_partial_output(self):
         rom = bytearray(0x400)
         struct.pack_into('>II', rom, 0, 0xFFFE00, 0x200)
