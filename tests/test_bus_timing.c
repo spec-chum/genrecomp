@@ -126,6 +126,53 @@ static void fn_handler(void) {
 }
 static void fn_resume(void) { st_moveq(0x1004, 2, 7); resumed++; }
 
+
+/* ---- VBlank callback during a timed RTS pop: nested call/return + tail dispatch ----
+ * The callback runs guest code through the real dispatcher (func_table_call) at the boundary that
+ * closes the outer RTS, before the outer continuation decision is applied. */
+static unsigned re_seq, re_cb_seq, re_alias_seq, re_dest_seq;
+static unsigned re_cb, re_nested_ret, re_tail_hit, re_alias_hit, re_dest_hit, re_tail_a7, re_cb_a7;
+static uint32_t re_resume_lpc, re_dest_lpc;
+static uint32_t re_rts_word;
+static void re_put32(unsigned a, uint32_t v) { cell(a)[0] = v >> 24; cell(a)[1] = v >> 16; cell(a)[2] = v >> 8; cell(a)[3] = (uint8_t)v; }
+static void re_nested_sub(void) { re_put32(g_m68k.a[7], 0x44005006u); func_table_rts_timed(0x6000, 8); }
+static void re_cb_entry(void) {                  /* nested guest code, bias $77000000 */
+    re_cb++; re_cb_seq = ++re_seq; re_cb_a7 = g_m68k.a[7];
+    CHECK(func_table_logical_pc(0x5000) == 0x77005000u);
+    func_table_jsr_timed(0x6000, func_table_logical_pc(0x5006), func_table_logical_pc(0x5000), 12);
+    re_nested_ret++;                             /* alias return: inline, bias moved */
+    CHECK(func_table_logical_pc(0x5006) == 0x44005006u);
+    func_table_tail(0xAB005200u);                /* leaves a stale s_tail behind */
+}
+static void re_tail_target(void) { re_tail_hit++; re_tail_a7 = g_m68k.a[7]; CHECK(func_table_logical_pc(0x5200) == 0xAB005200u); }
+static void re_vblank(void) { CHECK(func_table_call(0x77005000u)); }
+static void re_caller(void) {                    /* outer caller, bias $11000000 */
+    func_table_jsr_timed(0x2000, func_table_logical_pc(0x1006), func_table_logical_pc(0x1000), 12);
+    re_alias_hit++; re_alias_seq = ++re_seq;
+    re_resume_lpc = func_table_logical_pc(0x1006);
+}
+static void re_outer_rts(void) {
+    re_put32(g_m68k.a[7], re_rts_word);
+    arm_beat(re_rts_word == 0x22001006u ? 1 : 2); /* VBlank crosses during the stack pop */
+    func_table_rts_timed(0x2000, 8);
+}
+static void re_dest(void) { re_dest_hit++; re_dest_seq = ++re_seq; re_dest_lpc = func_table_logical_pc(0x4000); }
+static void re_run(const char *name, uint32_t word) {
+    scenario = name;
+    reset_world(); bus_set_vblank_callback(re_vblank);
+    re_seq = re_cb_seq = re_alias_seq = re_dest_seq = 0;
+    re_cb = re_nested_ret = re_tail_hit = re_alias_hit = re_dest_hit = 0; re_resume_lpc = re_dest_lpc = 0;
+    re_rts_word = word;
+    func_table_register(0x1000, re_caller); func_table_register(0x2000, re_outer_rts);
+    func_table_register(0x4000, re_dest); func_table_register(0x5000, re_cb_entry);
+    func_table_register(0x5200, re_tail_target); func_table_register(0x6000, re_nested_sub);
+    unsigned a7 = g_m68k.a[7] = 0x00FF7000u;
+    CHECK(func_table_call(0x11001000u));
+    CHECK(re_cb == 1 && re_nested_ret == 1 && re_tail_hit == 1);   /* callback ran once, fully */
+    CHECK(re_cb_a7 == a7 && re_tail_a7 == a7);                 /* outer pop already applied */
+    CHECK(g_m68k.a[7] == a7 && !bus_insn_active());
+}
+
 int main(void) {
     install(0x00); install(0xFF);
     scenario = "legacy";
@@ -210,6 +257,17 @@ int main(void) {
     CHECK(vb.vblank && vb.dest == 0xAAAAAAAAu);
     CHECK(resumed == 1 && g_m68k.d[2] == 7 && !bus_insn_active());   /* API usable after the fault */
     CHECK(g_m68k_irq_pending == 6 && irq.hits == 0);                  /* queued request still held, mask 7 */
+
+
+    /* Outer RTS with a rewritten word: alias resumes inline once; redirect hits its entry once. */
+    re_run("reentry-alias", 0x22001006u);
+    CHECK(re_alias_hit == 1 && re_dest_hit == 0);
+    CHECK(re_resume_lpc == 0x22001006u);                           /* $11000000 + ($22001006 - $11001006) */
+    CHECK(re_cb_seq < re_alias_seq);                               /* callback before the continuation */
+    re_run("reentry-redirect", 0x33004000u);
+    CHECK(re_dest_hit == 1 && re_dest_lpc == 0x33004000u);         /* raw logical PC, exactly once */
+    CHECK(re_alias_hit == 1 && re_resume_lpc == 0x11001006u);      /* frame then falls off to the caller */
+    CHECK(re_cb_seq < re_dest_seq && re_dest_seq < re_alias_seq);
 
     printf("test_bus_timing: all scenarios passed\n");
     return 0;
