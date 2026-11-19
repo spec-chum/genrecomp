@@ -153,8 +153,9 @@ bool platform_init(const char *window_title, int scale) {
     /* Set logical size for aspect-ratio-correct scaling */
     SDL_RenderSetLogicalSize(s_renderer, GEN_RENDER_WIDTH, GEN_RENDER_HEIGHT);
 
+    /* GPGX's 32-bit renderer produces packed 0xAARRGGBB pixels. */
     s_texture = SDL_CreateTexture(s_renderer,
-        SDL_PIXELFORMAT_RGBX8888,
+        SDL_PIXELFORMAT_ARGB8888,
         SDL_TEXTUREACCESS_STREAMING,
         GEN_RENDER_WIDTH, GEN_RENDER_HEIGHT);
     if (!s_texture) {
