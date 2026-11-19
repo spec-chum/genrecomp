@@ -135,6 +135,28 @@ class GenerationTests(unittest.TestCase):
                   ('5327', 7, -2, 1, 0, 0x04, 0)]
         self._check_memory_execution(cases)
 
+    def test_rmw_memory_address_updates_execute_correctly(self):
+        # NEG/NEGX/NOT/BSET/BCLR/BCHG memory destinations. Columns: opcode, An, step, cell
+        # before, cell after, CCR after (initial CCR is 0x1F), An before the instruction.
+        # Predecrement updates An before the access; postincrement reads at the old address
+        # and steps once afterwards. Byte operations through A7 step by two. Bit sources are
+        # D1 (bit 1, from 0x12345679) and immediate. The (a0) row is an unchanged control.
+        cases = [
+            ('4410', 0, 0, 0x01, 0xFF, 0x19, 0x1000),        # neg.b (a0)
+            ('4418', 0, 1, 0x80, 0x80, 0x1B, 0x1000),        # neg.b (a0)+, V from 0x80
+            ('4460', 0, -2, 0x0001, 0xFFFF, 0x19, 0x1002),   # neg.w -(a0)
+            ('4427', 7, -2, 0x00, 0x00, 0x04, 0x2002),       # neg.b -(a7): A7 byte steps by two
+            ('441F', 7, 2, 0x01, 0xFF, 0x19, 0x2000),        # neg.b (a7)+
+            ('4058', 0, 2, 0x0005, 0xFFFA, 0x19, 0x1000),    # negx.w (a0)+, X=1 from initial CCR
+            ('46A0', 0, -4, 0x0000FFFF, 0xFFFF0000, 0x18, 0x1004),  # not.l -(a0), X kept
+            ('461F', 7, 2, 0x0F, 0xF0, 0x18, 0x2000),        # not.b (a7)+
+            ('03D8', 0, 1, 0x00, 0x02, 0x1F, 0x1000),        # bset d1,(a0)+: bit was clear, Z=1
+            ('03A0', 0, -1, 0x0F, 0x0D, 0x1B, 0x1001),       # bclr d1,-(a0): bit was set, Z=0
+            ('085F0003', 7, 2, 0x08, 0x00, 0x1B, 0x2000),    # bchg #3,(a7)+ (byte through A7)
+            ('08E70007', 7, -2, 0x00, 0x80, 0x1F, 0x2002),   # bset #7,-(a7) (byte through A7)
+        ]
+        self._check_memory_execution(cases)
+
     def test_memory_shift_rotate_address_updates_execute_correctly(self):
         # Memory forms always shift/rotate a word by one bit. Initial X=1.
         # Include ASL as a control: its separate raw-opcode emitter already
@@ -192,7 +214,7 @@ _Noreturn void m68k_address_error(uint32_t a, bool r, bool p) {
     (void)a; (void)r; (void)p; fprintf(stderr, "unexpected address error\\n"); exit(2);
 }
 static unsigned current, reads, writes, address_register;
-static uint32_t address, cell;
+static uint32_t address, after_address, cell;
 #define CHECK(c) do { if (!(c)) { fprintf(stderr, "case=%u line=%d: %s\\n", current, __LINE__, #c); return 1; } } while (0)
 #define BUS(bits) \\
 uint##bits##_t bus_read##bits(uint32_t a) { \\
@@ -200,7 +222,8 @@ uint##bits##_t bus_read##bits(uint32_t a) { \\
     reads++; return (uint##bits##_t)cell; \\
 } \\
 void bus_write##bits(uint32_t a, uint##bits##_t v) { \\
-    if (a != address || reads != 1 || writes) writes += 100; \\
+    if (a != address || reads != 1 || writes || \\
+        g_m68k.a[address_register] != after_address) writes += 100; \\
     writes++; cell = v; \\
 }
 void bus_insn_begin(uint32_t pc) { (void)pc; }
@@ -223,6 +246,7 @@ int main(void) {
             g_m68k.a[n] = 0xABCD0000u + n;
         }
         address = cases[current].address;
+        after_address = cases[current].after_address;
         address_register = cases[current].reg;
         g_m68k.a[address_register] = cases[current].before_address;
         cell = cases[current].before;

@@ -1182,14 +1182,33 @@ class M68KTranslator:
             return f'M68K_CMP32({r}, {src});'
         return None
 
+    def _rmw_memory_address(self, operand, size):
+        """Return (before, address_expr, after_read) for a memory read-modify-write operand.
+
+        Predecrement updates An before the address is captured. Postincrement captures the
+        old address, reads, then increments once; the write uses the saved address (the same
+        order as _gen_addq/_gen_subq). Byte operations through A7 step by two.
+        """
+        before = after_read = ''
+        register = self._predec(operand)
+        if register is not None:
+            step = 2 if size == 8 and register == 7 else size // 8
+            before = f'g_m68k.a[{register}] -= {step}; '
+        else:
+            register = self._postinc(operand)
+            if register is not None:
+                step = 2 if size == 8 and register == 7 else size // 8
+                after_read = f' g_m68k.a[{register}] += {step};'
+        return before, self._ea_addr(operand), after_read
+
     def _gen_neg(self, op, ops, size):
         r = self._reg(ops[0])
         if r:
             return f'M68K_{op}{size}({r});'
         # Memory destination
-        ea_addr = self._ea_addr(ops[0])
-        return (f'{{ uint32_t _ea = {ea_addr}; uint{size}_t _tmp = bus_read{size}(_ea); '
-                f'M68K_{op}{size}(_tmp); bus_write{size}(_ea, _tmp); }}')
+        before, ea_addr, after_read = self._rmw_memory_address(ops[0], size)
+        return (f'{{ {before}uint32_t _ea = {ea_addr}; uint{size}_t _tmp = bus_read{size}(_ea);'
+                f'{after_read} M68K_{op}{size}(_tmp); bus_write{size}(_ea, _tmp); }}')
 
     def _gen_mul(self, op, ops):
         src = self._ea_read(ops[0], 16)
@@ -1250,9 +1269,9 @@ class M68KTranslator:
         if r:
             return f'M68K_{op}{size}({r});'
         # Memory destination
-        ea_addr = self._ea_addr(ops[0])
-        return (f'{{ uint32_t _ea = {ea_addr}; uint{size}_t _tmp = bus_read{size}(_ea); '
-                f'M68K_{op}{size}(_tmp); bus_write{size}(_ea, _tmp); }}')
+        before, ea_addr, after_read = self._rmw_memory_address(ops[0], size)
+        return (f'{{ {before}uint32_t _ea = {ea_addr}; uint{size}_t _tmp = bus_read{size}(_ea);'
+                f'{after_read} M68K_{op}{size}(_tmp); bus_write{size}(_ea, _tmp); }}')
 
     def _gen_tst(self, ops, size):
         val = self._ea_read(ops[0], size)
@@ -1274,9 +1293,9 @@ class M68KTranslator:
         if r:
             return f'M68K_BSET32({r}, {bit});'
         # Memory: byte-size BSET
-        ea_addr = self._ea_addr(ops[1])
-        return (f'{{ uint32_t _ea = {ea_addr}; uint8_t _b = 1u << (({bit}) & 7); uint8_t _v = bus_read8(_ea); '
-                f'g_m68k.flag_Z = !(_v & _b); bus_write8(_ea, _v | _b); }}')
+        before, ea_addr, after_read = self._rmw_memory_address(ops[1], 8)
+        return (f'{{ {before}uint32_t _ea = {ea_addr}; uint8_t _b = 1u << (({bit}) & 7); uint8_t _v = bus_read8(_ea);'
+                f'{after_read} g_m68k.flag_Z = !(_v & _b); bus_write8(_ea, _v | _b); }}')
 
     def _gen_bclr(self, ops):
         bit = self._ea_read(ops[0], 32)
@@ -1284,9 +1303,9 @@ class M68KTranslator:
         if r:
             return f'M68K_BCLR32({r}, {bit});'
         # Memory: byte-size BCLR
-        ea_addr = self._ea_addr(ops[1])
-        return (f'{{ uint32_t _ea = {ea_addr}; uint8_t _b = 1u << (({bit}) & 7); uint8_t _v = bus_read8(_ea); '
-                f'g_m68k.flag_Z = !(_v & _b); bus_write8(_ea, _v & ~_b); }}')
+        before, ea_addr, after_read = self._rmw_memory_address(ops[1], 8)
+        return (f'{{ {before}uint32_t _ea = {ea_addr}; uint8_t _b = 1u << (({bit}) & 7); uint8_t _v = bus_read8(_ea);'
+                f'{after_read} g_m68k.flag_Z = !(_v & _b); bus_write8(_ea, _v & ~_b); }}')
 
     def _gen_bchg(self, ops):
         bit = self._ea_read(ops[0], 32)
@@ -1294,9 +1313,9 @@ class M68KTranslator:
         if r:
             return f'M68K_BCHG32({r}, {bit});'
         # Memory: byte-size BCHG
-        ea_addr = self._ea_addr(ops[1])
-        return (f'{{ uint32_t _ea = {ea_addr}; uint8_t _b = 1u << (({bit}) & 7); uint8_t _v = bus_read8(_ea); '
-                f'g_m68k.flag_Z = !(_v & _b); bus_write8(_ea, _v ^ _b); }}')
+        before, ea_addr, after_read = self._rmw_memory_address(ops[1], 8)
+        return (f'{{ {before}uint32_t _ea = {ea_addr}; uint8_t _b = 1u << (({bit}) & 7); uint8_t _v = bus_read8(_ea);'
+                f'{after_read} g_m68k.flag_Z = !(_v & _b); bus_write8(_ea, _v ^ _b); }}')
 
     def _gen_asl_memory(self, raw_bytes, addr=None):
         """ASL.W memory RMW, including 68000 address-register side effects."""
