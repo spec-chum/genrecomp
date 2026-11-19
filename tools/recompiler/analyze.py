@@ -171,6 +171,21 @@ def decode_asl_brief(code):
     return ('asl.w', f'{disp}(a{opcode & 7}, {index_kind}{index}.{index_size})', 4, bytes(code[:4]))
 
 
+def decode_sbcd_memory(code):
+    """Decode SBCD -(Ay),-(Ax) (opcode 1000 xxx1 0000 1yyy) from the raw word.
+
+    The pinned Capstone reports some of these as four-byte instructions with a bogus immediate operand,
+    consuming the next instruction. The opcode is always two bytes. Only this exact mask is recognised: the
+    register form (8100..) and neighbouring OR encodings (8110.., 8118..) are left to Capstone.
+    """
+    if len(code) < 2:
+        return None
+    opcode = int.from_bytes(code[:2], 'big')
+    if (opcode & 0xF1F8) != 0x8108:
+        return None
+    return ('sbcd', f'-(a{opcode & 7}), -(a{(opcode >> 9) & 7})', 2, bytes(code[:2]))
+
+
 def decode_div_brief(code, addr):
     """DIVU/DIVS indexed sources use a 68000 brief extension, not 68020 format."""
     if len(code) < 4:
@@ -548,7 +563,7 @@ class M68KAnalyzer:
 
             self.visited.add(addr)
             code = bytes(self.rom.data[addr:min(addr+10, self.rom.size)])
-            brief = decode_asl_brief(code) or decode_div_brief(code, addr)
+            brief = decode_asl_brief(code) or decode_div_brief(code, addr) or decode_sbcd_memory(code)
             if brief:
                 if self._stop_at_excluded(start_addr, addr, brief[2]):
                     break

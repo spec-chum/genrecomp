@@ -27,7 +27,7 @@ from types import SimpleNamespace
 
 from capstone import Cs, CS_ARCH_M68K, CS_MODE_M68K_000
 
-from analyze import decode_asl_brief, decode_div_brief, decode_control_target
+from analyze import decode_asl_brief, decode_div_brief, decode_sbcd_memory, decode_control_target
 
 WORK_RAM_LO, WORK_RAM_HI = 0xFF0000, 0x1000000
 TERMINATORS = {'bra', 'jmp', 'rts', 'rte', 'rtr'}
@@ -170,7 +170,7 @@ def _decode_span(span, rom, error):
                 raise error(f'RAM code {span}: control reaches ${addr:06X}, outside the span or misaligned')
             offset = addr - span.ram
             code = image[offset:offset + 10]
-            decoded = decode_asl_brief(code) or decode_div_brief(code, addr)
+            decoded = decode_asl_brief(code) or decode_div_brief(code, addr) or decode_sbcd_memory(code)
             if decoded is None:
                 found = list(cs.disasm(code, addr, count=1))
                 if not found:

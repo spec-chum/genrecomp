@@ -1473,6 +1473,26 @@ int main(void) {
                               '-o', str(output), '-c', str(cfg)], capture_output=True, text=True)
         return run, output
 
+    def test_memory_sbcd_from_raw_word_translates_with_existing_emitter(self):
+        # Fire Shark $003B96: 81 09 x4 then MOVE.L (A0),D2. Includes A7 source/destination pairs.
+        for word, source, destination in ((0x8109, 1, 0), (0x8F0F, 7, 7), (0x810F, 7, 0), (0x8F08, 0, 7)):
+            with self.subTest(word=hex(word)):
+                rom = bytearray(0x400)
+                struct.pack_into('>II', rom, 0, 0xFFFE00, 0x200)
+                rom[0x200:0x20A] = struct.pack('>H', word) * 4 + bytes.fromhex('2410')
+                rom[0x20A:0x20C] = bytes.fromhex('4e75')
+                path = self.root / f'sbcd{word:04x}.bin'
+                path.write_bytes(rom)
+                run, output = self.run_cli(path, {})
+                self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+                text = ''.join(p.read_text() for p in output.glob('*.c'))
+                self.assertEqual(text.count('M68K_SBCD(_bcd_destination, _bcd_source)'), 4)
+                step = lambda n: 2 if n == 7 else 1
+                for n in {source, destination}:
+                    expected = 4 * ((source == n) * 1 + (destination == n) * 1)
+                    pattern = f'g_m68k.a[{n}] -= {step(n)};'
+                    self.assertEqual(text.count(pattern), expected, (hex(word), pattern))
+
     def test_omitted_vector_at_padding_generates_and_default_is_unchanged(self):
         rom = self.vector_rom({2: 0x300, 3: 0x300})
         run, _ = self.run_cli(rom, {})

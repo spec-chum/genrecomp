@@ -144,6 +144,56 @@ def test_omit_vectors():
     print('test_analyze omit_vectors: ok')
 
 
+def test_sbcd_memory_decode():
+    # Fire Shark $003B96: four consecutive 81 09 words, each a two-byte SBCD -(A1),-(A0), then andi/move.
+    code = bytes.fromhex('81098109810981092410')          # four SBCDs, then MOVE.L (A0),D2 at +8
+    path = rom_with(code)
+    try:
+        a = analyze.M68KAnalyzer(analyze.GenesisROM(path))
+        a.analyze()
+        for addr in (0x200, 0x202, 0x204, 0x206):
+            assert a.instructions[addr][:3] == ('sbcd', '-(a1), -(a0)', 2), (hex(addr), a.instructions.get(addr))
+        assert a.instructions[0x208][0] == 'move.l', a.instructions.get(0x208)
+        assert 0x20A not in a.instructions or a.instructions[0x208][2] == 2
+    finally:
+        os.unlink(path)
+    # Every source/destination pair, including A7, decodes as two bytes with the next word still aligned.
+    for ax in range(8):
+        for ay in range(8):
+            word = 0x8108 | (ax << 9) | ay
+            raw = word.to_bytes(2, 'big') + bytes.fromhex('4e75')
+            decoded = analyze.decode_sbcd_memory(raw)
+            assert decoded == ('sbcd', f'-(a{ay}), -(a{ax})', 2, raw[:2]), (hex(word), decoded)
+            path = rom_with(raw)
+            try:
+                a = analyze.M68KAnalyzer(analyze.GenesisROM(path))
+                a.analyze()
+                assert a.instructions[0x200][:3] == ('sbcd', f'-(a{ay}), -(a{ax})', 2), hex(word)
+                assert a.instructions[0x202][0] == 'rts', hex(word)
+            finally:
+                os.unlink(path)
+    # Neighbours are not claimed: register-form SBCD (8100..8107 | Dx) and OR encodings (8110.., 8118.., 8128..).
+    for word in [0x8100 | (x << 9) | y for x in range(8) for y in range(8)] + [
+            0x8110, 0x8118, 0x8120, 0x8128, 0x8130, 0x8139, 0x8000, 0x8010, 0x8100 | 0x0010, 0x8108 | 0x0010,
+            0xC108, 0xC100, 0x9108, 0x9100, 0x8148, 0x8188, 0x81C8]:
+        if (word & 0xF1F8) == 0x8108:
+            continue
+        assert analyze.decode_sbcd_memory(word.to_bytes(2, 'big') + b'\x00\x00') is None, hex(word)
+    assert analyze.decode_sbcd_memory(b'\x81') is None
+    # Register-form SBCD and an OR keep their Capstone decoding through the analyser.
+    path = rom_with(bytes.fromhex('8300' '8110' '4e75'))      # sbcd d0,d1 ; or.b d0,(a0) ; rts
+    try:
+        a = analyze.M68KAnalyzer(analyze.GenesisROM(path))
+        a.analyze()
+        assert a.instructions[0x200][0] == 'sbcd.b' and a.instructions[0x200][1] == 'd0, d1', a.instructions[0x200]
+        assert a.instructions[0x202][0].startswith('or.b'), a.instructions[0x202]
+        assert a.instructions[0x204][0] == 'rts'
+    finally:
+        os.unlink(path)
+    print('test_analyze sbcd memory: ok')
+
+
 if __name__ == '__main__':
     main()
     test_omit_vectors()
+    test_sbcd_memory_decode()
