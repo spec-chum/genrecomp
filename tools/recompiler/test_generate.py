@@ -521,12 +521,198 @@ int main(void) {
                 with self.assertRaises(TranslationError) as failure:
                     emit(rejected)
                 self.assertIn('unsupported MOVEM load address', str(failure.exception))
-        # Stores to these addresses remain unsupported in this pass.
-        for stored in ('d0-d1, $ff0408.l', 'd0-d1, (a0, d0.w)'):
+        # Stores to absolute-long and unscaled brief-indexed addresses are supported; scaling stays rejected.
+        self.assertIn('_addr = 0x00FF0408u', emit('d0-d1, $ff0408.l'))
+        self.assertIn('bus_write16(_addr, g_m68k.d[0])', emit('d0-d1, (a0, d0.w)'))
+        for stored in ('d0-d1, (a0, d0.w * 8)', 'd0-d1, (a0, d0.l * 2)'):
             with self.subTest(stored):
                 with self.assertRaises(TranslationError) as failure:
                     emit(stored)
                 self.assertIn('unsupported MOVEM store address', str(failure.exception))
+
+    def test_movem_zero_register_mask_is_zero_transfers(self):
+        translator = M68KTranslator(None, {})
+        # Capstone prints a zero list as #$0, in either operand position. The emitter keys on the raw mask.
+        for hexcode, operands in (('48900000', '#$0, (a0)'), ('4c980000', '(a0)+, #$0'),
+                                  ('4cb000000000', '(a0,d0.w), #$0')):
+            raw = bytes.fromhex(hexcode)
+            with self.subTest(hexcode=hexcode):
+                code = '\n'.join(translator.translate_instruction(0x200, 'movem.w', operands, raw, 0x200, 0x200 + len(raw)))
+                self.assertIn('zero register transfers', code)
+                self.assertNotIn('bus_', code)
+                self.assertNotIn('g_m68k', code)
+        # A nonzero mask with the same store operands still transfers registers.
+        code = '\n'.join(translator.translate_instruction(0x200, 'movem.w', 'd0, (a0)', bytes.fromhex('48900001'),
+                                                         0x200, 0x204))
+        self.assertIn('bus_write16(_addr, g_m68k.d[0])', code)
+        # The mask word must be present in the raw bytes before it is read.
+        with self.assertRaises(TranslationError) as failure:
+            translator.translate_instruction(0x200, 'movem.w', '#$0, (a0)', bytes.fromhex('4890'), 0x200, 0x202)
+        self.assertIn('MOVEM needs 4 raw bytes', str(failure.exception))
+
+    def _check_movem_bus(self, cases, bias=0, pc=0x200):
+        """Compile emitted MOVEM code and check the ordered bus events, the full address the code passes to
+        the bus (not masked), and the final registers.
+
+        cases: (raw_hex, operands, regs, memory, events, changed). regs and changed map register index
+        (0-7 = D0-D7, 8-15 = A0-A7) to a value; memory maps a full address to the value a read returns;
+        events are (kind, size_bytes, address, value) with kind 1 = read and 2 = write.
+        func_table_logical_pc adds bias, so the logical instruction PC of a translated address is addr + bias.
+        """
+        compiler = shutil.which('gcc') or shutil.which('clang')
+        if compiler is None:
+            self.skipTest('MOVEM bus regression requires GCC or Clang')
+        translator = M68KTranslator(None, {})
+        blocks, operations, rows = [], [], []
+        for index, (raw_hex, operands, regs, memory, events, changed) in enumerate(cases):
+            raw = bytes.fromhex(raw_hex)
+            mnemonic = 'movem.l' if raw[1] & 0x40 else 'movem.w'
+            code = '\n'.join(translator.translate_instruction(pc, mnemonic, operands, raw, pc, pc + len(raw)))
+            before = [regs.get(i, 0) & 0xFFFFFFFF for i in range(16)]
+            after = list(before)
+            for i, value in changed.items():
+                after[i] = value & 0xFFFFFFFF
+            mem_rows = ','.join(f'{{0x{a:08X}u,0x{v:08X}u}}' for a, v in memory.items()) or '{0,0}'
+            ev_rows = ','.join(f'{{{k},{s},0x{a:08X}u,0x{v:08X}u}}' for k, s, a, v in events) or '{0,0,0,0}'
+            blocks.append(f'static const MemCell mem_{index}[] = {{{mem_rows}}};\n'
+                          f'static const Ev ev_{index}[] = {{{ev_rows}}};')
+            row = ('{' + '{' + ','.join(f'0x{v:08X}u' for v in before) + '},{'
+                   + ','.join(f'0x{v:08X}u' for v in after) + '},'
+                   + f'mem_{index},{len(memory)},ev_{index},{len(events)}' + '}')
+            rows.append(row)
+            operations.append(f'case {index}: {{ {code} }} break;')
+        source = self.root / 'movem_bus.c'
+        executable = self.root / ('movem_bus.exe' if sys.platform == 'win32' else 'movem_bus')
+        source.write_text('''#include <genrecomp/address_error.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+M68kContext g_m68k;
+#define BIAS 0x''' + f'{bias:08X}' + '''u
+uint32_t func_table_logical_pc(uint32_t p) { return p + BIAS; }
+_Noreturn void m68k_address_error(uint32_t a, bool r, bool p) {
+    (void)a; (void)r; (void)p; fprintf(stderr, "unexpected address error\\n"); exit(2);
+}
+typedef struct { uint32_t address, value; } MemCell;
+typedef struct { uint8_t kind, size; uint32_t address, value; } Ev;
+typedef struct { uint32_t before[16], after[16]; const MemCell *mem; unsigned nmem; const Ev *ev; unsigned nev; } Case;
+static const MemCell *cur_mem;
+static unsigned cur_nmem;
+static Ev seen[16];
+static unsigned nseen;
+static uint32_t lookup(uint32_t a) {
+    for (unsigned i = 0; i < cur_nmem; i++) if (cur_mem[i].address == a) return cur_mem[i].value;
+    return 0xDEADBEEFu;
+}
+static void log_ev(uint8_t k, uint8_t s, uint32_t a, uint32_t v) {
+    if (nseen < 16) { seen[nseen].kind = k; seen[nseen].size = s; seen[nseen].address = a; seen[nseen].value = v; }
+    nseen++;
+}
+uint8_t bus_read8(uint32_t a) { uint8_t v = (uint8_t)lookup(a); log_ev(1, 1, a, v); return v; }
+uint16_t bus_read16(uint32_t a) { uint16_t v = (uint16_t)lookup(a); log_ev(1, 2, a, v); return v; }
+uint32_t bus_read32(uint32_t a) { uint32_t v = lookup(a); log_ev(1, 4, a, v); return v; }
+void bus_write8(uint32_t a, uint8_t v) { log_ev(2, 1, a, v); }
+void bus_write16(uint32_t a, uint16_t v) { log_ev(2, 2, a, v); }
+void bus_write32(uint32_t a, uint32_t v) { log_ev(2, 4, a, v); }
+void bus_insn_begin(uint32_t pc) { (void)pc; }
+void bus_insn_end(uint32_t pc, unsigned extra) { (void)pc; (void)extra; }
+''' + '\n'.join(blocks) + '''
+static const Case cases[] = {''' + ',\n'.join(rows) + '''};
+static void execute(unsigned operation) {
+    switch (operation) {
+''' + '\n'.join(operations) + '''
+    }
+}
+int main(void) {
+    int failed = 0;
+    for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        const Case *t = &cases[i];
+        memset(&g_m68k, 0, sizeof(g_m68k));
+        for (unsigned n = 0; n < 8; n++) { g_m68k.d[n] = t->before[n]; g_m68k.a[n] = t->before[8 + n]; }
+        cur_mem = t->mem; cur_nmem = t->nmem; nseen = 0;
+        execute(i);
+        int bad = nseen != t->nev;
+        for (unsigned e = 0; !bad && e < t->nev; e++)
+            bad = seen[e].kind != t->ev[e].kind || seen[e].size != t->ev[e].size
+               || seen[e].address != t->ev[e].address || seen[e].value != t->ev[e].value;
+        for (unsigned n = 0; n < 8; n++) {
+            bad |= g_m68k.d[n] != t->after[n];
+            bad |= g_m68k.a[n] != t->after[8 + n];
+        }
+        if (bad) { failed++; fprintf(stderr, "FAIL case=%u events=%u expected=%u\\n", i, nseen, t->nev); }
+    }
+    return failed ? 1 : 0;
+}
+''', encoding='utf-8')
+        include = Path(__file__).resolve().parents[2] / 'include'
+        build = subprocess.run([compiler, '-std=c17', '-O2', '-I', str(include), str(source), '-o', str(executable)],
+                               capture_output=True, text=True, timeout=60)
+        self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
+        run = subprocess.run([str(executable)], capture_output=True, text=True, timeout=15)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+
+    def test_movem_absolute_long_and_brief_index_stores_bus_sequence(self):
+        # movem.l d0-d1, $00300020.l: two long writes, D0 then D1 at +4.
+        # movem.w d0-d2, (a0,d2.w): index D2 is also in the list; word writes at EA, EA+2, EA+4, EA = A0 + sign(D2.w).
+        # movem.l a0-a1, (a0,d0.l): the base A0 is in the list and the stored value is A0 as it was before the
+        # instruction; the address is A0 + D0.l, captured before the first store.
+        cases = [
+            ('48f900030030 0020'.replace(' ', ''), 'd0-d1, $300020.l',
+             {0: 0x11111111, 1: 0x22222222}, {}, [(2, 4, 0x00300020, 0x11111111), (2, 4, 0x00300024, 0x22222222)], {}),
+            ('48b00007' '2000', 'd0-d2, (a0, d2.w)',
+             {0: 0xAAAA1111, 1: 0x00002222, 2: 0x0004, 8: 0x1000},
+             {}, [(2, 2, 0x1004, 0x1111), (2, 2, 0x1006, 0x2222), (2, 2, 0x1008, 0x0004)], {}),
+            ('48f00300' '0800', 'a0-a1, (a0, d0.l)',
+             {0: 0x0010, 8: 0x2000, 9: 0x3000}, {},
+             [(2, 4, 0x00002010, 0x00002000), (2, 4, 0x00002014, 0x00003000)], {}),
+        ]
+        self._check_movem_bus(cases)
+
+    def test_movem_index_register_in_list_is_captured_before_the_first_access(self):
+        # movem.w (a0,d0.w), d0-d2 loads D0 first. The later loads must still use the old D0 (4), not 0x5555.
+        cases = [
+            ('4cb00007' '0000', '(a0, d0.w), d0-d2', {0: 0x0004, 8: 0x1000},
+             {0x1004: 0x5555, 0x1006: 0x6666, 0x1008: 0x7777},
+             [(1, 2, 0x1004, 0x5555), (1, 2, 0x1006, 0x6666), (1, 2, 0x1008, 0x7777)],
+             {0: 0x5555, 1: 0x6666, 2: 0x7777}),
+        ]
+        self._check_movem_bus(cases)
+
+    def test_movem_scaled_index_stores_stay_rejected(self):
+        translator = M68KTranslator(None, {})
+        raw = bytes.fromhex('48b00003' '0000')
+        for stored in ('d0-d1, (a0, d0.w * 8)', 'd0-d1, (a0, d0.l * 2)'):
+            with self.subTest(stored):
+                with self.assertRaises(TranslationError) as failure:
+                    translator.translate_instruction(0x200, 'movem.w', stored, raw, 0x200, 0x206)
+                self.assertIn('unsupported MOVEM store address', str(failure.exception))
+
+    def test_movem_pc_relative_load_starts_from_logical_pc_and_passes_full_address(self):
+        # Physical instruction PC $FFFFF0; PC+4+$10 crosses the physical boundary.
+        # The dispatcher bias has zero low 24 bits. Keep the carry, even if it wraps bit 31.
+        for bias, ea in ((0xAB000000, 0xAC000004), (0xFF000000, 0x00000004)):
+            with self.subTest(bias=bias):
+                self._check_movem_bus([
+                    ('4cfa00030010', '$1000002(pc), d0-d1', {}, {ea: 0x11223344, ea + 4: 0x55667788},
+                     [(1, 4, ea, 0x11223344), (1, 4, ea + 4, 0x55667788)], {0: 0x11223344, 1: 0x55667788}),
+                ], bias=bias, pc=0xFFFFF0)
+        # D0.w = +32 is used before D0 is loaded; PC+4-16+32 crosses the same boundary.
+        self._check_movem_bus([
+            ('4cbb000300f0', '0(pc,d0.w), d0-d1', {0: 0x0020}, {0xAC000004: 0x8001, 0xAC000006: 0x0042},
+             [(1, 2, 0xAC000004, 0x8001), (1, 2, 0xAC000006, 0x0042)], {0: 0xFFFF8001, 1: 0x42}),
+        ], bias=0xAB000000, pc=0xFFFFF0)
+
+    def test_movem_pc_relative_raw_extension_is_validated_before_decoding(self):
+        translator = M68KTranslator(None, {})
+        with self.assertRaises(TranslationError) as failure:
+            translator.translate_instruction(0x200, 'movem.l', '$212(pc), d0-d1', bytes.fromhex('4cfa0003'),
+                                             0x200, 0x204)
+        self.assertIn('MOVEM needs 6 raw bytes', str(failure.exception))
+        with self.assertRaises(TranslationError) as failure:
+            translator.translate_instruction(0x200, 'movem.w', '0(pc,d0.w), d0-d1', bytes.fromhex('4cbb000302 00'.replace(' ', '')),
+                                             0x200, 0x206)
+        self.assertIn('scaled index', str(failure.exception))
 
     # Read-modify-write execution harness: ordered bus accesses (read AND write), the value written, An sampled at
     # each access, final registers and CCR. A case may hold several instructions (raw is their concatenated bytes).

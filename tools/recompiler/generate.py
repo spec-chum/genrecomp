@@ -220,7 +220,7 @@ class M68KTranslator:
         if base == 'moveq':
             return self._gen_moveq(ops)
         if mnemonic == 'movem.l' or mnemonic == 'movem.w':
-            return self._gen_movem(ops, mnemonic, size)
+            return self._gen_movem(ops, mnemonic, size, addr, raw_bytes)
         if base == 'clr':
             return self._gen_clr(ops, size)
         if base == 'lea':
@@ -799,8 +799,13 @@ class M68KTranslator:
             return f'{r} = (uint32_t)(int32_t)(int8_t)({imm}); M68K_TST32({r});'
         return None
 
-    def _gen_movem(self, ops, mnemonic, size):
+    def _gen_movem(self, ops, mnemonic, size, addr=0, raw_bytes=b''):
         byte_size = size // 8  # 2 for .w, 4 for .l
+        # The zero register list is recognised from the raw mask word, never from operand text. It is
+        # zero register transfers: no register is written and no An is updated. This makes no claim about
+        # bus accesses (pinned GPGX also performs an extra read on a zero-mask load).
+        if self._movem_mask(raw_bytes) == 0:
+            return '{ /* MOVEM with a zero register mask: zero register transfers */ }'
         read_fn = f'bus_read{size}'
         write_fn = f'bus_write{size}'
 
@@ -856,6 +861,16 @@ class M68KTranslator:
                 stmts.append('}')
                 return ' '.join(stmts)
 
+            # Absolute (xxx).W / (xxx).L and unscaled brief-indexed d8(An,Xn) stores. The effective address is
+            # computed once, into _addr, before the first store, so a base or index register in the list cannot
+            # move it. Scaled indexes ("*N") do not match and stay unsupported.
+            if re.match(r'^(?:\$[0-9A-Fa-f]+(?:\.(?:w|l))?|\(\$[0-9A-Fa-f]+\)\.(?:w|l))$', ea, re.I) or \
+                    re.match(r'^-?\$?[0-9A-Fa-f]*\(a[0-7],\s*[da][0-7](?:\.(?:w|l))?\)$', ea, re.I):
+                stmts = [f'{{ uint32_t _addr = {self._ea_addr(ea)};']
+                for r in reglist:
+                    stmts.append(f'{write_fn}(_addr, {self._reg(r)}); _addr += {byte_size};')
+                stmts.append('}')
+                return ' '.join(stmts)
             raise ValueError(f'unsupported MOVEM store address: {ea}')
 
         else:
@@ -912,8 +927,9 @@ class M68KTranslator:
             # Only the unscaled 68000 forms: a "*N" scale is 68020 syntax and is left unsupported.
             absolute = re.match(r'^(?:\$[0-9A-Fa-f]+(?:\.(?:w|l))?|\(\$[0-9A-Fa-f]+\)\.(?:w|l))$', ea, re.I)
             indexed = re.match(r'^-?\$?[0-9A-Fa-f]*\(a[0-7],\s*[da][0-7](?:\.(?:w|l))?\)$', ea, re.I)
-            if absolute or indexed:
-                stmts = [f'{{ uint32_t _addr = {self._ea_addr(ea)};']
+            pc_form = re.match(r"^-?\$?[0-9A-Fa-f]+\(pc\)$|^-?\$?[0-9A-Fa-f]*\(pc,\s*[da][0-7](?:\.(?:w|l))?\)$", ea, re.I)
+            if absolute or indexed or pc_form:
+                stmts = [f'{{ uint32_t _addr = {self._movem_ea(ea, pc_form, addr, raw_bytes)};']
                 for r in reglist:
                     reg_c = self._reg(r)
                     if size == 16:
@@ -924,6 +940,44 @@ class M68KTranslator:
                 return ' '.join(stmts)
 
             raise ValueError(f'unsupported MOVEM load address: {ea}')
+
+    @staticmethod
+    def _movem_raw_words(raw_bytes, count):
+        """Return the first count 16-bit words after the MOVEM opcode, checking the raw length first."""
+        need = 2 + 2 * count
+        if raw_bytes is None or len(raw_bytes) < need:
+            have = 0 if raw_bytes is None else len(raw_bytes)
+            raise ValueError(f'MOVEM needs {need} raw bytes for its extension words, got {have}')
+        return [int.from_bytes(raw_bytes[2 + 2 * i:4 + 2 * i], 'big') for i in range(count)]
+
+    def _movem_mask(self, raw_bytes):
+        """Register list mask: the first extension word (raw bytes 2-3)."""
+        return self._movem_raw_words(raw_bytes, 1)[0]
+
+    def _movem_ea(self, ea, pc_form, addr, raw_bytes):
+        """MOVEM load effective address. Absolute and brief-indexed forms use the translated text.
+
+        PC-relative forms start from the raw logical instruction PC (func_table_logical_pc of the
+        translated instruction address), add 4 for the EA extension word that follows the opcode and the
+        register mask, then add the signed displacement or index in 32-bit arithmetic. The 24-bit mask is
+        left to the bus. Capstone's printed target is not used: for MOVEM its PC base is instruction + 2.
+        """
+        if not pc_form:
+            return self._ea_addr(ea)
+        base = self._logical_pc(f'0x{addr:X}')
+        ext = self._movem_raw_words(raw_bytes, 2)[1]
+        if '(pc,' in ea.lower().replace(' ', ''):
+            if (ext >> 8) & 1:
+                raise ValueError('MOVEM PC-relative index: full extension format is not supported')
+            if (ext >> 9) & 3:
+                raise ValueError('MOVEM PC-relative index: scaled index is not supported')
+            disp8 = ext & 0xFF
+            reg = (ext >> 12) & 7
+            index = f'g_m68k.a[{reg}]' if (ext >> 15) & 1 else f'g_m68k.d[{reg}]'
+            if not (ext >> 11) & 1:
+                index = f'(int32_t)(int16_t)(uint16_t){index}'
+            return f'({base} + 4u + (uint32_t)(int32_t)(int8_t)0x{disp8:02X} + (uint32_t){index})'
+        return f'({base} + 4u + (uint32_t)(int32_t)(int16_t)0x{ext:04X})'
 
     def _gen_clr(self, ops, size):
         if len(ops) != 1:
