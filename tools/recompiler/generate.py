@@ -1527,9 +1527,7 @@ class M68KTranslator:
         r = self._reg(ops[0])
         if r:
             return f'{r} = ({r} & 0xFFFFFF00u) | ({cc_macro} ? 0xFFu : 0x00u);'
-        # Memory destination
-        ea_addr = self._ea_addr(ops[0])
-        return f'bus_write8({ea_addr}, {cc_macro} ? 0xFF : 0x00);'
+        return self._scc_memory_write(ops[0], f'{cc_macro} ? 0xFF : 0x00')
 
     def _gen_dbcc(self, cc_macro, ops, addr, raw_bytes):
         r = self._reg(ops[0])
@@ -1563,15 +1561,23 @@ class M68KTranslator:
         r = self._reg(ops[0])
         if r:
             return f'{r} = ({r} & 0xFFFFFF00u) | 0xFFu;'
-        ea_addr = self._ea_addr(ops[0])
-        return f'bus_write8({ea_addr}, 0xFF);'
+        return self._scc_memory_write(ops[0], '0xFF')
 
     def _gen_sf(self, ops):
         r = self._reg(ops[0])
         if r:
             return f'{r} = ({r} & 0xFFFFFF00u);'
-        ea_addr = self._ea_addr(ops[0])
-        return f'bus_write8({ea_addr}, 0x00);'
+        return self._scc_memory_write(ops[0], '0x00')
+
+    def _scc_memory_write(self, operand, value):
+        """Write one byte to a memory Scc/ST/SF destination with the operand's An update.
+
+        (An)+ and -(An) go through _ea_write(): write then increment, or decrement then
+        write, with A7 byte steps of two. Other modes keep the direct write.
+        """
+        if self._postinc(operand) is not None or self._predec(operand) is not None:
+            return self._ea_write(operand, 8, value)
+        return f'bus_write8({self._ea_addr(operand)}, {value});'
 
     @staticmethod
     def _privilege_guard(addr):

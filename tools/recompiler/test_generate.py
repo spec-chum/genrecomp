@@ -157,6 +157,20 @@ class GenerationTests(unittest.TestCase):
         ]
         self._check_memory_execution(cases)
 
+    def test_scc_memory_address_updates_execute_correctly(self):
+        # This Scc/ST/SF emission path performs no read and one write to the operand
+        # address. Check the An update and unchanged CCR (initial 0x1F).
+        # Columns: opcode, An, step, cell before, cell after (0x00/0xFF), CCR, An before.
+        # ST and SEQ (Z=1) are true; SF and SNE are false.
+        cases = [
+            ('50D0', 0, 0, 0x00, 0xFF, 0x1F, 0x1000),          # st (a0) control, unchanged
+            ('50D8', 0, 1, 0x00, 0xFF, 0x1F, 0x1000),          # st (a0)+
+            ('51E0', 0, -1, 0xFF, 0x00, 0x1F, 0x1001),         # sf -(a0)
+            ('57DF', 7, 2, 0x00, 0xFF, 0x1F, 0x2000),          # seq (a7)+: A7 byte steps by two
+            ('56E7', 7, -2, 0xFF, 0x00, 0x1F, 0x2002),         # sne -(a7): A7 byte steps by two
+        ]
+        self._check_memory_execution(cases, reads_expected=0)
+
     def test_memory_shift_rotate_address_updates_execute_correctly(self):
         # Memory forms always shift/rotate a word by one bit. Initial X=1.
         # Include ASL as a control: its separate raw-opcode emitter already
@@ -181,7 +195,7 @@ class GenerationTests(unittest.TestCase):
                   ('e3e0', 0, -2, 0x8001, 2, 0x11, 0)]
         self._check_memory_execution(cases)
 
-    def _check_memory_execution(self, cases):
+    def _check_memory_execution(self, cases, reads_expected=1):
         compiler = shutil.which('gcc') or shutil.which('clang')
         if compiler is None:
             self.skipTest('Memory execution regression requires GCC or Clang')
@@ -202,7 +216,7 @@ class GenerationTests(unittest.TestCase):
             operations.append(f'case {index}: {{ {code} }} break;')
         source = self.root / 'memory_operation.c'
         executable = self.root / ('memory_operation.exe' if sys.platform == 'win32' else 'memory_operation')
-        source.write_text('''#include <genrecomp/address_error.h>
+        source.write_text(f'#define EXPECTED_READS {reads_expected}u\n' + '''#include <genrecomp/address_error.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -222,8 +236,8 @@ uint##bits##_t bus_read##bits(uint32_t a) { \\
     reads++; return (uint##bits##_t)cell; \\
 } \\
 void bus_write##bits(uint32_t a, uint##bits##_t v) { \\
-    if (a != address || reads != 1 || writes || \\
-        g_m68k.a[address_register] != after_address) writes += 100; \\
+    if (a != address || reads != EXPECTED_READS || writes || \\
+        (EXPECTED_READS && g_m68k.a[address_register] != after_address)) writes += 100; \\
     writes++; cell = v; \\
 }
 void bus_insn_begin(uint32_t pc) { (void)pc; }
@@ -258,7 +272,7 @@ int main(void) {
         CHECK(g_m68k.a[cases[current].reg] == cases[current].after_address);
         CHECK(cell == cases[current].after);
         CHECK(m68k_get_ccr() == cases[current].ccr);
-        CHECK(reads == 1 && writes == 1);
+        CHECK(reads == EXPECTED_READS && writes == 1);
         for (unsigned n = 0; n < 8; n++) {
             CHECK(g_m68k.d[n] == 0x12345678u + n);
             if (n != cases[current].reg) CHECK(g_m68k.a[n] == 0xABCD0000u + n);
