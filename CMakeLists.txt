@@ -304,6 +304,26 @@ target_include_directories(genrecomp_test_viewport_height PRIVATE ${GPGX_DIR} ${
 target_compile_definitions(genrecomp_test_viewport_height PRIVATE USE_32BPP_RENDERING LSB_FIRST HAVE_NO_SPRITE_LIMIT)
 add_test(NAME viewport_height COMMAND genrecomp_test_viewport_height)
 
+# Opt-in scanline renderer: VBlank snapshot ownership, deferred presentation, live-viewport and stale-row regressions.
+add_executable(genrecomp_test_scanline_render tests/test_scanline_render.c)
+target_link_libraries(genrecomp_test_scanline_render PRIVATE genrecomp)
+target_include_directories(genrecomp_test_scanline_render PRIVATE ${GPGX_DIR} ${GPGX_DIR}/m68k ${GPGX_DIR}/z80
+    ${GPGX_DIR}/sound ${GPGX_DIR}/cart_hw ${GPGX_DIR}/cart_hw/svp ${GPGX_DIR}/cd_hw
+    ${GPGX_DIR}/input_hw ${GPGX_DIR}/ntsc ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_compile_definitions(genrecomp_test_scanline_render PRIVATE USE_32BPP_RENDERING LSB_FIRST HAVE_NO_SPRITE_LIMIT)
+add_test(NAME scanline_render COMMAND genrecomp_test_scanline_render)
+
+# Bus-driven scanline regression: real bus across VBlank and frame wrap, deferred delivery at the instruction boundary,
+# snapshot invalidation at shutdown and ROM-load boundaries.
+add_executable(genrecomp_test_scanline_bus tests/test_scanline_bus.c tests/bus_with_audio_probe.c)
+target_link_libraries(genrecomp_test_scanline_bus PRIVATE genrecomp)
+target_include_directories(genrecomp_test_scanline_bus PRIVATE ${GPGX_DIR} ${GPGX_DIR}/m68k ${GPGX_DIR}/z80
+    ${GPGX_DIR}/sound ${GPGX_DIR}/cart_hw ${GPGX_DIR}/cart_hw/svp ${GPGX_DIR}/cd_hw
+    ${GPGX_DIR}/input_hw ${GPGX_DIR}/ntsc ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_compile_definitions(genrecomp_test_scanline_bus PRIVATE USE_32BPP_RENDERING LSB_FIRST HAVE_NO_SPRITE_LIMIT)
+add_test(NAME scanline_bus COMMAND genrecomp_test_scanline_bus)
+set_tests_properties(scanline_bus PROPERTIES TIMEOUT 60)
+
 # --- Reference runner (GPGX interpreter, ground truth for diffing) ---
 add_executable(genrecomp_ref tools/ref_runner/main.c)
 target_link_libraries(genrecomp_ref PRIVATE genrecomp)

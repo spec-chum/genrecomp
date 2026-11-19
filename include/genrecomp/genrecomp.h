@@ -64,6 +64,14 @@ bool genrecomp_begin_frame(void);
  */
 void genrecomp_end_frame(void);
 
+/* Opt-in per-line rendering (default off: the legacy end-of-frame render is used).
+ * On: each active line is drawn when the bus clock enters it. VBlank entry captures the completed frame before any
+ * deferred callback delivery. genrecomp_end_frame presents that capture only; it does not read the live viewport or
+ * write VDP status. If another frame completes before delivery, the newest capture replaces it. */
+void genrecomp_set_line_render(int enable);
+void genrecomp_capture_vblank(void);      /* bus: VBlank entry */
+void genrecomp_line_entered(int line);    /* bus: the clock has entered this line */
+
 /*
  * Trigger VBlank processing — VBlank flag, interrupt handling.
  * Call this when your recompiled code reaches the VBlank point.

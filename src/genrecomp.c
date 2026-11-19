@@ -26,6 +26,8 @@ static uint32_t s_bitmap_data[GPGX_BITMAP_WIDTH * GPGX_BITMAP_HEIGHT];
 
 static bool s_initialized = false;
 
+static void presentation_invalidate(void);   /* defined with the presentation snapshot below */
+
 bool genrecomp_init(const char *window_title, int scale) {
     if (s_initialized) return true;
 
@@ -55,6 +57,7 @@ bool genrecomp_init(const char *window_title, int scale) {
 
 bool genrecomp_load_rom(const char *path) {
     if (!s_initialized) return false;
+    presentation_invalidate();   /* a load attempt starts a new epoch, even if it fails */
 
     /* GenPlusGX's load_rom expects a mutable char* */
     char pathbuf[MAXPATHLEN];
@@ -112,7 +115,49 @@ bool genrecomp_begin_frame(void) {
     return true;
 }
 
+/* ---- Opt-in per-line rendering (default off) ----
+ * Line mode draws each active line when the bus clock enters it. VBlank entry copies the completed rows into one
+ * snapshot, padded to the fixed 320x224 upload, before any deferred delivery. The presenter uses only that snapshot. */
+static int s_line_render = 0;
+static int s_snap_valid = 0;
+static uint8_t s_snap_buf[GEN_RENDER_WIDTH * GEN_RENDER_HEIGHT * 4];
+
+void genrecomp_set_line_render(int enable) { s_line_render = enable != 0; }
+
+/* A new presentation epoch (ROM load attempt or shutdown): the captured frame of the previous epoch must not be presented. */
+static void presentation_invalidate(void) { s_snap_valid = 0; }
+
+void genrecomp_line_entered(int line) {
+    if (!s_line_render || !bitmap.data) return;
+    if (line < 0 || line >= bitmap.viewport.h) return;      /* blanking lines are not drawn */
+    int vp_w = bitmap.viewport.w;
+    if (!((reg[1] & 0x44) && vp_w > 0 && vp_w <= 320)) return;
+    uint16_t saved_v = v_counter;
+    v_counter = line;
+    render_line(line);
+    v_counter = saved_v;
+}
+
+void genrecomp_capture_vblank(void) {
+    if (!s_line_render || !bitmap.data) return;
+    int vp_w = bitmap.viewport.w, vp_h = bitmap.viewport.h;
+    if (vp_w <= 0 || vp_h <= 0) return;
+    int copy_w = (vp_w > GEN_RENDER_WIDTH) ? GEN_RENDER_WIDTH : vp_w;
+    int copy_h = (vp_h > GEN_RENDER_HEIGHT) ? GEN_RENDER_HEIGHT : vp_h;
+    uint8_t *fb = bitmap.data + (bitmap.viewport.y * bitmap.pitch) + (bitmap.viewport.x * 4);
+    memset(s_snap_buf, 0, sizeof(s_snap_buf));              /* pad every uncaptured pixel */
+    for (int y = 0; y < copy_h; y++)
+        memcpy(s_snap_buf + y * GEN_RENDER_WIDTH * 4, fb + y * bitmap.pitch, copy_w * 4);
+    s_snap_valid = 1;                                       /* newest complete capture wins */
+}
+
 void genrecomp_end_frame(void) {
+    if (s_line_render) {
+        /* Line mode: present the capture only. No live viewport read or write, no VDP status write. */
+        if (s_snap_valid) platform_present_frame(s_snap_buf);
+        platform_frame_sync();
+        return;
+    }
     /*
      * Run a full frame of VDP rendering.
      *
@@ -201,6 +246,7 @@ const uint8_t *genrecomp_get_framebuffer(void) {
 
 void genrecomp_shutdown(void) {
     if (!s_initialized) return;
+    presentation_invalidate();
 
     platform_shutdown();
     audio_shutdown();

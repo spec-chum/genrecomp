@@ -133,6 +133,9 @@ static void bus_apply_pending_viewport(void) {
  * are mixed (audio_update) and every counter is rebased to the new frame. Runs on EVERY bus clock advance,
  * including those made by guest code inside a callback, so m68k.cycles never runs more than a line ahead of
  * mcycles_vdp and the FM/PSG buffers are flushed once per frame. */
+void genrecomp_capture_vblank(void);   /* genrecomp.c: opt-in line mode */
+void genrecomp_line_entered(int line); /* genrecomp.c: opt-in line mode */
+
 static void bus_account_lines(void) {
     s_in_tick = true;
     while ((m68k.cycles - mcycles_vdp) >= MCYCLES_PER_LINE) {
@@ -150,6 +153,7 @@ static void bus_account_lines(void) {
         else Z80.cycles = mcycles_vdp;
         Z80.irq_state = CLEAR_LINE;
 
+        if (vblank_now) genrecomp_capture_vblank();              /* line mode: capture before any deferred delivery */
         if (vblank_now && s_vblank_cb) s_vblank_deferred = true;  /* delivered by bus_deliver_queued */
 
         if (v_counter >= lines_per_frame) {
@@ -169,6 +173,7 @@ static void bus_account_lines(void) {
             fifo_cycles[0] = fifo_cycles[1] = fifo_cycles[2] = fifo_cycles[3] = 0;
             bus_apply_pending_viewport();   /* new frame: pending display change takes effect (see above) */
         }
+        genrecomp_line_entered(v_counter);                 /* the clock has entered this line */
     }
     s_in_tick = false;
 }
