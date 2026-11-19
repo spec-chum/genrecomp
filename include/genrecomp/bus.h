@@ -49,6 +49,14 @@ void     bus_ram_write16(uint16_t offset, uint16_t val);
 uint32_t bus_ram_read32(uint16_t offset);
 void     bus_ram_write32(uint16_t offset, uint32_t val);
 
+/* Guard emitted at the entry of statically declared RAM code (title config "ram_code"). Compares the
+ * live work-RAM bytes at ram_addr (raw logical address, only A15-A0 select work RAM) with the immutable
+ * ROM source bytes the translation was made from. It reads work RAM directly: no bus clock, no guest
+ * cycles, no VBlank/IRQ delivery. On the first difference it prints the address, expected and live bytes
+ * plus guest context to stderr and exits with EXIT_FAILURE, before the routine has any side effect. */
+void bus_verify_ram_code(const char *name, uint32_t ram_addr, uint32_t rom_source,
+                         const uint8_t *expected, uint32_t length);
+
 /* Get pointer to M68K RAM (64KB) for bulk access */
 uint8_t *bus_get_ram(void);
 

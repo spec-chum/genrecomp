@@ -1540,6 +1540,7 @@ class CodeGenerator:
         self.translator = translator
         self.output_dir = output_dir
         self.cross_func_targets = set()  # addresses used by func_table_call
+        self.ramcode = []                # RamCodeSpan list (opt-in "ram_code" config; see ramcode.py)
         # Do not touch existing output until every instruction translates.
         self.sources = {}
 
@@ -1604,8 +1605,10 @@ class CodeGenerator:
             targets = ', '.join(f'${a:06X}' for a in sorted(unresolved))
             raise GenerationError(f'unregistered ROM targets after function discovery: {targets}')
 
+        ram_entries = self._generate_ramcode(functions)
+
         # Generate registration header, then publish only complete output.
-        self._generate_registration(functions)
+        self._generate_registration(functions, ram_entries)
         os.makedirs(self.output_dir, exist_ok=True)
         for name in os.listdir(self.output_dir):
             if name.startswith('recomp_') and name.endswith('.c') and name not in self.sources:
@@ -1619,6 +1622,23 @@ class CodeGenerator:
 
         print(f"\nGenerated {len(chunks)} source files with {len(functions)} functions")
         print(f"Output directory: {self.output_dir}")
+
+    def _generate_ramcode(self, functions):
+        '''Translate each declared RAM-code span; returns [(entry address, entry name)].'''
+        if not self.ramcode:
+            return []
+        import ramcode
+        options = dict(instrument_timing=self.translator.instrument_timing,
+                       instrument_call_timing=self.translator.instrument_call_timing)
+        starts = {f['start'] for f in functions}
+        names = {f['name'] for f in functions} | set(self.analyzer.labels.values())
+        entries = []
+        for span in self.ramcode:
+            text, span_entries = ramcode.generate_span(span, self.rom, CodeGenerator, M68KTranslator, options,
+                                                       starts, names, GenerationError)
+            self.sources[f'recomp_ramcode_{span.ram:06X}_{span.ram_hi:06X}.c'] = text
+            entries.extend(span_entries)
+        return entries
 
     def _generate_chunk(self, chunk_name, funcs, all_functions=None):
         """Generate one C source file for a chunk of functions."""
@@ -1780,7 +1800,7 @@ class CodeGenerator:
 
         return fixed_lines
 
-    def _generate_registration(self, functions):
+    def _generate_registration(self, functions, ram_entries=()):
         """Generate the header with forward declarations and registration function."""
         lines = []
         lines.append('/* Auto-generated — forward declarations + registration */')
@@ -1805,12 +1825,16 @@ class CodeGenerator:
         # Forward declarations
         for func in functions:
             lines.append(f'void {func["name"]}(void);')
+        for _, name in ram_entries:
+            lines.append(f'void {name}(void);  /* RAM code entry (guarded) */')
         lines.append('')
 
         # Registration function
         lines.append('static inline void recomp_register_all(void) {')
         for func in functions:
             lines.append(f'    func_table_register(0x{func["start"]:06X}, {func["name"]});')
+        for address, name in ram_entries:
+            lines.append(f'    func_table_register(0x{address:06X}, {name});  /* RAM code */')
         lines.append('}')
         lines.append('')
         lines.append('#endif /* RECOMP_FUNCS_H */')
@@ -1841,10 +1865,21 @@ def main():
     rom = GenesisROM(args.rom)
     rom.print_info()
 
+    import ramcode
+    from analyze import ExclusionConflict
+    ram_spans = ramcode.parse_ram_code(cfg, rom.size, GenerationError)
+    ramcode.check_not_seeded(ram_spans, cfg, GenerationError)
+    for span in ram_spans:
+        print(f"RAM code: {span}, {len(span.entries)} declared entr{'y' if len(span.entries) == 1 else 'ies'}")
+
     print("\n--- Phase 1: Analysis ---")
     analyzer = M68KAnalyzer(rom)
     analyzer.load_config(cfg)
-    analyzer.analyze()
+    analyzer.excluded = [(s.source_lo, s.source_hi, s.label) for s in ram_spans]
+    try:
+        analyzer.analyze()
+    except ExclusionConflict as error:
+        raise GenerationError(str(error)) from error
 
     # Phase 1.5: discover additional entry points from cross-function calls
     # that reference addresses not in any discovered function
@@ -1884,6 +1919,7 @@ def main():
     translator.pc_switches = analyzer.pc_switches
     generator = CodeGenerator(rom, analyzer, translator, args.output_dir)
     generator.title = cfg.get('title', rom.title_overseas or 'a Genesis ROM')
+    generator.ramcode = ram_spans
     generator.generate_all()
 
     print("\nDone!")

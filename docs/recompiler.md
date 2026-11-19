@@ -34,6 +34,33 @@ General Chaos in game. Both titles build from it unchanged.
 | `code_ranges` | Where the heuristic scans may look for code (default: all of the ROM). Pigskin's code is all above `$0E0000`; the rest is data, and scanning it invents functions. |
 | `seeds` | Entry points nothing else reveals: targets of computed jumps, pointers kept in data. |
 | `offset_tables` | Dispatch tables: `count` signed entries of `size` bytes at `table`, each an offset from `base` (0 = absolute). Every target becomes an entry point. |
+| `ram_code` | Opt-in, statically declared ROM-to-work-RAM code; see below. |
+
+### RAM-resident code (`ram_code`)
+
+For routines a title copies from ROM into work RAM and runs there (Altered Beast's DMA routines at `$FFF200`):
+
+```json
+"ram_code": [{
+  "source":  ["450E", "456E"],
+  "ram":     "FFF200",
+  "entries": { "FFF200": "ram_dma_registers", "FFF214": "ram_dma_transfer" }
+}]
+```
+
+`source` is the immutable ROM span `[lo, hi)`, `ram` the work-RAM address it executes from, `entries` the explicit
+entry points (RAM address to C name). The span is translated *at its RAM address*, so PC-relative operands and
+branches use the address the CPU executes from. Each entry is emitted as a guard registered at its RAM address: it
+compares the live bytes of the entry's region with the ROM source (`bus_verify_ram_code`, no guest bus cycles) and
+exits with a `RAM code mismatch` diagnostic before the body runs if they differ. The body is the ordinary translation,
+so the raw 32-bit logical PC, call/return and shadow-stack behaviour are unchanged. Generate with the same timing flags
+as the rest of the title.
+
+Deliberately narrow: no automatic discovery, interpreter fallback or self-modifying-code support. Decoding starts at
+the declared entries and never leaves the span; branches inside it are local, and any other static target must be a
+declared entry or an ordinary ROM function. Invalid, misaligned, non-work-RAM or overlapping mappings, seeds inside a
+source span, or certain ROM code (vectors, seeds, what they reach) running into one fail generation. Heuristic scans
+skip the spans. Without a `ram_code` key the output is byte-for-byte unchanged. Tests: `tools/recompiler/test_ramcode.py`.
 
 ## Finding code (`analyze.py`)
 

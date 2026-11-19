@@ -389,6 +389,20 @@ void bus_ram_write8(uint16_t offset, uint8_t val) {
     WRITE_BYTE(work_ram, offset, val);
 }
 
+void bus_verify_ram_code(const char *name, uint32_t ram_addr, uint32_t rom_source,
+                         const uint8_t *expected, uint32_t length) {
+    for (uint32_t i = 0; i < length; i++) {
+        uint8_t live = bus_ram_read8((uint16_t)((ram_addr + i) & 0xFFFF));
+        if (live == expected[i]) continue;
+        fprintf(stderr, "genrecomp: fatal RAM code mismatch: %s at $%06X: expected %02X (ROM source $%06X), "
+                "live %02X\n", name, (ram_addr + i) & 0xFFFFFF, expected[i], rom_source + i, live);
+        fprintf(stderr, "context PC=$%08X SP=$%08X SR=$%04X\n", g_m68k.pc, g_m68k.a[7], m68k_get_sr());
+        func_table_dump_stack(stderr);
+        fflush(stderr);
+        exit(EXIT_FAILURE);
+    }
+}
+
 uint16_t bus_ram_read16(uint16_t offset) {
     return *(uint16 *)(work_ram + offset);
 }

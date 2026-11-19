@@ -22,6 +22,10 @@ import os
 from collections import defaultdict
 from capstone import Cs, CS_ARCH_M68K, CS_MODE_M68K_000
 
+class ExclusionConflict(ValueError):
+    """Certain code (vectors, seeds, what they reach) runs into a declared RAM-code source span."""
+
+
 def decode_control_operand(code, addr):
     """Decode a static BRA/BSR/Bcc/DBcc/JSR/JMP target from the instruction bytes.
 
@@ -201,6 +205,11 @@ class M68KAnalyzer:
         self.labels = {}
         self.jump_tables = {}           # addr -> list of target addrs
         self.pc_switches = {}           # JMP addr -> case targets (see _pc_switch)
+        # ROM source spans of declared RAM code ((lo, hi, label) tuples, hi exclusive). Ordinary
+        # discovery never decodes into them; see tools/recompiler/ramcode.py.
+        self.excluded = []
+        self._strict_exclusion = False  # True while descending from certain code (vectors and seeds)
+        self.excluded_stops = 0         # guessed blocks stopped at a span
 
     # Per-title settings; see load_config(). Seeds are entry points descent
     # can't reach (targets of computed jumps, pointers stored in data).
@@ -246,8 +255,18 @@ class M68KAnalyzer:
             self.labels[addr] = name
         print(f"{len(entry_points)} entry points from vectors and seeds")
 
+        for lo, hi, label in self.excluded:
+            inside = sorted(a for a in entry_points if lo <= a < hi)
+            if inside:
+                raise ExclusionConflict(f'seed or vector ${inside[0]:06X} is inside the ROM source span '
+                                        f'${lo:06X}-${hi:06X} of RAM code {label}')
+
         all_func_entries = set(entry_points)
-        self._descend(entry_points, all_func_entries)
+        self._strict_exclusion = True
+        try:
+            self._descend(entry_points, all_func_entries)
+        finally:
+            self._strict_exclusion = False
 
         sources = [entry_points]
         for scan in (self._scan_jump_tables, self._scan_address_loads, self._scan_prologues):
@@ -321,8 +340,16 @@ class M68KAnalyzer:
             cov.update(range(addr + 1, addr + size))
         return cov
 
+    def _hits_excluded(self, addr, size=2):
+        for lo, hi, label in self.excluded:
+            if addr < hi and addr + size > lo:
+                return lo, hi, label
+        return None
+
     def _plausible(self, t):
         if not (0x200 <= t < self.rom.size) or (t & 1):
+            return False
+        if self._hits_excluded(t):
             return False
         if t in self.instructions:
             return True
@@ -416,7 +443,8 @@ class M68KAnalyzer:
         cov = self._covered()
         i = 0x200
         while i < rom.size - 4:
-            if i not in self.visited and i not in cov and (i & 1) == 0 and self._in_code_range(i):
+            if (i not in self.visited and i not in cov and (i & 1) == 0 and self._in_code_range(i)
+                    and not self._hits_excluded(i)):
                 word = rom.read16(i)
                 if word in (0x4E55, 0x4E56):
                     # LINK A5/A6 — classic function prologue
@@ -463,6 +491,8 @@ class M68KAnalyzer:
             code = bytes(self.rom.data[addr:min(addr+10, self.rom.size)])
             brief = decode_asl_brief(code) or decode_div_brief(code, addr)
             if brief:
+                if self._stop_at_excluded(start_addr, addr, brief[2]):
+                    break
                 self.instructions[addr] = brief
                 addr += brief[2]
                 continue
@@ -472,6 +502,8 @@ class M68KAnalyzer:
                 break
 
             insn = insns[0]
+            if self._stop_at_excluded(start_addr, addr, insn.size):
+                break
             mnemonic = insn.mnemonic.lower()
             base = mnemonic.split('.')[0]
             op_str = insn.op_str
@@ -534,6 +566,19 @@ class M68KAnalyzer:
                 addr += insn.size
 
         return targets
+
+    def _stop_at_excluded(self, block, addr, size):
+        """True if the instruction at addr touches a RAM-code source span. Certain code that does so is
+        a configuration conflict; a guessed block simply stops there."""
+        hit = self._hits_excluded(addr, size)
+        if hit is None:
+            return False
+        lo, hi, label = hit
+        if self._strict_exclusion:
+            raise ExclusionConflict(f'ROM code from ${block:06X} reaches ${addr:06X}, inside the ROM source '
+                                    f'span ${lo:06X}-${hi:06X} of RAM code {label}')
+        self.excluded_stops += 1
+        return True
 
     def _pc_switch(self, addr, op_str):
         """Case targets of a compiled switch: 'jmp T(pc,dN.w)' after
