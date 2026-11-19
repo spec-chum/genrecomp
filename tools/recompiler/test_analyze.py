@@ -75,5 +75,75 @@ def main():
     print('test_analyze: ok')
 
 
+def vector_rom(vectors, code_200=b'\x4e\x75', code_300=b'\x48\x48\x48\x48'):
+    rom = bytearray(0x400)
+    struct.pack_into('>II', rom, 0, 0x00FFFE00, 0x200)
+    rom[0x200:0x200 + len(code_200)] = code_200
+    rom[0x300:0x300 + len(code_300)] = code_300
+    for number, target in vectors.items():
+        struct.pack_into('>I', rom, number * 4, target)
+    f = tempfile.NamedTemporaryFile(delete=False, suffix='.bin')
+    f.write(rom)
+    f.close()
+    return f.name
+
+
+def analyse_vectors(vectors, omit=None, seeds=None, **rom_args):
+    path = vector_rom(vectors, **rom_args)
+    try:
+        a = analyze.M68KAnalyzer(analyze.GenesisROM(path))
+        cfg = {}
+        if omit is not None:
+            cfg['omit_vectors'] = omit
+        if seeds:
+            cfg['seeds'] = seeds
+        a.load_config(cfg)
+        a.analyze()
+        return a
+    finally:
+        os.unlink(path)
+
+
+def test_omit_vectors():
+    omit2 = [{'vector': 2, 'target': '0x300'}]
+    # Default: a vector at padding seeds discovery (the padding is decoded).
+    assert 0x300 in analyse_vectors({2: 0x300}).instructions
+    # Omitted: padding never decoded; raw vector values stay for the runtime; reset still seeds.
+    a = analyse_vectors({2: 0x300}, omit=omit2)
+    assert 0x300 not in a.instructions and 0x300 not in a.functions and 0x200 in a.instructions
+    assert a.rom.vectors['bus_error'] == 0x300 and a.rom.vector_raw[2] == 0x300
+    # Retained vector, explicit seed and a real branch sharing the target are all analysed normally.
+    real = dict(code_300=bytes.fromhex('4e75'))
+    a = analyse_vectors({2: 0x300, 3: 0x300}, omit=omit2, **real)
+    assert 0x300 in a.instructions and a.labels[0x300] == 'vec_address_error', a.labels
+    a = analyse_vectors({2: 0x300}, omit=omit2, seeds={'0x300': 'shared'}, **real)
+    assert 0x300 in a.instructions and a.labels[0x300] == 'shared'
+    a = analyse_vectors({2: 0x300}, omit=omit2, code_200=bytes.fromhex('6000') + struct.pack('>h', 0x300 - 0x202), **real)
+    assert 0x300 in a.instructions, 'real branch to an omitted vector target must still be analysed'
+    # Rejections.
+    for entries, text in (
+        ([{'vector': 2, 'target': '0x302'}], 'raw ROM target is $00000300'),
+        ([{'vector': 2, 'target': '0xFF000300'}], 'expected $FF000300'),
+        ([{'vector': 1, 'target': '0x200'}], 'reset'),
+        ([{'vector': 0, 'target': '0'}], 'not a code-discovery vector'),
+        ([{'vector': 10, 'target': '0'}], 'not a code-discovery vector'),
+        ([{'vector': -1, 'target': '0'}], 'not a code-discovery vector'),
+        ([{'vector': 64, 'target': '0'}], 'not a code-discovery vector'),
+        ([{'vector': True, 'target': '300'}], 'integer'),
+        ([{'vector': 3, 'target': '0'}], 'does not seed discovery'),
+        ([{'vector': 2, 'target': '300'}, {'vector': 2, 'target': '300'}], 'listed twice'),
+        ([{'vector': 2}], 'needs "vector" and "target"'),
+        ('2', 'expected a list'),
+    ):
+        try:
+            analyse_vectors({2: 0x300}, omit=entries)
+        except analyze.VectorOmissionError as error:
+            assert text in str(error), (entries, str(error))
+        else:
+            raise AssertionError(f'accepted invalid omit_vectors {entries!r}')
+    print('test_analyze omit_vectors: ok')
+
+
 if __name__ == '__main__':
     main()
+    test_omit_vectors()

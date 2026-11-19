@@ -1452,7 +1452,99 @@ int main(void) {
         self.assertIn('generation failed: $000200: reset', run.stderr)
         self.assertNotIn('Traceback', run.stderr)
         self.assertFalse(output.exists())
+    # ---- omit_vectors: synthetic ROM, vector 2 and 3 point at $4848 padding / code ----
+    def vector_rom(self, vectors, code=b'', at=0x200, pad_at=0x300):
+        rom = bytearray(0x400)
+        struct.pack_into('>II', rom, 0, 0xFFFE00, 0x200)
+        rom[0x200:0x204] = bytes.fromhex('4e75')       # reset: RTS
+        rom[at:at + len(code)] = code
+        rom[pad_at:pad_at + 4] = bytes.fromhex('48484848')
+        for number, target in vectors.items():
+            struct.pack_into('>I', rom, number * 4, target)
+        path = self.root / f'vec{len(list(self.root.iterdir()))}.bin'
+        path.write_bytes(rom)
+        return path
 
+    def run_cli(self, rom, config):
+        cfg = self.root / f'cfg{len(list(self.root.iterdir()))}.json'
+        cfg.write_text(__import__('json').dumps(config))
+        output = self.root / f'out{len(list(self.root.iterdir()))}'
+        run = subprocess.run([sys.executable, str(Path(__file__).with_name('generate.py')), str(rom),
+                              '-o', str(output), '-c', str(cfg)], capture_output=True, text=True)
+        return run, output
+
+    def test_omitted_vector_at_padding_generates_and_default_is_unchanged(self):
+        rom = self.vector_rom({2: 0x300, 3: 0x300})
+        run, _ = self.run_cli(rom, {})
+        self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
+        self.assertIn('$000300: dc.w', run.stderr)           # default: padding vectors still fail closed
+        run, _ = self.run_cli(rom, {'omit_vectors': [{'vector': 2, 'target': '0x300'}]})
+        self.assertEqual(run.returncode, 1, run.stdout + run.stderr)   # vector 3 still retained -> same address
+        self.assertIn('$000300: dc.w', run.stderr)
+        run, output = self.run_cli(rom, {'omit_vectors': [{'vector': 2, 'target': '00000300'},
+                                                          {'vector': 3, 'target': '300', 'reason': 'padding'}]})
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        text = ''.join(p.read_text() for p in output.glob('*'))
+        self.assertNotIn('000300', text)
+
+    def test_omitted_vector_mismatch_reset_and_invalid_numbers_fail_generation(self):
+        rom = self.vector_rom({2: 0x300})
+        for entry, message in (
+            ({'vector': 2, 'target': '0x302'}, 'raw ROM target is $00000300, config expected $00000302'),
+            ({'vector': 2, 'target': '0x00FF0300'}, 'config expected $00FF0300'),    # raw 32 bits, not just low 24
+            ({'vector': 1, 'target': '0x200'}, 'reset'),
+            ({'vector': 0, 'target': '0xFFFE00'}, 'not a code-discovery vector'),
+            ({'vector': 10, 'target': '0'}, 'not a code-discovery vector'),
+            ({'vector': 256, 'target': '0'}, 'not a code-discovery vector'),
+            ({'vector': True, 'target': '0x300'}, 'integer'),
+            ({'vector': '2', 'target': '0x300'}, 'integer'),
+            ({'vector': 2, 'target': 0x300}, 'hexadecimal string'),
+            ({'vector': 2, 'target': 'zz'}, 'not hexadecimal'),
+            ({'vector': 3, 'target': '0'}, 'does not seed discovery'),                # target 0: never a seed
+            ({'vector': 2}, 'needs "vector" and "target"'),
+            ({'vector': 2, 'target': '0x300', 'extra': 1}, 'needs "vector" and "target"'),
+        ):
+            with self.subTest(entry=entry):
+                run, output = self.run_cli(rom, {'omit_vectors': [entry]})
+                self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
+                self.assertIn('generation failed: omit_vectors:', run.stderr)
+                self.assertIn(message, run.stderr)
+                self.assertNotIn('Traceback', run.stderr)
+                self.assertFalse(output.exists())
+        run, _ = self.run_cli(rom, {'omit_vectors': [{'vector': 2, 'target': '300'}, {'vector': 2, 'target': '300'}]})
+        self.assertIn('listed twice', run.stderr)
+        run, _ = self.run_cli(rom, {'omit_vectors': {'vector': 2}})
+        self.assertIn('expected a list', run.stderr)
+
+    def test_omitted_vector_target_shared_with_real_code_is_still_analysed_and_translated(self):
+        # $300 is real code (RTS). Vector 2 is omitted; a retained vector, an explicit seed or a branch
+        # reachable from reset each reach the same address, which must be analysed and translated normally.
+        bra_300 = bytes.fromhex('6000') + struct.pack('>h', 0x300 - 0x202)
+        for label, vectors, code, seeds in (
+            ('retained vector', {2: 0x300, 3: 0x300}, b'', None),
+            ('explicit seed', {2: 0x300}, b'', {'0x300': 'shared'}),
+            ('real branch', {2: 0x300}, bra_300, None),
+        ):
+            with self.subTest(label):
+                rom = self.vector_rom(vectors, code=code)
+                data = bytearray(rom.read_bytes())
+                data[0x300:0x304] = bytes.fromhex('4e754e71')       # real code at the shared target
+                rom.write_bytes(data)
+                config = {'omit_vectors': [{'vector': 2, 'target': '0x300'}]}   # vector 3 stays enabled
+                if seeds:
+                    config['seeds'] = seeds
+                run, output = self.run_cli(rom, config)
+                self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+                text = ''.join(p.read_text() for p in output.glob('*'))
+                self.assertIn('000300', text, label)
+
+    def test_omitting_a_padding_vector_translates_nothing_at_its_target(self):
+        # The omitted target is neither translated nor given a stand-in handler.
+        rom = self.vector_rom({2: 0x300})
+        run, output = self.run_cli(rom, {'omit_vectors': [{'vector': 2, 'target': '0x300'}]})
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        text = ''.join(p.read_text() for p in output.glob('*'))
+        self.assertNotIn('000300', text)
 
 if __name__ == '__main__':
     unittest.main()

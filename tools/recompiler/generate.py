@@ -1866,7 +1866,7 @@ def main():
     rom.print_info()
 
     import ramcode
-    from analyze import ExclusionConflict
+    from analyze import ExclusionConflict, VectorOmissionError
     ram_spans = ramcode.parse_ram_code(cfg, rom.size, GenerationError)
     ramcode.check_not_seeded(ram_spans, cfg, GenerationError)
     for span in ram_spans:
@@ -1874,7 +1874,10 @@ def main():
 
     print("\n--- Phase 1: Analysis ---")
     analyzer = M68KAnalyzer(rom)
-    analyzer.load_config(cfg)
+    try:
+        analyzer.load_config(cfg)
+    except VectorOmissionError as error:
+        raise GenerationError(str(error)) from error
     analyzer.excluded = [(s.source_lo, s.source_hi, s.label) for s in ram_spans]
     try:
         analyzer.analyze()

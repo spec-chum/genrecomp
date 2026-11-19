@@ -22,6 +22,10 @@ import os
 from collections import defaultdict
 from capstone import Cs, CS_ARCH_M68K, CS_MODE_M68K_000
 
+class VectorOmissionError(ValueError):
+    """Invalid per-title "omit_vectors" declaration."""
+
+
 class ExclusionConflict(ValueError):
     """Certain code (vectors, seeds, what they reach) runs into a declared RAM-code source span."""
 
@@ -95,20 +99,26 @@ class GenesisROM:
         self.rom_end = struct.unpack('>I', self.data[0x1A4:0x1A8])[0]
         self.region = self.data[0x1F0:0x1F3].decode('ascii', errors='replace').strip()
 
+    # Vector number -> name for the vectors that seed code discovery.
+    VECTOR_NAMES = {
+        2: 'bus_error', 3: 'address_error', 4: 'illegal_insn',
+        5: 'div_zero', 6: 'chk', 7: 'trapv',
+        8: 'privilege_violation', 9: 'trace',
+        25: 'irq1', 26: 'irq2', 27: 'irq3',
+        28: 'irq4', 29: 'irq5', 30: 'irq6_vblank', 31: 'irq7',
+        **{32 + n: f'trap{n}' for n in range(16)},
+    }
+
     def _parse_vectors(self):
         self.initial_sp = struct.unpack('>I', self.data[0x00:0x04])[0]
         self.initial_pc = struct.unpack('>I', self.data[0x04:0x08])[0]
         self.vectors = {}
-        vector_names = {
-            2: 'bus_error', 3: 'address_error', 4: 'illegal_insn',
-            5: 'div_zero', 6: 'chk', 7: 'trapv',
-            8: 'privilege_violation', 9: 'trace',
-            25: 'irq1', 26: 'irq2', 27: 'irq3',
-            28: 'irq4', 29: 'irq5', 30: 'irq6_vblank', 31: 'irq7',
-        }
-        vector_names.update({32 + n: f'trap{n}' for n in range(16)})
+        vector_names = self.VECTOR_NAMES
+        self.vector_raw = {}
         for idx, name in vector_names.items():
-            addr = struct.unpack('>I', self.data[idx*4:(idx+1)*4])[0] & 0xFFFFFF
+            raw = struct.unpack('>I', self.data[idx*4:(idx+1)*4])[0]
+            self.vector_raw[idx] = raw
+            addr = raw & 0xFFFFFF
             if addr != 0 and addr < self.size:
                 self.vectors[name] = addr
 
@@ -210,6 +220,7 @@ class M68KAnalyzer:
         self.excluded = []
         self._strict_exclusion = False  # True while descending from certain code (vectors and seeds)
         self.excluded_stops = 0         # guessed blocks stopped at a span
+        self.omitted_vectors = set()    # vector names not used as discovery seeds (see load_config)
 
     # Per-title settings; see load_config(). Seeds are entry points descent
     # can't reach (targets of computed jumps, pointers stored in data).
@@ -229,8 +240,54 @@ class M68KAnalyzer:
                 off = struct.unpack(fmt, self.rom.data[table + size * i: table + size * (i + 1)])[0]
                 tgt = (base + off) & 0xFFFFFF
                 self.EXPLICIT_SEEDS.setdefault(tgt, f'sub_{tgt:06X}')
+        self.omitted_vectors = self.parse_omit_vectors(cfg)
         if 'code_ranges' in cfg:
             self.CODE_RANGES = [(int(lo, 16), int(hi, 16)) for lo, hi in cfg['code_ranges']]
+
+    def parse_omit_vectors(self, cfg):
+        """Validate "omit_vectors" and return the set of vector names to leave out as discovery seeds.
+
+        Each entry is {"vector": N, "target": "HEX"} (optional "reason" is documentation). `target` is the
+        expected raw 32-bit ROM longword at N*4, so a revision mismatch is an error. Only vectors that would
+        otherwise seed discovery (GenesisROM.VECTOR_NAMES, target nonzero and inside the ROM) can be omitted;
+        reset (1) and the initial SP (0) never can. This only drops the seed: the ROM, runtime vector lookup
+        and any other path to the same address are untouched.
+        """
+        declared = cfg.get('omit_vectors')
+        if declared is None:
+            return set()
+        err = VectorOmissionError
+        if not isinstance(declared, list):
+            raise err('omit_vectors: expected a list')
+        names = set()
+        for entry in declared:
+            if not isinstance(entry, dict) or not {'vector', 'target'} <= set(entry) <= {'vector', 'target', 'reason'}:
+                raise err(f'omit_vectors: each entry needs "vector" and "target" (and optionally "reason"): {entry!r}')
+            num = entry['vector']
+            if isinstance(num, bool) or not isinstance(num, int):
+                raise err(f'omit_vectors: vector number must be an integer: {num!r}')
+            if num == 1:
+                raise err('omit_vectors: vector 1 (reset) cannot be omitted')
+            if num not in self.rom.VECTOR_NAMES:
+                raise err(f'omit_vectors: vector {num} is not a code-discovery vector '
+                          f'(valid: {sorted(self.rom.VECTOR_NAMES)})')
+            target = entry['target']
+            if not isinstance(target, str):
+                raise err(f'omit_vectors: vector {num} target must be a hexadecimal string: {target!r}')
+            try:
+                expected = int(target, 16)
+            except ValueError:
+                raise err(f'omit_vectors: vector {num} target is not hexadecimal: {target!r}') from None
+            raw = self.rom.vector_raw[num]
+            if expected != raw:
+                raise err(f'omit_vectors: vector {num} raw ROM target is ${raw:08X}, config expected ${expected:08X}')
+            name = self.rom.VECTOR_NAMES[num]
+            if name not in self.rom.vectors:
+                raise err(f'omit_vectors: vector {num} (${raw:08X}) does not seed discovery, nothing to omit')
+            if name in names:
+                raise err(f'omit_vectors: vector {num} listed twice')
+            names.add(name)
+        return names
 
     def analyze(self):
         """Find code: recursive descent from the vectors and seeds first, then
@@ -246,6 +303,8 @@ class M68KAnalyzer:
         reset_target = self.rom.initial_pc & 0xFFFFFF
         entry_points = {reset_target}
         for name, addr in self.rom.vectors.items():
+            if name in self.omitted_vectors:
+                continue
             entry_points.add(addr)
             self.labels.setdefault(addr, f"vec_{name}")
         self.labels[reset_target] = "entry_point"
