@@ -337,6 +337,159 @@ int main(void) {
                     d_after={0: first_result}, ccr_before=0x1F, ccr_after=0x1F, accesses=accesses))
         self._check_ordered_memory_execution(cases)
 
+    def _check_movem_execution(self, cases):
+        """Run emitted C for MOVEM memory-to-register forms against an ordered read script.
+
+        Each case: raw instruction bytes (hex), d_before/a_before overrides, reads [(bits, address, value)] in
+        order, d_after/a_after overrides. Registers not listed keep their initial value; CCR is checked unchanged.
+        """
+        compiler = shutil.which('gcc') or shutil.which('clang')
+        if compiler is None:
+            self.skipTest('MOVEM execution regression requires GCC or Clang')
+        from capstone import Cs, CS_ARCH_M68K, CS_MODE_M68K_000
+
+        translator = M68KTranslator(None, {})
+        disassembler = Cs(CS_ARCH_M68K, CS_MODE_M68K_000)
+        array = lambda values: '{' + ','.join(f'0x{v:08X}u' for v in values) + '}'
+        rows, events, operations = [], [], []
+        for index, case in enumerate(cases):
+            d = [0x12345678 + n for n in range(8)]
+            a = [0xABCD0000 + n for n in range(8)]
+            for n, value in case.get('d_before', {}).items(): d[n] = value
+            for n, value in case.get('a_before', {}).items(): a[n] = value
+            after_d, after_a = d.copy(), a.copy()
+            for n, value in case.get('d_after', {}).items(): after_d[n] = value
+            for n, value in case.get('a_after', {}).items(): after_a[n] = value
+            first = len(events)
+            for bits, address, value in case['reads']:
+                events.append('{' + f'{bits},0x{address:08X}u,0x{value:08X}u' + '}')
+            ccr = case.get('ccr', 0x1F)
+            rows.append('{' + ','.join((array(d), array(a), array(after_d), array(after_a),
+                                        str(ccr), str(first), str(len(events)))) + '}')
+            instruction = next(disassembler.disasm(bytes.fromhex(case['raw']), 0x200, count=1))
+            self.assertEqual(instruction.size, len(case['raw']) // 2, case['raw'])   # no extra bytes consumed
+            code = '\n'.join(translator.translate_instruction(0x200, instruction.mnemonic,
+                instruction.op_str, bytes(instruction.bytes), 0x200, 0x200 + instruction.size))
+            operations.append(f'case {index}: {{ {code} }} break;')
+        generator = CodeGenerator(None, None, None, str(self.root))
+        generator._generate_registration([])
+        (self.root / 'recomp_funcs.h').write_text(generator.sources['recomp_funcs.h'])
+        source = self.root / 'movem_exec.c'
+        executable = self.root / ('movem_exec.exe' if sys.platform == 'win32' else 'movem_exec')
+        source.write_text('''#include <genrecomp/genrecomp.h>
+#include <stdio.h>
+#include <string.h>
+#include "recomp_funcs.h"
+M68kContext g_m68k;
+static unsigned current, position, end, bad_access;
+#define CHECK(c) do { if (!(c)) { fprintf(stderr, "case=%u read=%u line=%d: %s\\n", current, position, __LINE__, #c); return 1; } } while (0)
+static const struct { unsigned bits; uint32_t address, value; } reads[] = {
+''' + ',\n'.join(events) + '''
+};
+static uint32_t read_memory(unsigned bits, uint32_t address) {
+    if (position >= end) { bad_access = 1; return 0; }
+    unsigned i = position++;
+    if (reads[i].bits != bits || reads[i].address != address) {
+        fprintf(stderr, "case=%u read=%u: bits %u address %08X, expected bits %u address %08X\\n",
+                current, i, bits, address, reads[i].bits, reads[i].address);
+        bad_access = 1;
+    }
+    return reads[i].value;
+}
+#define BUS_READ(bits) uint##bits##_t bus_read##bits(uint32_t a) { return (uint##bits##_t)read_memory(bits, a); }
+#define BUS_WRITE(bits) void bus_write##bits(uint32_t a, uint##bits##_t v) { (void)a; (void)v; bad_access = 1; }
+void bus_insn_begin(uint32_t pc) { (void)pc; }
+void bus_insn_end(uint32_t pc, unsigned extra) { (void)pc; (void)extra; }
+BUS_READ(8) BUS_READ(16) BUS_READ(32) BUS_WRITE(8) BUS_WRITE(16) BUS_WRITE(32)
+static const struct { uint32_t d[8], a[8], after_d[8], after_a[8]; unsigned ccr, first, end; } cases[] = {
+''' + ',\n'.join(rows) + '''
+};
+int main(void) {
+    for (current = 0; current < sizeof(cases)/sizeof(cases[0]); current++) {
+        memset(&g_m68k, 0, sizeof(g_m68k));
+        memcpy(g_m68k.d, cases[current].d, sizeof(g_m68k.d));
+        memcpy(g_m68k.a, cases[current].a, sizeof(g_m68k.a));
+        m68k_set_ccr(cases[current].ccr);
+        position = cases[current].first; end = cases[current].end; bad_access = 0;
+        switch (current) {
+''' + '\n'.join(operations) + '''
+        }
+        CHECK(!bad_access && position == end);
+        CHECK(!memcmp(g_m68k.d, cases[current].after_d, sizeof(g_m68k.d)));
+        CHECK(!memcmp(g_m68k.a, cases[current].after_a, sizeof(g_m68k.a)));
+        CHECK(m68k_get_ccr() == cases[current].ccr);
+    }
+    return 0;
+}
+''', encoding='utf-8')
+        include = Path(__file__).resolve().parents[2] / 'include'
+        build = subprocess.run([compiler, '-std=c17', '-O2', '-I', str(include), str(source),
+                                str(Path(__file__).resolve().parents[2] / 'src/func_table.c'), '-o', str(executable)],
+                               capture_output=True, text=True, timeout=60)
+        self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
+        run = subprocess.run([str(executable)], capture_output=True, text=True, timeout=15)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+
+    def test_movem_word_absolute_and_brief_indexed_loads_execute_correctly(self):
+        cases = []
+        for ccr in (0x00, 0x1F, 0x15):                     # CCR must be left alone
+            # Fire Shark $00404E: MOVEM.W $FF0408.L,D0-D1 (word values sign-extended to 32 bits).
+            cases.append(dict(raw='4cb9000300ff0408', ccr=ccr,
+                reads=[(16, 0xFF0408, 0x8001), (16, 0xFF040A, 0x7FFF)],
+                d_after={0: 0xFFFF8001, 1: 0x00007FFF}))
+        # (xxx).W sign-extends its address.
+        cases.append(dict(raw='4cb80003f000', reads=[(16, 0xFFFFF000, 0x0001), (16, 0xFFFFF002, 0xFFFE)],
+            d_after={0: 1, 1: 0xFFFFFFFE}))
+        # Register order is fixed (D0..D7 then A0..A7 per mask bit), A destinations get the full sign extension.
+        cases.append(dict(raw='4cb9c00100ff0408', reads=[(16, 0xFF0408, 0x1234), (16, 0xFF040A, 0x9ABC),
+            (16, 0xFF040C, 0x0001)], d_after={0: 0x1234}, a_after={6: 0xFFFF9ABC, 7: 1}))
+        # Fire Shark $007EA6: MOVEM.W (A0,D0.W),D0-D1 -- ext word 0000 = D0.W index, displacement 0.
+        # D0 is also the first destination: the address is fixed before D0 is overwritten.
+        cases.append(dict(raw='4cb000030000', a_before={0: 0x2000}, d_before={0: 0x00000004},
+            reads=[(16, 0x2004, 0x8001), (16, 0x2006, 0x0102)],
+            d_after={0: 0xFFFF8001, 1: 0x102}))
+        # Negative word index (upper half ignored), displacement 4, and a .L index.
+        cases.append(dict(raw='4cb000030004', a_before={0: 0x2000}, d_before={0: 0xABCDFFFE},
+            reads=[(16, 0x2002, 0x7FFF), (16, 0x2004, 0xFFFF)], d_after={0: 0x7FFF, 1: 0xFFFFFFFF}))
+        cases.append(dict(raw='4cb000030800', a_before={0: 0x2000}, d_before={0: 0x00010002},
+            reads=[(16, 0x12002, 0x0011), (16, 0x12004, 0x0022)], d_after={0: 0x11, 1: 0x22}))
+        # Index register is the second destination (D1), and an address register index with a displacement.
+        cases.append(dict(raw='4cb000031004', a_before={0: 0x3000}, d_before={1: 0x0010},
+            reads=[(16, 0x3014, 0x00AA), (16, 0x3016, 0x00BB)], d_after={0: 0xAA, 1: 0xBB}))
+        cases.append(dict(raw='4cb100038000', a_before={1: 0x4000, 0: 0x0008},
+            reads=[(16, 0x4008, 0x1111), (16, 0x400A, 0x2222)], d_after={0: 0x1111, 1: 0x2222}))
+        self._check_movem_execution(cases)
+
+    def test_movem_long_loads_use_the_same_effective_address_forms(self):
+        cases = [dict(raw='4cf9000300ff0408', reads=[(32, 0xFF0408, 0x80000001), (32, 0xFF040C, 0x7FFF0002)],
+                      d_after={0: 0x80000001, 1: 0x7FFF0002}),
+                 dict(raw='4cf000030000', a_before={0: 0x2000}, d_before={0: 0x6},
+                      reads=[(32, 0x2006, 0xDEADBEEF), (32, 0x200A, 0x01020304)],
+                      d_after={0: 0xDEADBEEF, 1: 0x01020304})]
+        self._check_movem_execution(cases)
+
+    def test_movem_indexed_spellings_are_equivalent_and_scaling_is_rejected(self):
+        translator = M68KTranslator(None, {})
+        raw = bytes.fromhex('4cb000030000')
+        def emit(operands, mnemonic='movem.w'):
+            return '\n'.join(translator.translate_instruction(0x200, mnemonic, operands, raw, 0x200, 0x206))
+        expected = emit('(a0, d0.w), d0-d1')
+        self.assertIn('_addr = (g_m68k.a[0] + 0 + (int16_t)(uint16_t)g_m68k.d[0])', expected)
+        for spelling in ('(a0,d0.w), d0-d1', '$0(a0, d0.w), d0-d1', '$0(a0,d0.w), d0-d1', '0(a0, d0.w), d0-d1'):
+            with self.subTest(spelling):
+                self.assertEqual(emit(spelling).replace('0x0 ', '0 '), expected)
+        for rejected in ('(a0, d0.w * 8), d0-d1', '$0(a0, d0.l * 2), d0-d1', '$2(a0, d0.w*4), d0-d1'):
+            with self.subTest(rejected):
+                with self.assertRaises(TranslationError) as failure:
+                    emit(rejected)
+                self.assertIn('unsupported MOVEM load address', str(failure.exception))
+        # Stores to these addresses remain unsupported in this pass.
+        for stored in ('d0-d1, $ff0408.l', 'd0-d1, (a0, d0.w)'):
+            with self.subTest(stored):
+                with self.assertRaises(TranslationError) as failure:
+                    emit(stored)
+                self.assertIn('unsupported MOVEM store address', str(failure.exception))
+
     def test_pea_captures_effective_address_before_stack_update(self):
         cases = []
         for raw, registers, value in (

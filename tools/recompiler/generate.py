@@ -889,6 +889,22 @@ class M68KTranslator:
                 stmts.append('}')
                 return ' '.join(stmts)
 
+            # Absolute (xxx).W/.L and 68000 brief-indexed d8(An,Xn.s). The effective address is computed once,
+            # into _addr, before any destination register is written (the index may be in the register list).
+            # Only the unscaled 68000 forms: a "*N" scale is 68020 syntax and is left unsupported.
+            absolute = re.match(r'^(?:\$[0-9A-Fa-f]+(?:\.(?:w|l))?|\(\$[0-9A-Fa-f]+\)\.(?:w|l))$', ea, re.I)
+            indexed = re.match(r'^-?\$?[0-9A-Fa-f]*\(a[0-7],\s*[da][0-7](?:\.(?:w|l))?\)$', ea, re.I)
+            if absolute or indexed:
+                stmts = [f'{{ uint32_t _addr = {self._ea_addr(ea)};']
+                for r in reglist:
+                    reg_c = self._reg(r)
+                    if size == 16:
+                        stmts.append(f'{reg_c} = (uint32_t)(int32_t)(int16_t){read_fn}(_addr); _addr += {byte_size};')
+                    else:
+                        stmts.append(f'{reg_c} = {read_fn}(_addr); _addr += {byte_size};')
+                stmts.append('}')
+                return ' '.join(stmts)
+
             raise ValueError(f'unsupported MOVEM load address: {ea}')
 
     def _gen_clr(self, ops, size):
