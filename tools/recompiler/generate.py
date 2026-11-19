@@ -166,6 +166,13 @@ class M68KTranslator:
           MOVEQ #i8,Dn            4 cycles, 0 beats
           ADDQ.W #i8,Dn          4 cycles, 0 beats
           MOVE.L (An),(An)      20 cycles, 4 beats (two 32-bit accesses)
+          CLR.W (An)+           12 cycles, 1 beat (the emitted write; see the note below)
+          CMPA.L #imm,An        14 cycles, 0 beats (operand comes from the instruction stream)
+        CLR on a memory EA is read-then-write on a real 68000 (the 12 cycles are prefetch, a dummy
+        read and the write). The emitter performs only the write, so the dummy read's 4 cycles are
+        charged as extra time, not as a bus access: totals are right, the access ORDER is not (a read
+        of a side-effecting region would be missed). That is a separate fidelity gap, deliberately
+        not hidden or fixed here.
         DBRA is handled in _gen_dbcc. ADDQ other than word-to-data-register, every
         other DBcc variant, the setup MOVEA.L #imm instructions and RTS are
         deliberately left uninstrumented in this pilot (see
@@ -182,6 +189,11 @@ class M68KTranslator:
                 and re.fullmatch(r'\(a[0-7]\)', ops[0].strip().lower()) \
                 and re.fullmatch(r'\(a[0-7]\)', ops[1].strip().lower()):
             return 20, 4
+        if mnemonic == 'clr.w' and len(ops) == 1 and re.fullmatch(r'\(a[0-7]\)\+', ops[0].strip().lower()):
+            return 12, 1
+        if mnemonic == 'cmpa.l' and len(ops) == 2 and ops[0].strip().startswith('#') \
+                and re.fullmatch(r'a[0-7]', ops[1].strip().lower()):
+            return 14, 0
         return None
 
     def _translate(self, addr, base, mnemonic, op_str, size, raw_bytes):
@@ -1472,11 +1484,14 @@ class M68KTranslator:
     BNE_W_NOT_TAKEN_CYCLES = 12
 
     def _bne_timing(self, cc_macro, raw_bytes):
-        """(taken, not_taken) CPU cycles for BNE.B / BNE.W when --instrument-timing is on, else None.
-        Every other Bcc condition, and the 68020 BNE.L form (displacement byte $FF), stay untimed."""
-        if not self.instrument_timing or cc_macro != 'M68K_CC_NE':
+        """(taken, not_taken) CPU cycles for BNE.B / BNE.W and BCS.B when --instrument-timing is on,
+        else None. Every other Bcc condition, BCS.W, and the 68020 .L form (displacement byte $FF)
+        stay untimed. Bcc timing is condition-independent: 10 taken, 8 (.B) / 12 (.W) not taken."""
+        if not self.instrument_timing or cc_macro not in ('M68K_CC_NE', 'M68K_CC_CS'):
             return None
         displacement = raw_bytes[1] if len(raw_bytes) > 1 else None
+        if cc_macro == 'M68K_CC_CS' and not (displacement not in (None, 0, 0xFF) and len(raw_bytes) == 2):
+            return None
         if displacement == 0 and len(raw_bytes) == 4:      # BNE.W
             return self.BNE_TAKEN_CYCLES, self.BNE_W_NOT_TAKEN_CYCLES
         if displacement not in (None, 0, 0xFF) and len(raw_bytes) == 2:   # BNE.B

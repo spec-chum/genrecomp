@@ -1756,6 +1756,47 @@ int main(void) {
                 self.assertNotIn('bus_insn', translated(mnemonic, '$206', bytes.fromhex(raw), local,
                                                         instrument_timing=True))
 
+    def test_ram_clear_loop_forms_are_timed_only_under_the_pilot_flag(self):
+        """Fire Shark $944 loop (raw words 4258 / B1FC00FF2CCA / 65F6): CLR.W (An)+ 12 cycles with its one
+        write beat inside, CMPA.L #imm,An 14, BCS.B 10 taken / 8 not taken. Default emission is untouched
+        and neighbouring forms (CLR.L, CLR.W (An), CMPA.W, BCS.W, BCC.B) stay unbracketed."""
+        def translated(mnemonic, operands, raw, labels=None, at=0x944, **flags):
+            translator = M68KTranslator(None, labels or {}, **flags)
+            return chr(10).join(translator.translate_instruction(
+                at, mnemonic, operands, raw, 0x944, 0x960))
+
+        clr = bytes.fromhex('4258')
+        cmpa = bytes.fromhex('b1fc00ff2cca')
+        bcs = bytes.fromhex('65f6')
+        for mnemonic, operands, raw in (('clr.w', '(a0)+', clr), ('cmpa.l', '#$ff2cca, a0', cmpa),
+                                        ('bcs.b', '$944', bcs)):
+            with self.subTest(mnemonic=mnemonic, form='default'):
+                self.assertNotIn('bus_insn', translated(mnemonic, operands, raw, {0x944: 'loc_000944'}))
+        timed = translated('clr.w', '(a0)+', clr, instrument_timing=True)
+        self.assertTrue(timed.strip().startswith('bus_insn_begin(func_table_logical_pc(2372)); bus_write16(g_m68k.a[0], 0);'))
+        self.assertIn('g_m68k.a[0] += 2;', timed)
+        self.assertTrue(timed.strip().endswith('bus_insn_end(func_table_logical_pc(2374), 8u);'))   # 12 cycles - 1 beat x 4
+        self.assertEqual(timed.count('bus_write16'), 1)   # one emitted write: the dummy read is a separate, known gap
+        self.assertNotIn('bus_read', timed)
+        timed = translated('cmpa.l', '#$ff2cca, a0', cmpa, instrument_timing=True)
+        self.assertTrue(timed.strip().endswith('bus_insn_end(func_table_logical_pc(2378), 14u);'))
+        self.assertNotIn('bus_read', timed)
+        local = {0x944: 'loc_000944'}
+        # The BCS sits at $94C as in the ROM; its raw displacement $F6 targets $944.
+        code = translated('bcs.b', '$944', bcs, local, at=0x94C, instrument_timing=True)
+        self.assertEqual(code.strip(),
+            'bus_insn_begin(func_table_logical_pc(2380)); if (M68K_CC_CS) { bus_insn_end(func_table_logical_pc(0x00000944u), 10u); '
+            'goto loc_000944; } bus_insn_end(func_table_logical_pc(2382), 8u);')
+        self.assertEqual(translated('bcs.b', '$944', bcs, local, at=0x94C, instrument_call_timing=True).strip(),
+                         'if (M68K_CC_CS) goto loc_000944;')
+        for mnemonic, operands, raw in (('clr.l', '(a0)+', bytes.fromhex('4298')), ('clr.w', '(a0)', bytes.fromhex('4250')),
+                                        ('clr.w', '-(a0)', bytes.fromhex('4260')),
+                                        ('cmpa.w', '#$2cca, a0', bytes.fromhex('b0fc2cca')),
+                                        ('cmpa.l', 'd1, a0', bytes.fromhex('b1c1')),
+                                        ('bcs.w', '$944', bytes.fromhex('6500fff8')), ('bcc.b', '$944', bytes.fromhex('64f6'))):
+            with self.subTest(mnemonic=mnemonic, operands=operands, form='untimed neighbour'):
+                self.assertNotIn('bus_insn', translated(mnemonic, operands, raw, local, instrument_timing=True))
+
     def test_timed_non_local_bne_at_function_end_keeps_its_fall_through(self):
         """A timed non-local BNE ending a function that has no return must still fall through to the next
         function (its emitted line contains an inner func_table_call but is conditional)."""
