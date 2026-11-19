@@ -490,6 +490,185 @@ int main(void) {
                     emit(stored)
                 self.assertIn('unsupported MOVEM store address', str(failure.exception))
 
+    # Read-modify-write execution harness: ordered bus accesses (read AND write), the value written, An sampled at
+    # each access, final registers and CCR. A case may hold several instructions (raw is their concatenated bytes).
+    # accesses: ('r'|'w', bits, address, value, an_reg, an_at); an_reg -1 skips the An sample. For a read the value is
+    # returned to the generated code; for a write it is the value that must be written.
+    def _check_rmw_execution(self, cases):
+        compiler = shutil.which('gcc') or shutil.which('clang')
+        if compiler is None:
+            self.skipTest('RMW execution regression requires GCC or Clang')
+        from capstone import Cs, CS_ARCH_M68K, CS_MODE_M68K_000
+
+        translator = M68KTranslator(None, {})
+        disassembler = Cs(CS_ARCH_M68K, CS_MODE_M68K_000)
+        array = lambda values: '{' + ','.join(f'0x{v:08X}u' for v in values) + '}'
+        rows, events, operations = [], [], []
+        for index, case in enumerate(cases):
+            d = [0x12345678 + n for n in range(8)]
+            a = [0xABCD0000 + n for n in range(8)]
+            for n, value in case.get('d_before', {}).items(): d[n] = value
+            for n, value in case.get('a_before', {}).items(): a[n] = value
+            after_d, after_a = d.copy(), a.copy()
+            for n, value in case.get('d_after', {}).items(): after_d[n] = value
+            for n, value in case.get('a_after', {}).items(): after_a[n] = value
+            first = len(events)
+            for direction, bits, address, value, an_reg, an_at in case['accesses']:
+                events.append('{' + f"'{direction}',{bits},0x{address:08X}u,0x{value:08X}u,{an_reg},0x{an_at:08X}u" + '}')
+            rows.append('{' + ','.join((array(d), array(after_d), array(a), array(after_a), str(case['ccr_before']),
+                                        str(case['ccr_after']), str(first), str(len(events)))) + '}')
+            raw, offset, code = bytes.fromhex(case['raw']), 0, []
+            while offset < len(raw):
+                instruction = next(disassembler.disasm(raw[offset:], 0x200 + offset, count=1))
+                code.extend(translator.translate_instruction(0x200 + offset, instruction.mnemonic, instruction.op_str,
+                                                              bytes(instruction.bytes), 0x200, 0x200 + offset + instruction.size))
+                offset += instruction.size
+            operations.append(f'case {index}: {{ ' + '\n'.join(code) + ' } break;')
+        generator = CodeGenerator(None, None, None, str(self.root))
+        generator._generate_registration([])
+        (self.root / 'recomp_funcs.h').write_text(generator.sources['recomp_funcs.h'])
+        source = self.root / 'rmw_exec.c'
+        executable = self.root / ('rmw_exec.exe' if sys.platform == 'win32' else 'rmw_exec')
+        source.write_text('''#include <genrecomp/genrecomp.h>
+#include <stdio.h>
+#include <string.h>
+#include "recomp_funcs.h"
+M68kContext g_m68k;
+static unsigned current, position, end, bad_access;
+#define CHECK(c) do { if (!(c)) { fprintf(stderr, "case=%u access=%u line=%d: %s\\n", current, position, __LINE__, #c); return 1; } } while (0)
+static const struct { char direction; unsigned bits; uint32_t address, value; int an_reg; uint32_t an_at; } events[] = {
+''' + ',\n'.join(events) + '''
+};
+static uint32_t access_memory(char direction, unsigned bits, uint32_t address, uint32_t value) {
+    if (position >= end) { fprintf(stderr, "case=%u: unexpected extra %c%u at %08X\\n", current, direction, bits, address); bad_access = 1; return 0; }
+    unsigned i = position++;
+    if (events[i].direction != direction || events[i].bits != bits || events[i].address != address) {
+        fprintf(stderr, "case=%u access=%u: got %c%u at %08X, expected %c%u at %08X\\n", current, i, direction, bits, address,
+                events[i].direction, events[i].bits, events[i].address);
+        bad_access = 1;
+    }
+    if (events[i].an_reg >= 0 && g_m68k.a[events[i].an_reg] != events[i].an_at) {
+        fprintf(stderr, "case=%u access=%u: A%d = %08X at the access, expected %08X\\n", current, i, events[i].an_reg,
+                g_m68k.a[events[i].an_reg], events[i].an_at);
+        bad_access = 1;
+    }
+    if (direction == 'w' && (uint32_t)value != events[i].value) {
+        fprintf(stderr, "case=%u access=%u: wrote %X, expected %X\\n", current, i, value, events[i].value);
+        bad_access = 1;
+    }
+    return direction == 'r' ? events[i].value : 0;
+}
+#define BUS(bits) \\
+uint##bits##_t bus_read##bits(uint32_t a) { return (uint##bits##_t)access_memory('r', bits, a, 0); } \\
+void bus_write##bits(uint32_t a, uint##bits##_t v) { (void)access_memory('w', bits, a, v); }
+void bus_insn_begin(uint32_t pc) { (void)pc; }
+void bus_insn_end(uint32_t pc, unsigned extra) { (void)pc; (void)extra; }
+BUS(8) BUS(16) BUS(32)
+static const struct { uint32_t d[8], after_d[8], a[8], after_a[8]; unsigned ccr, after_ccr, first, end; } cases[] = {
+''' + ',\n'.join(rows) + '''
+};
+int main(void) {
+    for (current = 0; current < sizeof(cases)/sizeof(cases[0]); current++) {
+        memset(&g_m68k, 0, sizeof(g_m68k));
+        memcpy(g_m68k.d, cases[current].d, sizeof(g_m68k.d));
+        memcpy(g_m68k.a, cases[current].a, sizeof(g_m68k.a));
+        m68k_set_ccr(cases[current].ccr);
+        position = cases[current].first; end = cases[current].end; bad_access = 0;
+        switch (current) {
+''' + '\n'.join(operations) + '''
+        }
+        CHECK(!bad_access && position == end);
+        CHECK(!memcmp(g_m68k.d, cases[current].after_d, sizeof(g_m68k.d)));
+        CHECK(!memcmp(g_m68k.a, cases[current].after_a, sizeof(g_m68k.a)));
+        if (m68k_get_ccr() != cases[current].after_ccr) {
+            fprintf(stderr, "case=%u: CCR %02X, expected %02X\\n", current, m68k_get_ccr(), cases[current].after_ccr);
+            return 1;
+        }
+    }
+    return 0;
+}
+''', encoding='utf-8')
+        include = Path(__file__).resolve().parents[2] / 'include'
+        build = subprocess.run([compiler, '-std=c17', '-O2', '-I', str(include), str(source),
+                                str(Path(__file__).resolve().parents[2] / 'src/func_table.c'), '-o', str(executable)],
+                               capture_output=True, text=True, timeout=60)
+        self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
+        run = subprocess.run([str(executable)], capture_output=True, text=True, timeout=15)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+
+    # OR.W Dn,(An)+ = 8159 + (n<<9) | An ; ADD.L Dn,(An)+ = D198 | (n<<9) | An (Dn,(An)+ is opcode bit 8 set, mode 3).
+    # GPGX does `ea = EA_AY_PI_16/32()` first, so An already holds address+size at the read and at the write.
+    def test_or_w_dn_postincrement_destination_executes_correctly(self):
+        X, N, Z, V, C = 0x10, 0x08, 0x04, 0x02, 0x01
+        cases = [
+            # result 0x0FFF: N/Z/V/C clear, X preserved; one read then one write at the SAME address; A1 += 2 exactly once
+            dict(raw='8359', a_before={1: 0x1000}, d_before={1: 0xFFFF00F0}, ccr_before=0x1F, ccr_after=X, a_after={1: 0x1002},
+                 accesses=[('r', 16, 0x1000, 0x0F0F, 1, 0x1002), ('w', 16, 0x1000, 0x0FFF, 1, 0x1002)]),
+            # negative result sets N; X, V, C as before-or-cleared (OR clears V and C)
+            dict(raw='8359', a_before={1: 0x1000}, d_before={1: 0x0001}, ccr_before=X | V | C, ccr_after=X | N, a_after={1: 0x1002},
+                 accesses=[('r', 16, 0x1000, 0x8000, 1, 0x1002), ('w', 16, 0x1000, 0x8001, 1, 0x1002)]),
+            # zero result sets Z; only the low word of Dn takes part
+            dict(raw='8359', a_before={1: 0x1000}, d_before={1: 0xABCD0000}, ccr_before=X | N | V | C, ccr_after=X | Z, a_after={1: 0x1002},
+                 accesses=[('r', 16, 0x1000, 0x0000, 1, 0x1002), ('w', 16, 0x1000, 0x0000, 1, 0x1002)]),
+            # consecutive operations through the same A1 (Fire Shark $45DE): the old code reused $1000 every time
+            dict(raw='8359' '8559' '8759', a_before={1: 0x1000}, d_before={1: 0x000F, 2: 0x00F0, 3: 0x0F00}, ccr_before=0x1F, ccr_after=X,
+                 a_after={1: 0x1006},
+                 accesses=[('r', 16, 0x1000, 0x1000, 1, 0x1002), ('w', 16, 0x1000, 0x100F, 1, 0x1002),
+                           ('r', 16, 0x1002, 0x2000, 1, 0x1004), ('w', 16, 0x1002, 0x20F0, 1, 0x1004),
+                           ('r', 16, 0x1004, 0x4000, 1, 0x1006), ('w', 16, 0x1004, 0x4F00, 1, 0x1006)]),
+            # A7 steps by 2 for a word operand
+            dict(raw='835f', a_before={7: 0x3000}, d_before={1: 3}, ccr_before=0, ccr_after=0, a_after={7: 0x3002},
+                 accesses=[('r', 16, 0x3000, 0x000C, 7, 0x3002), ('w', 16, 0x3000, 0x000F, 7, 0x3002)]),
+            # unchanged neighbours: (An) without update, and a source (An)+ (already incremented once by _postinc16)
+            dict(raw='8351', a_before={1: 0x1000}, d_before={1: 0x00F0}, ccr_before=0x1F, ccr_after=X, a_after={1: 0x1000},
+                 accesses=[('r', 16, 0x1000, 0x0F0F, 1, 0x1000), ('w', 16, 0x1000, 0x0FFF, 1, 0x1000)]),
+            dict(raw='8258', a_before={0: 0x1000}, d_before={1: 0x0F00}, ccr_before=0x1F, ccr_after=X, a_after={0: 0x1002},
+                 d_after={1: 0x0FF0}, accesses=[('r', 16, 0x1000, 0x00F0, -1, 0)]),
+        ]
+        self._check_rmw_execution(cases)
+
+    def test_add_l_dn_postincrement_destination_executes_correctly(self):
+        X, N, Z, V, C = 0x10, 0x08, 0x04, 0x02, 0x01
+        cases = [
+            # signed overflow: N and V set, X = C = 0 (ADD updates X)
+            dict(raw='d199', a_before={1: 0x2000}, d_before={0: 0x7FFFFFFF}, ccr_before=X | Z | C, ccr_after=N | V, a_after={1: 0x2004},
+                 accesses=[('r', 32, 0x2000, 0x00000001, 1, 0x2004), ('w', 32, 0x2000, 0x80000000, 1, 0x2004)]),
+            # carry out: Z, C and X set
+            dict(raw='d199', a_before={1: 0x2000}, d_before={0: 0xFFFFFFFF}, ccr_before=N | V, ccr_after=X | Z | C, a_after={1: 0x2004},
+                 accesses=[('r', 32, 0x2000, 0x00000001, 1, 0x2004), ('w', 32, 0x2000, 0x00000000, 1, 0x2004)]),
+            # consecutive operations through the same A1 (Fire Shark $45E6)
+            dict(raw='d199' 'd599', a_before={1: 0x2000}, d_before={0: 1, 2: 2}, ccr_before=0x1F, ccr_after=0, a_after={1: 0x2008},
+                 accesses=[('r', 32, 0x2000, 0x10, 1, 0x2004), ('w', 32, 0x2000, 0x11, 1, 0x2004),
+                           ('r', 32, 0x2004, 0x20, 1, 0x2008), ('w', 32, 0x2004, 0x22, 1, 0x2008)]),
+            # A7 steps by 4 for a long operand
+            dict(raw='d19f', a_before={7: 0x3000}, d_before={0: 5}, ccr_before=0x1F, ccr_after=0, a_after={7: 0x3004},
+                 accesses=[('r', 32, 0x3000, 7, 7, 0x3004), ('w', 32, 0x3000, 12, 7, 0x3004)]),
+            # unchanged neighbours: (An) without update, and ADDQ.L #1,(An)+ which already worked (increments after the read)
+            dict(raw='d191', a_before={1: 0x2000}, d_before={0: 1}, ccr_before=0x1F, ccr_after=0, a_after={1: 0x2000},
+                 accesses=[('r', 32, 0x2000, 0x10, 1, 0x2000), ('w', 32, 0x2000, 0x11, 1, 0x2000)]),
+            dict(raw='5299', a_before={1: 0x2000}, ccr_before=0, ccr_after=X | Z | C, a_after={1: 0x2004},
+                 accesses=[('r', 32, 0x2000, 0xFFFFFFFF, -1, 0), ('w', 32, 0x2000, 0, -1, 0)]),
+        ]
+        self._check_rmw_execution(cases)
+
+    def test_ea_addr_stays_side_effect_free_and_other_postincrement_rmw_forms_are_unchanged(self):
+        translator = M68KTranslator(None, {})
+        # Address-only callers (LEA, PEA, JMP ...) share _ea_addr(): it must not gain the increment.
+        self.assertEqual(translator._ea_addr('(a1)+'), 'g_m68k.a[1]')
+        raw = bytes.fromhex('8359')
+        def emit(mnemonic, operands):
+            return '\n'.join(translator.translate_instruction(0x200, mnemonic, operands, raw, 0x200, 0x202))
+        fixed = emit('or.w', 'd1, (a1)+')
+        self.assertEqual(fixed.count('g_m68k.a[1] += 2'), 1)
+        self.assertIn('_ea = g_m68k.a[1]; g_m68k.a[1] += 2; uint16_t _tmp = bus_read16(_ea);', fixed)
+        self.assertEqual(emit('add.l', 'd0, (a1)+').count('g_m68k.a[1] += 4'), 1)
+        # Only these two exact forms changed: other sizes, ops and sources still use the generic path (no update here).
+        for mnemonic, operands in (('or.b', 'd1, (a1)+'), ('or.l', 'd1, (a1)+'), ('add.w', 'd0, (a1)+'), ('add.b', 'd0, (a1)+'),
+                                   ('and.w', 'd1, (a1)+'), ('sub.l', 'd0, (a1)+'), ('eor.w', 'd1, (a1)+'),
+                                   ('ori.w', '#$1, (a1)+'), ('addi.l', '#$1, (a1)+'), ('or.w', 'd1, -(a1)'), ('or.w', 'd1, (a1)')):
+            with self.subTest(mnemonic=mnemonic, operands=operands):
+                self.assertNotIn('g_m68k.a[1] +=', emit(mnemonic, operands))
+
     def test_pea_captures_effective_address_before_stack_update(self):
         cases = []
         for raw, registers, value in (

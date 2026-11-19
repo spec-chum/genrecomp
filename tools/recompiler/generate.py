@@ -959,6 +959,27 @@ class M68KTranslator:
         m = re.fullmatch(r'\(a([0-7])\)\+', op.strip().lower())
         return int(m.group(1)) if m else None
 
+    def _rmw_postinc_dn(self, op, ops, size, src):
+        """OR.W Dn,(Am)+ and ADD.L Dn,(Am)+ only: C for a read-modify-write with an auto-incremented destination.
+
+        The effective address is captured once and An is advanced by the operand size when it is computed, before
+        the read, exactly as Genesis Plus GX's m68k_op_or_16_re_pi / m68k_op_add_32_re_pi do (`ea = EA_AY_PI_16()`).
+        The read and the write both use the captured address. Every other operand form, size or ALU operation keeps
+        the generic memory-destination path unchanged (see _gen_arith/_gen_logic); _ea_addr() is deliberately not
+        given this side effect because it also serves address-only callers (LEA, PEA, JMP, ...).
+        Returns None when the operands are not exactly that form."""
+        if (op, size) not in (('OR', 16), ('ADD', 32)) or len(ops) != 2:
+            return None
+        if not re.fullmatch(r'd[0-7]', ops[0].strip().lower()):
+            return None
+        register = self._postinc(ops[1])
+        if register is None:
+            return None
+        step = size // 8
+        return (f'{{ uint32_t _ea = g_m68k.a[{register}]; g_m68k.a[{register}] += {step}; '
+                f'uint{size}_t _tmp = bus_read{size}(_ea); '
+                f'M68K_{op}{size}(_tmp, {src}); bus_write{size}(_ea, _tmp); }}')
+
     def _gen_bcd(self, op, ops):
         """ABCD/SBCD Dy,Dx or -(Ay),-(Ax)."""
         if len(ops) != 2:
@@ -1054,6 +1075,9 @@ class M68KTranslator:
         if dst_r:
             return f'M68K_{op}{size}({dst_r}, {src});'
         # Memory destination: read-modify-write
+        special = self._rmw_postinc_dn(op, ops, size, src)
+        if special:
+            return special
         ea_addr = self._ea_addr(ops[1])
         return (f'{{ uint32_t _ea = {ea_addr}; uint{size}_t _tmp = bus_read{size}(_ea); '
                 f'M68K_{op}{size}(_tmp, {src}); bus_write{size}(_ea, _tmp); }}')
@@ -1196,6 +1220,9 @@ class M68KTranslator:
         if dst_r:
             return f'M68K_{op}{size}({dst_r}, {src});'
         # Memory destination
+        special = self._rmw_postinc_dn(op, ops, size, src)
+        if special:
+            return special
         ea_addr = self._ea_addr(ops[1])
         return (f'{{ uint32_t _ea = {ea_addr}; uint{size}_t _tmp = bus_read{size}(_ea); '
                 f'M68K_{op}{size}(_tmp, {src}); bus_write{size}(_ea, _tmp); }}')
