@@ -97,6 +97,36 @@ static void bus_deliver_queued(bool with_irq) {
     }
 }
 
+/* Apply a pending display-mode change at the frame boundary, as system_frame_gen() does at the top of every frame.
+ * The VDP register writes only flag it (bitmap.viewport.changed & 2); the active height, width and Y offset take
+ * effect on the NEXT frame, so this runs where the frame counters are rebased, never mid-frame. The recomp never runs
+ * system_frame_gen(), so without this the viewport stays at the reset default (Mode 4, 192 lines) for the whole run:
+ * genrecomp_end_frame() renders and presents only that many lines and the VBlank line below is wrong.
+ * Rendering (genrecomp_end_frame) and VBlank scheduling (bus_account_lines) both read bitmap.viewport.h, so they
+ * always agree. Same derivation as GPGX (system.c): the height comes from the registers, not from a constant here.
+ * Interlace (reg 12 bits 1-2) is not handled: that stays with the interpreter's frame loop, which is not run. */
+static void bus_apply_pending_viewport(void) {
+    if (!(bitmap.viewport.changed & 2)) return;
+    bitmap.viewport.changed &= ~2;
+    if (reg[1] & 0x04) {                       /* Mode 5 */
+        if (reg[1] & 0x08) {                   /* 240 active lines */
+            bitmap.viewport.h = 240;
+            bitmap.viewport.y = (config.overscan & 1) * 24 * vdp_pal;
+        } else {                               /* 224 active lines */
+            bitmap.viewport.h = 224;
+            bitmap.viewport.y = (config.overscan & 1) * (8 + (24 * vdp_pal));
+        }
+    } else {                                   /* Mode 4: 192 active lines */
+        bitmap.viewport.h = 192;
+        bitmap.viewport.y = (config.overscan & 1) * 24 * (vdp_pal + 1);
+    }
+    bitmap.viewport.w = 256 + ((reg[12] & 0x01) << 6);
+    if (bitmap.viewport.h != bitmap.viewport.oh) {
+        bitmap.viewport.oh = bitmap.viewport.h;
+        bitmap.viewport.changed |= 1;
+    }
+}
+
 /* Advance the scanline clock whenever a full line of cycles has accumulated, mirroring system_frame_gen():
  * the Z80 runs to the end of each line (so its sound driver consumes the 68K's commands and plays), VBlank
  * raises the Z80 interrupt and queues the recomp's VBlank callback, and at the end of the frame the sound chips
@@ -137,6 +167,7 @@ static void bus_account_lines(void) {
             mcycles_vdp = 0;
             dma_endCycles = 0;
             fifo_cycles[0] = fifo_cycles[1] = fifo_cycles[2] = fifo_cycles[3] = 0;
+            bus_apply_pending_viewport();   /* new frame: pending display change takes effect (see above) */
         }
     }
     s_in_tick = false;
