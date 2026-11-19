@@ -1673,6 +1673,46 @@ int main(void) {
                 self.assertNotIn('bus_insn', instrumented)
                 self.assertEqual(instrumented, legacy)
 
+    def test_timing_brackets_add_w_postinc_to_dn_only_and_leaves_neighbours_legacy(self):
+        """--instrument-timing brackets ADD.W (An)+,Dn (8 CPU cycles: the word-read beat is charged at 4, so the
+        end boundary adds 4) and nothing else. Neighbouring ADD forms keep legacy emission byte for byte, and
+        default emission (no flags) never contains a bracket."""
+        def translated(mnemonic, operands, raw, instrumented=None):
+            kwargs = {} if instrumented is None else {'instrument_timing': instrumented}
+            translator = M68KTranslator(None, {}, **kwargs)
+            return '\n'.join(translator.translate_instruction(0x200, mnemonic, operands, raw, 0x200, 0x202))
+
+        # Exact form: begin before the operation, end after it with the next logical PC and 4 extra cycles.
+        timed = translated('add.w', '(a0)+, d0', bytes.fromhex('d058'), True)
+        legacy = translated('add.w', '(a0)+, d0', bytes.fromhex('d058'), False)
+        begin = 'bus_insn_begin(func_table_logical_pc(512)); '
+        end = ' bus_insn_end(func_table_logical_pc(514), 4u);'
+        self.assertIn(begin, timed)
+        self.assertIn(end, timed)
+        self.assertEqual(timed.count('bus_insn_begin'), 1)
+        self.assertEqual(timed.replace(begin, '').replace(end, ''), legacy)
+        self.assertNotIn('bus_insn', legacy)
+
+        # Untimed neighbours: other source EAs, other sizes, other destinations, and ADDA.
+        for mnemonic, operands, raw in (
+            ('add.w', '(a0), d0', bytes.fromhex('d050')),        # (An) source
+            ('add.w', '-(a0), d0', bytes.fromhex('d060')),       # -(An) source
+            ('add.w', 'd1, d0', bytes.fromhex('d041')),          # Dn source
+            ('add.l', '(a0)+, d0', bytes.fromhex('d098')),       # long size
+            ('add.b', '(a0)+, d0', bytes.fromhex('d018')),       # byte size
+            ('add.w', 'd0, (a1)+', bytes.fromhex('d159')),       # memory destination
+            ('adda.w', '(a0)+, a0', bytes.fromhex('d0d8')),      # address register destination
+        ):
+            with self.subTest(mnemonic=mnemonic, operands=operands):
+                instrumented = translated(mnemonic, operands, raw, True)
+                self.assertNotIn('bus_insn', instrumented)
+                self.assertEqual(instrumented, translated(mnemonic, operands, raw, False))
+
+        # Default emission: no timing flags means no brackets, identical to instrument_timing=False.
+        default = translated('add.w', '(a0)+, d0', bytes.fromhex('d058'))
+        self.assertNotIn('bus_insn', default)
+        self.assertEqual(default, legacy)
+
     def test_call_timing_is_a_separate_opt_in_for_jsr_abs_l_bsr_and_rts(self):
         """--instrument-call-timing times only JSR (xxx).L (20), BSR.B/.W (18) and RTS (16), charging
         the cycles left after the two 4-cycle stack beats, and is independent of the pilot flag."""

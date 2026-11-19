@@ -143,16 +143,15 @@ class M68KTranslator:
                 raise ValueError('unsupported instruction or operand form')
         except (ValueError, IndexError) as error:
             raise TranslationError(addr, mnemonic, op_str, raw_bytes, str(error)) from error
-        if self.instrument_timing:
-            # DBRA is bracketed inside _gen_dbcc (its two end boundaries differ);
-            # every other pilot form gets a single straight-line bracket here.
-            if not base_mnem.startswith('db'):
-                form = self._timing_form(mnemonic, op_str, size)
-                if form is not None:
-                    total, beats = form
-                    next_pc = (addr + len(raw_bytes)) & 0xFFFFFFFF
-                    c_code = (f'bus_insn_begin({self._logical_pc(addr)}); {c_code} '
-                              f'bus_insn_end({self._logical_pc(next_pc)}, {total - 4 * beats}u);')
+        # DBRA is bracketed inside _gen_dbcc (its two end boundaries differ);
+        # every other timed form gets a single straight-line bracket here.
+        if not base_mnem.startswith('db'):
+            form = self._timing_form(mnemonic, op_str, size) if self.instrument_timing else None
+            if form is not None:
+                total, beats = form
+                next_pc = (addr + len(raw_bytes)) & 0xFFFFFFFF
+                c_code = (f'bus_insn_begin({self._logical_pc(addr)}); {c_code} '
+                          f'bus_insn_end({self._logical_pc(next_pc)}, {total - 4 * beats}u);')
         lines.append(f"    {c_code}")
 
         return lines
@@ -168,6 +167,7 @@ class M68KTranslator:
           MOVE.L (An),(An)      20 cycles, 4 beats (two 32-bit accesses)
           CLR.W (An)+           12 cycles, 1 beat (the emitted write; see the note below)
           CMPA.L #imm,An        14 cycles, 0 beats (operand comes from the instruction stream)
+          ADD.W (An)+,Dn         8 cycles, 1 beat (the word read; the (An)+ increment is unchanged)
         CLR on a memory EA is read-then-write on a real 68000 (the 12 cycles are prefetch, a dummy
         read and the write). The emitter performs only the write, so the dummy read's 4 cycles are
         charged as extra time, not as a bus access: totals are right, the access ORDER is not (a read
@@ -194,6 +194,12 @@ class M68KTranslator:
         if mnemonic == 'cmpa.l' and len(ops) == 2 and ops[0].strip().startswith('#') \
                 and re.fullmatch(r'a[0-7]', ops[1].strip().lower()):
             return 14, 0
+        # Only the word form with a postincrement source and a data-register destination.
+        # Other ADD sizes and EAs keep legacy emission.
+        if mnemonic == 'add.w' and len(ops) == 2 \
+                and re.fullmatch(r'\(a[0-7]\)\+', ops[0].strip().lower()) \
+                and re.fullmatch(r'd[0-7]', ops[1].strip().lower()):
+            return 8, 1
         return None
 
     def _translate(self, addr, base, mnemonic, op_str, size, raw_bytes):
@@ -1912,7 +1918,7 @@ def main():
                              '--instrument-timing, all other forms keep legacy behaviour')
     parser.add_argument('--instrument-timing', action='store_true',
                         help='emit opt-in bus_insn_begin/end brackets for the narrow pilot '
-                             'instruction forms (MOVEQ, ADDQ.W #i8,Dn, DBRA, BNE.B/.W, MOVE.L (An),(An)); '
+                             'instruction forms (MOVEQ, ADDQ.W #i8,Dn, ADD.W (An)+,Dn, DBRA, BNE.B/.W, MOVE.L (An),(An)); '
                              'all other instructions keep the legacy bus-driven behaviour')
     args = parser.parse_args()
 
