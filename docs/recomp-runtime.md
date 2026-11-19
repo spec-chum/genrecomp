@@ -201,13 +201,24 @@ exactly as the hardware does. Two kinds of code depend on this:
   `unresolved RTS continuation` instead of inventing a plain C return. Such a
   title needs an explicit translated continuation before it can run correctly.
 
+  **Returning to an older frame.** A callee may drop its own return word
+  (`lea 4(a7),a7 ; rts`) so the RTS returns from its caller's frame. Each
+  JSR/BSR frame also records the stack slot its return word was pushed to. An RTS
+  that pops an older frame's slot with that frame's expected return unwinds to that
+  frame, which returns to its caller once; the skipped callers never resume and
+  dispatch depth drops back. A word pushed in a different slot, a rewritten or aliased
+  word in the frame's own slot, and PEA/RTS continuations are not matched and keep
+  the paths above. An unwind that would cross a native barrier (bus clock or interrupt
+  delivery code) or a pending vector-3 frame is refused with a fatal diagnostic even if
+  the address is also a registered entry. A timed RTS drains its boundary first.
+
   An RTS to `$000000` means the return address was overwritten: find the
   writer with `GENRECOMP_WATCH=<address>` (see the recompiler doc).
 
 ## Fail-fast dispatch diagnostics
 
 Missing direct/nested/tail targets, null registrations, a full 4096-entry table,
-unresolved rewritten RTS continuations and the 512-frame call-depth limit print
+unresolved rewritten RTS continuations, refused older-frame unwinds and the 512-frame call-depth limit print
 an error and terminate with `EXIT_FAILURE`. The diagnostic includes the target,
 context PC, SP, SR, D0-D7/A0-A7 and shadow call stack. The context PC is not an
 exact faulting-instruction PC: generated code does not maintain it per instruction.

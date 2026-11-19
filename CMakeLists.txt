@@ -228,6 +228,23 @@ add_dispatch_failure(depth "call depth limit exceeded")
 add_dispatch_failure(rts "unresolved RTS continuation at $DEAD00")
 add_dispatch_failure(rts_zero_expected "unresolved RTS continuation at $DEAD00")
 
+# Older-frame RTS unwind (LEA 4(A7),A7 ; RTS): repeated skips, identical return words, aliases, timed boundary.
+add_executable(genrecomp_test_rts_unwind tests/test_rts_unwind.c src/func_table.c)
+target_include_directories(genrecomp_test_rts_unwind PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+add_test(NAME rts_unwind COMMAND genrecomp_test_rts_unwind)
+function(add_rts_unwind_failure name expected)
+    add_test(NAME rts_unwind_${name} COMMAND ${CMAKE_COMMAND}
+        "-DPROGRAM=$<TARGET_FILE:genrecomp_test_rts_unwind>" "-DCASE=${name}"
+        "-DEXPECTED=${expected}" -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_dispatch_failure.cmake)
+endfunction()
+# A blocked unwind must fail even when the older continuation address is ALSO a registered entry.
+add_rts_unwind_failure(barrier_unregistered "RTS would unwind across a native barrier at $0004C2")
+add_rts_unwind_failure(barrier_registered "RTS would unwind across a native barrier at $0004C2")
+add_rts_unwind_failure(owner_unregistered "RTS would unwind across a pending vector-3 frame at $0004C2")
+add_rts_unwind_failure(owner_registered "RTS would unwind across a pending vector-3 frame at $0004C2")
+# A same-valued word pushed in a different slot is not an older return: no unwind, unresolved as before.
+add_rts_unwind_failure(pea_other_slot_unregistered "unresolved RTS continuation at $0004C2")
+
 # Address-error stage 2: production CPU adapter, dispatcher and vector-3 runtime with
 # a stub raw bus (no hardware backend). Failure scenarios must fail closed.
 add_executable(genrecomp_test_address_error tests/test_address_error.c
