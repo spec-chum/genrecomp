@@ -171,6 +171,11 @@ target_include_directories(genrecomp_test_runtime PRIVATE ${GPGX_DIR} ${GPGX_DIR
 target_compile_definitions(genrecomp_test_runtime PRIVATE USE_32BPP_RENDERING LSB_FIRST HAVE_NO_SPRITE_LIMIT)
 add_test(NAME runtime COMMAND genrecomp_test_runtime)
 
+# SDL gamepad mapping / hot-plug / headless, through SDL's virtual game controller (no hardware, no window).
+add_executable(genrecomp_test_input_gamepad tests/test_input_gamepad.c)
+target_link_libraries(genrecomp_test_input_gamepad PRIVATE genrecomp)
+add_test(NAME input_gamepad COMMAND genrecomp_test_input_gamepad)
+
 # Production bus address selection (low 24 bits) with synthetic handlers.
 add_executable(genrecomp_test_bus_address tests/test_bus_address.c)
 target_link_libraries(genrecomp_test_bus_address PRIVATE genrecomp)
