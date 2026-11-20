@@ -157,6 +157,16 @@ class GenerationTests(unittest.TestCase):
         ]
         self._check_memory_execution(cases)
 
+    def test_binary_rmw_memory_address_updates_execute_correctly(self):
+        self._check_rmw_execution([
+            dict(raw='9158', a_before={0: 0x2000}, a_after={0: 0x2002}, d_before={0: 1},
+                 ccr_before=0x1F, ccr_after=0x04,
+                 accesses=[('r', 16, 0x2000, 1, 0, 0x2000), ('w', 16, 0x2000, 0, 0, 0x2002)]),
+            dict(raw='00270080', a_before={7: 0x2002}, a_after={7: 0x2000},
+                 ccr_before=0x1F, ccr_after=0x18,
+                 accesses=[('r', 8, 0x2000, 1, 7, 0x2000), ('w', 8, 0x2000, 0x81, 7, 0x2000)]),
+        ])
+
     def test_scc_memory_address_updates_execute_correctly(self):
         # This Scc/ST/SF emission path performs no read and one write to the operand
         # address. Check the An update and unchanged CCR (initial 0x1F).
@@ -875,7 +885,7 @@ int main(void) {
         ]
         self._check_rmw_execution(cases)
 
-    def test_ea_addr_stays_side_effect_free_and_other_postincrement_rmw_forms_are_unchanged(self):
+    def test_ea_addr_stays_side_effect_free_and_binary_rmw_updates_once(self):
         translator = M68KTranslator(None, {})
         # Address-only callers (LEA, PEA, JMP ...) share _ea_addr(): it must not gain the increment.
         self.assertEqual(translator._ea_addr('(a1)+'), 'g_m68k.a[1]')
@@ -886,12 +896,18 @@ int main(void) {
         self.assertEqual(fixed.count('g_m68k.a[1] += 2'), 1)
         self.assertIn('_ea = g_m68k.a[1]; g_m68k.a[1] += 2; uint16_t _tmp = bus_read16(_ea);', fixed)
         self.assertEqual(emit('add.l', 'd0, (a1)+').count('g_m68k.a[1] += 4'), 1)
-        # Only these two exact forms changed: other sizes, ops and sources still use the generic path (no update here).
-        for mnemonic, operands in (('or.b', 'd1, (a1)+'), ('or.l', 'd1, (a1)+'), ('add.w', 'd0, (a1)+'), ('add.b', 'd0, (a1)+'),
-                                   ('and.w', 'd1, (a1)+'), ('sub.l', 'd0, (a1)+'), ('eor.w', 'd1, (a1)+'),
-                                   ('ori.w', '#$1, (a1)+'), ('addi.l', '#$1, (a1)+'), ('or.w', 'd1, -(a1)'), ('or.w', 'd1, (a1)')):
+        # Generic postincrement forms read the original EA and then step once before writeback.
+        for mnemonic, operands, bits in (('or.b', 'd1, (a1)+', 8), ('or.l', 'd1, (a1)+', 32),
+                                         ('add.w', 'd0, (a1)+', 16), ('add.b', 'd0, (a1)+', 8),
+                                         ('and.w', 'd1, (a1)+', 16), ('sub.l', 'd0, (a1)+', 32),
+                                         ('eor.w', 'd1, (a1)+', 16), ('ori.w', '#$1, (a1)+', 16),
+                                         ('addi.l', '#$1, (a1)+', 32)):
             with self.subTest(mnemonic=mnemonic, operands=operands):
-                self.assertNotIn('g_m68k.a[1] +=', emit(mnemonic, operands))
+                code = emit(mnemonic, operands)
+                self.assertIn(f'bus_read{bits}(_ea); g_m68k.a[1] += {bits // 8};', code)
+                self.assertEqual(code.count('g_m68k.a[1] +='), 1)
+        self.assertIn('g_m68k.a[1] -= 2; uint32_t _ea = g_m68k.a[1];', emit('or.w', 'd1, -(a1)'))
+        self.assertNotIn('g_m68k.a[1] +=', emit('or.w', 'd1, (a1)'))
 
     def test_pea_captures_effective_address_before_stack_update(self):
         cases = []

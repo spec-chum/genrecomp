@@ -1146,13 +1146,16 @@ class M68KTranslator:
         dst_r = self._reg(ops[1])
         if dst_r:
             return f'M68K_{op}{size}({dst_r}, {src});'
-        # Memory destination: read-modify-write
+        return self._gen_binary_memory_rmw(op, ops, size, src)
+
+    def _gen_binary_memory_rmw(self, op, ops, size, src):
+        # Preserve the established bus-boundary sequencing of the two earlier Fire Shark fixes.
         special = self._rmw_postinc_dn(op, ops, size, src)
         if special:
             return special
-        ea_addr = self._ea_addr(ops[1])
-        return (f'{{ uint32_t _ea = {ea_addr}; uint{size}_t _tmp = bus_read{size}(_ea); '
-                f'M68K_{op}{size}(_tmp, {src}); bus_write{size}(_ea, _tmp); }}')
+        before, ea_addr, after_read = self._rmw_memory_address(ops[1], size)
+        return (f'{{ {before}uint32_t _ea = {ea_addr}; uint{size}_t _tmp = bus_read{size}(_ea);'
+                f'{after_read} M68K_{op}{size}(_tmp, {src}); bus_write{size}(_ea, _tmp); }}')
 
     def _gen_adda(self, ops, size):
         src = self._ea_read(ops[0], size)
@@ -1310,13 +1313,7 @@ class M68KTranslator:
         dst_r = self._reg(ops[1])
         if dst_r:
             return f'M68K_{op}{size}({dst_r}, {src});'
-        # Memory destination
-        special = self._rmw_postinc_dn(op, ops, size, src)
-        if special:
-            return special
-        ea_addr = self._ea_addr(ops[1])
-        return (f'{{ uint32_t _ea = {ea_addr}; uint{size}_t _tmp = bus_read{size}(_ea); '
-                f'M68K_{op}{size}(_tmp, {src}); bus_write{size}(_ea, _tmp); }}')
+        return self._gen_binary_memory_rmw(op, ops, size, src)
 
     def _gen_unary_logic(self, op, ops, size):
         r = self._reg(ops[0])
