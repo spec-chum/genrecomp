@@ -312,7 +312,7 @@ class M68KTranslator:
 
         # ---- Bit operations ----
         if base == 'btst':
-            return self._gen_btst(ops)
+            return self._gen_btst(ops, addr, raw_bytes)
         if base == 'bset':
             return self._gen_bset(ops)
         if base == 'bclr':
@@ -968,13 +968,16 @@ class M68KTranslator:
         """
         if not pc_form:
             return self._ea_addr(ea)
-        base = self._logical_pc(f'0x{addr:X}')
         ext = self._movem_raw_words(raw_bytes, 2)[1]
-        if '(pc,' in ea.lower().replace(' ', ''):
+        return self._pc_ea_after_first_extension(addr, ext, '(pc,' in ea.lower().replace(' ', ''), 'MOVEM')
+
+    def _pc_ea_after_first_extension(self, addr, ext, indexed, instruction):
+        base = self._logical_pc(f'0x{addr:X}')
+        if indexed:
             if (ext >> 8) & 1:
-                raise ValueError('MOVEM PC-relative index: full extension format is not supported')
+                raise ValueError(f'{instruction} PC-relative index: full extension format is not supported')
             if (ext >> 9) & 3:
-                raise ValueError('MOVEM PC-relative index: scaled index is not supported')
+                raise ValueError(f'{instruction} PC-relative index: scaled index is not supported')
             disp8 = ext & 0xFF
             reg = (ext >> 12) & 7
             index = f'g_m68k.a[{reg}]' if (ext >> 15) & 1 else f'g_m68k.d[{reg}]'
@@ -1332,7 +1335,17 @@ class M68KTranslator:
         val = self._ea_read(ops[0], size)
         return f'M68K_TST{size}({val});'
 
-    def _gen_btst(self, ops):
+    def _gen_btst(self, ops, addr, raw_bytes):
+        word = int.from_bytes(raw_bytes[:2], 'big')
+        if word in (0x083A, 0x083B):
+            if len(raw_bytes) != 6:
+                raise ValueError('BTST immediate PC-relative form needs 6 raw bytes')
+            # As with MOVEM, the PC-relative EA word follows a separate extension.
+            # Capstone prints the target relative to the first extension, two bytes early.
+            bit = raw_bytes[3] & 7
+            ext = int.from_bytes(raw_bytes[4:6], 'big')
+            ea = self._pc_ea_after_first_extension(addr, ext, word == 0x083B, 'BTST')
+            return f'M68K_BTST8(bus_read8({ea}), {bit});'
         bit = self._ea_read(ops[0], 32)
         r = self._reg(ops[1])
         if r:

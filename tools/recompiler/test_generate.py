@@ -175,6 +175,14 @@ class GenerationTests(unittest.TestCase):
                  ccr_before=0x10, ccr_after=0x15, accesses=[]),
         ])
 
+    def test_btst_immediate_pc_relative_uses_second_extension(self):
+        self._check_rmw_execution([
+            dict(raw='083a009f0004', ccr_before=0x1F, ccr_after=0x1B,
+                 accesses=[('r', 8, 0x208, 0x80, -1, 0)]),
+            dict(raw='083b009f8004', a_before={0: 0x4000}, ccr_before=0x1B, ccr_after=0x1F,
+                 accesses=[('r', 8, 0x4208, 0x00, -1, 0)]),
+        ])
+
     def test_scc_memory_address_updates_execute_correctly(self):
         # This Scc/ST/SF emission path performs no read and one write to the operand
         # address. Check the An update and unchanged CCR (initial 0x1F).
