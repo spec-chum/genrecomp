@@ -341,6 +341,10 @@ class M68KTranslator:
         if base == 'roxl':
             return self._gen_shift('ROXL', ops, size)
         if base == 'roxr':
+            word = int.from_bytes(raw_bytes, 'big')
+            if len(raw_bytes) == 2 and word & 0xF1F8 == 0xE030:
+                # Capstone 5.0.6 renders ROXR.B Dy,Dx as ROXR.L #8,Dx.
+                return self._gen_shift('ROXR', [f'd{(word >> 9) & 7}', f'd{word & 7}'], 8)
             return self._gen_shift('ROXR', ops, size)
 
         # ---- Branch ----

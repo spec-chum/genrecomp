@@ -167,6 +167,14 @@ class GenerationTests(unittest.TestCase):
                  accesses=[('r', 8, 0x2000, 1, 7, 0x2000), ('w', 8, 0x2000, 0x81, 7, 0x2000)]),
         ])
 
+    def test_roxr_byte_register_count_executes_raw_encoding(self):
+        self._check_rmw_execution([
+            dict(raw='e030', d_before={0: 0x12340001}, d_after={0: 0x12340080},
+                 ccr_before=0x1F, ccr_after=0x19, accesses=[]),
+            dict(raw='e237', d_before={1: 0, 7: 0xABCD0000},
+                 ccr_before=0x10, ccr_after=0x15, accesses=[]),
+        ])
+
     def test_scc_memory_address_updates_execute_correctly(self):
         # This Scc/ST/SF emission path performs no read and one write to the operand
         # address. Check the An update and unchanged CCR (initial 0x1F).
