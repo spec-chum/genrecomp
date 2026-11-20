@@ -83,6 +83,16 @@ Capstone reports sized mnemonics (`bra.b`, `bsr.w`, `lea.l`, `link.w`).
 Compare on `mnemonic.split('.')[0]`; several early bugs were an exact
 comparison against `'bra'` or `'lea'` silently never matching.
 
+The local Windows Capstone 5.0.6 DLL carries a narrow [BTST backport](../tools/recompiler/capstone-5.0.6-btst.patch).
+The stock wheel decodes `013C AB01 4E71` as a six-byte instruction, swallowing the
+`NOP`. Dynamic `BTST Dn,#imm` instead consumes one extension word and uses its low
+byte (`$01` here); `NOP` starts at `PC+4`. See the Motorola M68000 Family
+Programmer's Reference Manual, pp. 4-62–4-63, and Capstone's upstream
+[length fix](https://github.com/capstone-engine/capstone/commit/55d1eef5b25c).
+The local patch uses the byte reader only for this addressing form; other
+5.0.6 decoding is unchanged by the patch. A fresh stock-wheel install does not
+include the backport.
+
 ### Address keys and control-flow operands
 
 Discovered code, labels, vectors, configured seeds and explicit offset-table

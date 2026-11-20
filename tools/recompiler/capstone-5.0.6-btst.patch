@@ -1,0 +1,12 @@
+--- a/arch/M68K/M68KDisassembler.c
++++ b/arch/M68K/M68KDisassembler.c
+@@ -1587,7 +1587,8 @@
+ 
+ static void d68000_btst_r(m68k_info *info)
+ {
+-	build_re_1(info, M68K_INS_BTST, 4);
++	/* Dynamic BTST with an immediate EA reads one extension word, low byte only. */
++	build_re_1(info, M68K_INS_BTST, (info->ir & 0x3f) == 0x3c ? 1 : 4);
+ }
+ 
+ static void d68000_btst_s(m68k_info *info)
