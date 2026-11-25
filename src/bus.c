@@ -90,7 +90,7 @@ static void bus_deliver_queued(bool with_irq) {
         s_delivering = false;
     }
     /* g_m68k_bus_critical: a half-built/popped exception frame; the request stays pending. */
-    if (with_irq && g_m68k_irq_pending > g_m68k.int_mask && bus_can_deliver()) {
+    if (with_irq && recomp_m68k_irq_eligible(g_m68k_irq_pending) && bus_can_deliver()) {
         s_delivering = true;
         int unwind_floor = func_table_barrier_enter();
         recomp_m68k_interrupt(g_m68k_irq_pending);
@@ -248,7 +248,7 @@ static void bus_insn_drain(void) {
         }
     }
     s_boundary_pc = pc;
-    if (g_m68k_irq_pending > g_m68k.int_mask || g_m68k_irq_pending == 7)
+    if (recomp_m68k_irq_eligible(g_m68k_irq_pending))
         recomp_m68k_interrupt(g_m68k_irq_pending);
     s_boundary_pc = pc;
     g_m68k.insn = insn;

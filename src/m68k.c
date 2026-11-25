@@ -89,6 +89,12 @@ void recomp_m68k_exception(uint8_t vector) {
 
 uint8_t g_m68k_irq_pending;  /* highest requested level not yet taken */
 
+/* Shared by every delivery path: levels 1-6 need level > SR mask, level 7 is non-maskable (taken even at
+ * mask 7). Level 0 is no request. A request level is not the physical IPL; the mask comparison is the only gate. */
+bool recomp_m68k_irq_eligible(uint8_t level) {
+    return level != 0 && (level == 7 || level > g_m68k.int_mask);
+}
+
 void recomp_m68k_interrupt(uint8_t level) {
     /* Queue requests during an instruction, while the boundary callback runs, or inside an
      * exception-frame critical section (half-built or half-popped frame). The highest level is kept;
@@ -99,7 +105,7 @@ void recomp_m68k_interrupt(uint8_t level) {
     }
     /* Masked (SR I2-I0 >= level, level 7 excepted): remember it; the bus
      * clock takes it as soon as the mask drops, like the hardware does. */
-    if (level <= g_m68k.int_mask && level != 7) {
+    if (!recomp_m68k_irq_eligible(level)) {
         if (level > g_m68k_irq_pending) g_m68k_irq_pending = level;
         return;
     }

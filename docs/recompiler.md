@@ -287,13 +287,18 @@ and RTE pop through the production bus, and fails if the guard is removed. Limit
 - Queuing keeps one level. Requests 4, 6, 5 made in one critical section leave only 6 pending; the
   lower ones are not replayed afterwards.
 - Delivery after the section waits for the next bus tick or timed-instruction boundary. A path
-  that makes no further bus access leaves the request pending.
-- Level 7 is inconsistent and left as is (pre-existing). `recomp_m68k_interrupt(7)` treats level 7
-  as non-maskable and runs it immediately even at mask 7, and `bus_insn_drain` takes a pending 7
-  at mask 7. The untimed bus clock (`bus_deliver_queued`) only delivers when level > mask, so a
-  queued level 7 at mask 7 stays pending there. `test_address_error_bus` pins both behaviours
-  (`level7-direct`, `level7-queued-clock`); that is a characterisation, not a claim of hardware
-  accuracy.
+  that reaches neither leaves the request pending.
+- Level 7 is non-maskable on every delivery path. All paths (`recomp_m68k_interrupt`, the bus clock
+  `bus_deliver_queued` and the instruction boundary `bus_insn_drain`) share one predicate,
+  `recomp_m68k_irq_eligible()`: levels 1-6 need level > SR mask, level 7 is always eligible, 0 is no
+  request. A deferred level 7 is therefore taken at mask 7 at the next tick or boundary, once;
+  levels 1-6 at mask 7 stay pending. `g_m68k_irq_pending` holds a requested level, which is not the
+  physical IPL pins: this runtime has no IPL line model, and the stored level only keeps the highest
+  request (no replay of lower ones). `test_address_error_bus` covers direct, clock, critical-section
+  deferral, instruction boundary, duplicate prevention and levels 1-6 at mask 7. Not claimed:
+  hardware-accurate IPL edge/level-sensitive behaviour. The legacy `recomp_m68k_exception()`
+  frame path (used by CHK) does not use the frame critical guard and can be interrupted while
+  building or restoring a frame; that legacy path remains outside this fix.
 
 User-mode RTE as the last instruction of a function: the privilege handler may resume at the next
 PC, which `m68k_sync_exception` reports as an inline continuation. The generator now emits a checked

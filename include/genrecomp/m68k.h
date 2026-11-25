@@ -1055,5 +1055,6 @@ bool m68k_sync_exception(uint8_t vector, uint32_t stacked_pc, uint32_t inline_pc
  * level, instead of running the handler against a half-built frame. */
 void recomp_m68k_interrupt(uint8_t level);
 extern uint8_t g_m68k_irq_pending;
+bool recomp_m68k_irq_eligible(uint8_t level); /* 1-6: level > SR mask; 7: always; 0: never */
 
 #endif /* GENRECOMP_M68K_H */

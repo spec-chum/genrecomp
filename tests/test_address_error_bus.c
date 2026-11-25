@@ -290,9 +290,8 @@ static void check_direct_requests(void) {
     m68k_set_sr(0x2500); g_m68k_irq_pending = 6;
     recomp_m68k_interrupt(5); recomp_m68k_interrupt(4);
     CHECK(dir_runs == 0 && g_m68k_irq_pending == 6);
-    /* Level 7 is non-maskable for the direct API but not for the bus clock: a direct level-7 call at
-     * mask 7 runs immediately, while a queued level 7 at mask 7 stays pending at a bus tick
-     * (bus_deliver_queued needs level > mask). Pins the known inconsistency, see docs/recompiler.md. */
+    /* Level 7 is non-maskable on every delivery path (recomp_m68k_irq_eligible): direct call, bus tick and
+     * instruction boundary all take it at mask 7, exactly once, and levels 1-6 stay held at mask 7. */
     scenario = "level7-direct"; sync_world(); dir_setup(); g_m68k.a[7] = 0x00FF7000u;
     m68k_set_sr(0x2700);
     recomp_m68k_interrupt(7);
@@ -300,7 +299,37 @@ static void check_direct_requests(void) {
     scenario = "level7-queued-clock"; sync_world(); dir_setup(); g_m68k.a[7] = 0x00FF7000u;
     m68k_set_sr(0x2700); g_m68k_irq_pending = 7; phase = PHASE_NORMAL;
     (void)bus_read16(0x2000);
+    CHECK(dir_runs == 1 && dir_last_level == 7 && g_m68k_irq_pending == 0);
+    (void)bus_read16(0x2000);                      /* no duplicate on later ticks */
+    CHECK(dir_runs == 1);
+    for (unsigned lv = 1; lv <= 6; lv++) {         /* levels 1-6 at mask 7: held on tick and boundary */
+        scenario = "levels1-6-mask7"; sync_world(); dir_setup(); g_m68k.a[7] = 0x00FF7000u;
+        m68k_set_sr(0x2700); g_m68k_irq_pending = (uint8_t)lv; phase = PHASE_NORMAL;
+        (void)bus_read16(0x2000);
+        bus_insn_begin(0x2000); bus_insn_end(0x2002, 0);
+        CHECK(dir_runs == 0 && g_m68k_irq_pending == lv);
+    }
+    /* Deferred level 7 inside a critical section (mask 7): queued, then delivered once after it. */
+    scenario = "level7-deferred-critical"; sync_world(); dir_setup(); g_m68k.a[7] = 0x00FF7000u;
+    m68k_set_sr(0x2700); phase = PHASE_NORMAL;
+    g_m68k_bus_critical++; recomp_m68k_interrupt(7); g_m68k_bus_critical--;
     CHECK(dir_runs == 0 && g_m68k_irq_pending == 7);
+    (void)bus_read16(0x2000);
+    CHECK(dir_runs == 1 && g_m68k_irq_pending == 0);
+    (void)bus_read16(0x2000);
+    CHECK(dir_runs == 1);
+    /* Instruction boundary: pending 7 at mask 7 is taken at bus_insn_begin; a request made while the
+     * interval is live is queued and taken once at bus_insn_end. */
+    scenario = "level7-insn-boundary"; sync_world(); dir_setup(); g_m68k.a[7] = 0x00FF7000u;
+    m68k_set_sr(0x2700); g_m68k_irq_pending = 7; phase = PHASE_NORMAL;
+    bus_insn_begin(0x2000);
+    CHECK(dir_runs == 1 && g_m68k_irq_pending == 0);
+    recomp_m68k_interrupt(7);                      /* live interval: queued, not run mid-instruction */
+    CHECK(dir_runs == 1 && g_m68k_irq_pending == 7);
+    bus_insn_end(0x2002, 0);
+    CHECK(dir_runs == 2 && g_m68k_irq_pending == 0);
+    bus_insn_begin(0x2002); bus_insn_end(0x2004, 0);
+    CHECK(dir_runs == 2);
 }
 
 int main(void) {
