@@ -46,8 +46,9 @@ static bus_vblank_callback_t s_vblank_cb = NULL;
  * s_delivering: the bus clock is delivering a queued VBlank callback or pending IRQ to the guest. Bus accesses
  * made by that guest code still advance the hardware clock (the accounting loop runs on every access), but the
  * clock will not START another callback or IRQ delivery meanwhile. This guards clock-driven delivery only: an
- * explicit recomp_m68k_interrupt() call made by guest or callback code is not intercepted and keeps its legacy
- * behaviour (an untimed callback delivers IRQ6 itself, as genrecomp_vblank_irq() does). */
+ * explicit recomp_m68k_interrupt() call made by guest or callback code is not intercepted by s_delivering and keeps
+ * its legacy behaviour (an untimed callback delivers IRQ6 itself, as genrecomp_vblank_irq() does). It is queued,
+ * however, inside a g_m68k_bus_critical section (see m68k.c). */
 static bool s_in_tick = false;
 static bool s_delivering = false;
 /* A VBlank crossed that the guest has not seen yet: it could not be delivered at the crossing (vector-3
@@ -88,7 +89,8 @@ static void bus_deliver_queued(bool with_irq) {
         func_table_barrier_leave(unwind_floor);
         s_delivering = false;
     }
-    if (with_irq && g_m68k_irq_pending > g_m68k.int_mask && !g_m68k.insn_live && !s_insn_draining) {
+    /* g_m68k_bus_critical: a half-built/popped exception frame; the request stays pending. */
+    if (with_irq && g_m68k_irq_pending > g_m68k.int_mask && bus_can_deliver()) {
         s_delivering = true;
         int unwind_floor = func_table_barrier_enter();
         recomp_m68k_interrupt(g_m68k_irq_pending);

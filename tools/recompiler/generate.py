@@ -276,7 +276,7 @@ class M68KTranslator:
         if base == 'muls':
             return self._gen_mul('MULS', ops)
         if base == 'divu':
-            return self._gen_div('DIVU', ops)
+            return self._gen_div('DIVU', ops, addr, raw_bytes)
         if base == 'divs':
             return self._gen_div('DIVS', ops, addr, raw_bytes)
 
@@ -290,7 +290,7 @@ class M68KTranslator:
                     return None
                 operator = {'andi': '&', 'ori': '|', 'eori': '^'}[base]
                 statement = f'm68k_set_{dst_lower}(m68k_get_{dst_lower}() {operator} {imm});'
-                return f'{self._privilege_guard(addr)} {statement}' if dst_lower == 'sr' else statement
+                return self._privilege_guard(addr, statement) if dst_lower == 'sr' else statement
         if base in ('and', 'andi'):
             return self._gen_logic('AND', ops, size)
         if base in ('or', 'ori'):
@@ -368,7 +368,7 @@ class M68KTranslator:
             # One seam for every RTE: a vector-3 handler owner pops its frame and resumes the
             # faulting dispatch frame; legacy IRQ/TRAP handler activations fall straight back
             # to `return` (their adapter pops its own frame). Subroutine/outside is fatal.
-            return f'{self._privilege_guard(addr)} {{ m68k_rte(); return; }} /* RTE */'
+            return self._privilege_guard(addr, '{ m68k_rte(); return; }') + ' /* RTE */'
         if mnemonic == 'rtr':
             return '{ uint16_t _sr = bus_read16(g_m68k.a[7]); g_m68k.a[7] += 2; m68k_set_ccr((uint8_t)_sr); func_table_rts(); return; }'
 
@@ -394,9 +394,15 @@ class M68KTranslator:
 
         # ---- TRAP ----
         if base == 'trap':
-            # TRAP #N uses vector 32+N (address (32+N)*4 in vector table)
-            trap_num = self._imm(ops[0])
-            return f'recomp_m68k_exception(32 + {trap_num}); /* TRAP #{trap_num} */'
+            if len(raw_bytes) != 2 or (int.from_bytes(raw_bytes, 'big') & 0xFFF0) != 0x4E40:
+                raise ValueError('invalid TRAP encoding')
+            trap_num = raw_bytes[1] & 15
+            next_pc = self._logical_pc(f'0x{(addr + 2) & 0xFFFFFFFF:08X}u')
+            return f'if (m68k_sync_exception({32 + trap_num}, {next_pc}, {next_pc})) {{ return; }}'
+        if base == 'illegal' and raw_bytes == b'\x4a\xfc':
+            pc = self._logical_pc(f'0x{addr:08X}u')
+            next_pc = self._logical_pc(f'0x{(addr + 2) & 0xFFFFFFFF:08X}u')
+            return f'if (m68k_sync_exception(4, {pc}, {next_pc})) {{ return; }}'
 
         return None  # unhandled
 
@@ -1306,16 +1312,18 @@ class M68KTranslator:
         accessor = 'm68k_read16_program(' if key in self.ADDRESS_ERROR_PROGRAM_EA else 'm68k_read16('
         return meta, accessor + source[len('bus_read16('):]
 
-    def _gen_div(self, op, ops, addr=None, raw_bytes=None):
+    def _gen_div(self, op, ops, addr, raw_bytes):
         r = self._reg(ops[1])
-        if op == 'DIVS' and r:
-            checked = self._checked_divs_source(ops, addr, raw_bytes)
-            if checked:
-                return f'{{ {checked[0]} M68K_{op}({r}, {checked[1]}); }}'
-        src = self._ea_read(ops[0], 16)
-        if r:
-            return f'M68K_{op}({r}, {src});'
-        return None
+        if not r:
+            return None
+        checked = self._checked_divs_source(ops, addr, raw_bytes) if op == 'DIVS' else None
+        meta, src = checked if checked else ('', self._ea_read(ops[0], 16))
+        next_pc = self._logical_pc(f'0x{(addr + len(raw_bytes)) & 0xFFFFFFFF:08X}u')
+        # Fetch the source exactly once, including any An update or checked-access fault.
+        return (f'{{ {meta} uint16_t _divisor = (uint16_t)({src}); '
+                f'if (!_divisor) {{ g_m68k.flag_C = false; '
+                f'if (m68k_sync_exception(5, {next_pc}, {next_pc})) {{ return; }} }} '
+                f'else {{ M68K_{op}({r}, _divisor); }} }}')
 
     def _gen_logic(self, op, ops, size):
         src = self._ea_read(ops[0], size)
@@ -1651,9 +1659,15 @@ class M68KTranslator:
             return self._ea_write(operand, 8, value)
         return f'bus_write8({self._ea_addr(operand)}, {value});'
 
-    @staticmethod
-    def _privilege_guard(addr):
-        return f'if (!g_m68k.flag_S) {{ recomp_m68k_privilege_violation(0x{addr:06X}); }}'
+    def _privilege_guard(self, addr, statement):
+        """Vector 8 in user mode: the frame holds the faulting instruction's logical PC.
+
+        The privileged statement (and its source read) is skipped; an RTE that lands on
+        the next instruction resumes inline after it, any other target is dispatched."""
+        pc = self._logical_pc(f'0x{addr:08X}u')
+        next_pc = self._logical_pc(f'0x{self._ret:08X}u')
+        return (f'if (!g_m68k.flag_S) {{ if (m68k_sync_exception(8, {pc}, {next_pc})) {{ return; }} }} '
+                f'else {{ {statement} }}')
 
     def _gen_move_sr(self, ops, addr):
         if len(ops) != 2:
@@ -1672,7 +1686,7 @@ class M68KTranslator:
         if destination == 'ccr':
             return f'm68k_set_ccr((uint8_t)({src}));'
         if destination == 'sr':
-            return f'{self._privilege_guard(addr)} m68k_set_sr({src});'
+            return self._privilege_guard(addr, f'm68k_set_sr({src});')
         return None
 
     def _gen_move_usp(self, ops, addr):
@@ -1686,7 +1700,7 @@ class M68KTranslator:
         else:
             return None
         # Always a long address-register transfer; CCR is unaffected.
-        return f'{self._privilege_guard(addr)} {statement}'
+        return self._privilege_guard(addr, statement)
 
 # ============================================================
 # Code generator — produces .c and .h files
@@ -1953,6 +1967,14 @@ class CodeGenerator:
             next_name = next_func['name']
             lines.append('    /* Fall through to next function */')
             lines.append(f'    func_table_tail(func_table_logical_pc(0x{next_func["start"]:06X})); /* {next_name} */')
+
+        if last_base == 'rte':
+            # The guarded RTE returns itself in supervisor mode. In user mode the privilege handler may
+            # resume at the next PC, which m68k_sync_exception reports as "continue inline": with no
+            # instruction after the RTE in this function, dispatch there instead of returning to the caller.
+            lines.append('    /* User-mode RTE resumed at the next instruction */')
+            lines.append(f'    func_table_tail_checked(func_table_logical_pc(0x{func["end"]:06X}), '
+                         f'"user-mode RTE continuation has no registered entry");')
 
         lines.append(f'}}')
 

@@ -481,9 +481,31 @@ static void fn_abandon(void) { g_m68k.a[7] += 14; }   /* returns to its caller w
 static void fn_body_fault_loop(void) { handler_entries++; m68k_insn_meta(0x850, 0x4E71); (void)m68k_read16(0x3001); }
 static void fn_rte_via_jsr(void) { func_table_jsr(0x0900, 0x1906); }
 
+/* Synchronous-exception fail-closed stand-ins. */
+static void fn_sync_source32(void) { uint32_t n = func_table_logical_pc(0x1902); (void)m68k_sync_exception(32, n, n); }
+static void fn_sync_no_rte(void) { /* returns to its caller without RTE */ }
+static void fn_sync_rte_unresolved(void) { store(g_m68k.a[7] + 2, 4, 0x1FFE); m68k_rte(); }
+static void fn_sync_rte_odd(void) { store(g_m68k.a[7] + 2, 4, 0x1901); m68k_rte(); }
+static void fn_sync_rte_via_jsr(void) { func_table_jsr(0x0900, 0x0B06); }
+
 static int run_failure_case(const char *name) {
     atexit(report_at_exit);
     reset_world(); enter_mode(false, 0);
+    if (!strncmp(name, "sync_", 5)) {
+        func_table_register(0x1900, fn_sync_source32);
+        func_table_register(0x0900, fn_rte_inner);
+        func_table_register(0x0B00, fn_sync_rte_via_jsr);
+        if (!strcmp(name, "sync_outside")) { (void)m68k_sync_exception(32, 0x1902, 0x1902); return 4; }
+        if (!strcmp(name, "sync_no_rte")) func_table_register(0x0B00, fn_sync_no_rte);
+        else if (!strcmp(name, "sync_rte_unresolved")) func_table_register(0x0B00, fn_sync_rte_unresolved);
+        else if (!strcmp(name, "sync_rte_odd")) func_table_register(0x0B00, fn_sync_rte_odd);
+        else if (!strcmp(name, "sync_odd_ssp")) g_m68k.a[7] = g_m68k.ssp = 0x7001;
+        else if (!strcmp(name, "sync_odd_vector")) store(32 * 4, 4, 0x0B01);
+        else if (!strcmp(name, "sync_unregistered_vector")) store(32 * 4, 4, 0x0C00);
+        else if (strcmp(name, "sync_rte_in_subroutine")) return 3;
+        func_table_call(0x1900);
+        return 4;
+    }
     func_table_register(0x1600, fn_fault_odd_read);
     func_table_register(0x1700, fn_in_barrier);
     func_table_register(0x0900, fn_rte_inner);
@@ -505,6 +527,47 @@ static int run_failure_case(const char *name) {
     return 4; /* a failure case must not return */
 }
 
+static bool sync_redirect;
+
+static void fn_sync_handler(void) {
+    CHECK(g_m68k.flag_S && !g_m68k.flag_T);
+    CHECK(g_m68k.a[7] == 0x6FFAu);
+    CHECK(load(0x6FFA, 2) == 0x8315u);
+    CHECK(load(0x6FFC, 4) == 0xAB001902u);
+    CHECK(g_m68k.usp == 0x3000u);
+    if (sync_redirect) store(0x6FFC, 4, 0xCD001940u);
+    m68k_rte();
+}
+
+static void fn_sync_source(void) {
+    uint32_t next = func_table_logical_pc(0x1902);
+    if (m68k_sync_exception(32, next, next)) return;
+    caller_after++;
+}
+
+static void fn_sync_destination(void) {
+    CHECK(func_table_logical_pc(0x1940) == 0xCD001940u);
+    resume_runs++;
+}
+
+static void check_synchronous_rte(void) {
+    for (unsigned i = 0; i < 2; ++i) {
+        reset_world();
+        enter_mode(true, 0x15);
+        sync_redirect = i != 0;
+        func_table_register(0x1900, fn_sync_source);
+        func_table_register(0x1940, fn_sync_destination);
+        func_table_register(0x0B00, fn_sync_handler);
+        func_table_call(0xAB001900);
+        CHECK(caller_after == (unsigned)!sync_redirect);
+        CHECK(resume_runs == i);
+        CHECK(m68k_get_sr() == 0x8315u);
+        CHECK(g_m68k.a[7] == 0x3000u && g_m68k.ssp == 0x7000u);
+        CHECK(g_m68k.pc == (sync_redirect ? 0xCD001940u : 0xAB001902u));
+        CHECK(g_m68k_bus_critical == 0);
+    }
+}
+
 int main(int argc, char **argv) {
     if (argc == 2) return run_failure_case(argv[1]);
     CHECK(argc == 1);
@@ -518,6 +581,7 @@ int main(int argc, char **argv) {
     check_metadata_survives_irq();
     check_wrapped_aliased_and_switched_stacks();
     check_single_rte_seam();
+    check_synchronous_rte();
     printf("test_address_error: %u checks passed\n", checks);
     return 0;
 }

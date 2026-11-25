@@ -1035,19 +1035,24 @@ static inline uint32_t m68k_asl(uint32_t value, unsigned count, unsigned width) 
 /* Reset CPU to power-on state */
 void recomp_m68k_reset(void);
 
-/* Fail closed on privileged instructions in user mode. Does not return;
- * architectural privilege exception entry/continuation is not implemented. */
+/* Fail-closed fallback only. Generated privileged instructions now enter vector 8
+ * through m68k_sync_exception(); this helper is no longer emitted. */
 void recomp_m68k_privilege_violation(uint32_t address);
 
 /* Handle exceptions (interrupts, traps, etc.) */
 void recomp_m68k_exception(uint8_t vector);
+/* Enter a six-byte synchronous exception. True means the caller must return
+ * to dispatch the guest-edited continuation; false allows inline resumption. */
+bool m68k_sync_exception(uint8_t vector, uint32_t stacked_pc, uint32_t inline_pc);
 
 /* Run an interrupt handler (e.g. the level-6 VBlank vector) from inside
  * the main thread's execution, the way the hardware does: the interrupted
  * code's entire context, SR and flags included, is restored afterwards.
  * Call this from a VBlank callback rather than func_table_call. If SR
  * masks the level it is held pending and taken by the bus clock once the
- * mask drops. */
+ * mask drops. A call made while an exception frame is being built or popped
+ * (g_m68k_bus_critical, see address_error.h) is likewise queued, keeping the highest
+ * level, instead of running the handler against a half-built frame. */
 void recomp_m68k_interrupt(uint8_t level);
 extern uint8_t g_m68k_irq_pending;
 

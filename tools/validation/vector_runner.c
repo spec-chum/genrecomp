@@ -14,6 +14,11 @@ M68kContext g_m68k;
 /* Standalone vectors decode at their supplied logical PC, so there is no
  * translated-entry bias to add. No control transfers run in this harness. */
 uint32_t func_table_logical_pc(uint32_t pc) { return pc; }
+bool m68k_sync_exception(uint8_t vector, uint32_t pc, uint32_t successor) {
+    (void)successor;
+    fprintf(stderr, "unexpected exception vector %u at %08X\n", (unsigned)vector, pc);
+    exit(2);
+}
 typedef struct {
     uint32_t address;
     uint8_t before, after, initialized;

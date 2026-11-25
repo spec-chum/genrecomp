@@ -10,6 +10,7 @@
 #include "genrecomp/m68k.h"
 #include "genrecomp/bus.h"
 #include "genrecomp/func_table.h"
+#include "genrecomp/address_error.h"
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -89,8 +90,10 @@ void recomp_m68k_exception(uint8_t vector) {
 uint8_t g_m68k_irq_pending;  /* highest requested level not yet taken */
 
 void recomp_m68k_interrupt(uint8_t level) {
-    /* Queue requests during an instruction or while the boundary callback runs. */
-    if (g_m68k.insn_live || g_m68k.irq_deferred) {
+    /* Queue requests during an instruction, while the boundary callback runs, or inside an
+     * exception-frame critical section (half-built or half-popped frame). The highest level is kept;
+     * the bus clock or instruction boundary delivers it once the section has ended. */
+    if (g_m68k.insn_live || g_m68k.irq_deferred || g_m68k_bus_critical) {
         if (level > g_m68k_irq_pending) g_m68k_irq_pending = level;
         return;
     }

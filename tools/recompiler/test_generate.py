@@ -16,6 +16,84 @@ from generate import CodeGenerator, GenerationError, M68KTranslator, Translation
 from analyze import GenesisROM, M68KAnalyzer, decode_control_operand, decode_control_target
 
 
+C_SOURCE = r'''#include <genrecomp/genrecomp.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "recomp_funcs.h"
+#define CHECK(c) do { if (!(c)) { fprintf(stderr, "alias=%u case=%u line=%d: %s\n", alias, current, __LINE__, #c); exit(2); } } while (0)
+static unsigned current, alias;
+static uint8_t memory[0x10000];
+static uint32_t map(uint32_t a) { a &= 0xFFFFFF; if (a >= 0xFF0000) a &= 0xFFFF; CHECK(a < sizeof memory); return a; }
+uint8_t bus_read8(uint32_t a) { return memory[map(a)]; }
+uint16_t bus_read16(uint32_t a) { return (uint16_t)(bus_read8(a) << 8 | bus_read8(a + 1)); }
+uint32_t bus_read32(uint32_t a) { return (uint32_t)bus_read16(a) << 16 | bus_read16(a + 2); }
+void bus_write8(uint32_t a, uint8_t v) { memory[map(a)] = v; }
+void bus_write16(uint32_t a, uint16_t v) { bus_write8(a, (uint8_t)(v >> 8)); bus_write8(a + 1, (uint8_t)v); }
+void bus_write32(uint32_t a, uint32_t v) { bus_write16(a, (uint16_t)(v >> 16)); bus_write16(a + 2, (uint16_t)v); }
+void bus_insn_begin(uint32_t pc) { (void)pc; }
+void bus_insn_end(uint32_t pc, unsigned extra) { (void)pc; (void)extra; }
+@FUNCTIONS@
+static const struct { uint32_t entry; int user; uint32_t stacked, redirect, d0, a0, d1; unsigned sr, a7; } cases[] = {
+@ROWS@
+};
+static unsigned handler_runs, redirect_runs;
+static uint32_t redirect_to, seen_pc, seen_a7, seen_usp, seen_ssp, seen_redirect_logical;
+static uint16_t seen_sr;
+static bool seen_s, seen_t;
+static void handler(void) {
+    handler_runs++;
+    seen_s = g_m68k.flag_S; seen_t = g_m68k.flag_T; seen_a7 = g_m68k.a[7];
+    seen_usp = g_m68k.usp; seen_ssp = g_m68k.ssp;
+    seen_sr = bus_read16(g_m68k.a[7]); seen_pc = bus_read32(g_m68k.a[7] + 2);
+    if (redirect_to) bus_write32(g_m68k.a[7] + 2, redirect_to);
+    m68k_rte();
+}
+static void redirect_target(void) {
+    redirect_runs++; seen_redirect_logical = func_table_logical_pc(0x1100); g_m68k.d[3] = 9;
+}
+int main(void) {
+    for (alias = 0; alias < 2; alias++)
+    for (current = 0; current < sizeof cases / sizeof cases[0]; current++) {
+        uint32_t base = alias ? 0xAB000000u : 0;
+        uint32_t redirect = cases[current].redirect;
+        int user = cases[current].user;
+        memset(memory, 0, sizeof memory); memset(&g_m68k, 0, sizeof g_m68k);
+        func_table_init(); m68k_address_error_reset();
+@REGISTER@
+        func_table_register(0x1100, redirect_target); func_table_register(0x0800, handler);
+        bus_write32(4 * 4, 0x800); bus_write32(5 * 4, 0x800); bus_write32(8 * 4, 0x800); bus_write32(32 * 4, 0x800);
+        m68k_set_sr(user ? 0x0015 : 0x2015);
+        g_m68k.usp = 0x3000; g_m68k.ssp = 0x7000; g_m68k.a[7] = user ? 0x3000 : 0x7000;
+        g_m68k.a[0] = 0x3000; g_m68k.d[0] = cases[current].d0;
+        g_m68k.d[1] = 0x12345678u; g_m68k.d[2] = g_m68k.d[3] = 0;
+        handler_runs = redirect_runs = 0;
+        redirect_to = redirect ? base + redirect : 0;
+        CHECK(func_table_call(base + cases[current].entry));
+        /* Entry: supervisor stack bank, T cleared, six-byte frame of original SR + logical PC. */
+        CHECK(handler_runs == 1 && seen_s && !seen_t);
+        CHECK(seen_a7 == 0x7000u - 6u && seen_ssp == seen_a7 && seen_usp == 0x3000u);
+        CHECK(seen_sr == cases[current].sr); /* Divide clears C before the frame is built. */
+        CHECK(seen_pc == base + cases[current].stacked);
+        /* Return: stacked SR restored (so the stack bank swaps back), side effects applied once. */
+        CHECK(m68k_get_sr() == cases[current].sr && g_m68k.a[7] == cases[current].a7);
+        CHECK(g_m68k.ssp == 0x7000u && g_m68k.usp == 0x3000u);
+        CHECK(g_m68k.a[0] == cases[current].a0 && g_m68k.d[1] == cases[current].d1);
+        CHECK(g_m68k_bus_critical == 0);
+        CHECK(g_m68k.pc == base + (redirect ? redirect : cases[current].stacked));
+        if (redirect == 0x1100) {
+            CHECK(redirect_runs == 1 && g_m68k.d[2] == 0 && g_m68k.d[3] == 9);
+            CHECK(seen_redirect_logical == base + 0x1100u);
+        } else {
+            CHECK(redirect_runs == 0 && g_m68k.d[2] == 7 && g_m68k.d[3] == 0);
+        }
+    }
+    printf("sync exceptions ok\n");
+    return 0;
+}
+'''
+
+
 class GenerationTests(unittest.TestCase):
     def setUp(self):
         build = Path(__file__).resolve().parents[2] / 'build'
@@ -1000,7 +1078,8 @@ int main(void) {
                                     0x202: ('rts', '', 2, bytes.fromhex('4e75'))})
         self.generate(generator)
         source = (Path(generator.output_dir) / 'recomp_000200_000202.c').read_text()
-        self.assertIn('recomp_m68k_privilege_violation(0x000200)', source)
+        self.assertIn('m68k_sync_exception(8, func_table_logical_pc(0x00000200u), '
+                      'func_table_logical_pc(0x00000202u))', source)
         self.assertNotIn('func_table_tail(', source)
 
     def _check_status_execution(self, cases):
@@ -1050,7 +1129,11 @@ M68kContext g_m68k;
 static unsigned current, position, end, bad_access;
 static uint32_t fault_address;
 static jmp_buf fault;
-_Noreturn void recomp_m68k_privilege_violation(uint32_t pc) { fault_address = pc; longjmp(fault, 1); }
+uint32_t func_table_logical_pc(uint32_t pc) { return pc; }
+static unsigned fault_vector;
+bool m68k_sync_exception(uint8_t vector, uint32_t pc, uint32_t next) {
+    (void)next; fault_vector = vector; fault_address = pc; longjmp(fault, 1);
+}
 static unsigned rte_seam_calls;
 void m68k_rte(void) { rte_seam_calls++; }  /* stand-in; real seam: tests/test_address_error.c */
 #define CHECK(c) do { if (!(c)) { fprintf(stderr, "status case=%u line=%d: %s\\n", current, __LINE__, #c); return 1; } } while (0)
@@ -1092,9 +1175,10 @@ int main(void) {
         memcpy(g_m68k.a, cases[current].a, sizeof(g_m68k.a));
         g_m68k.usp = cases[current].usp; g_m68k.ssp = cases[current].ssp;
         g_m68k.pc = 0xDEADBEEF; g_m68k.cycles = 42; g_m68k.target_cycles = 100;
-        position = cases[current].first; end = cases[current].end; bad_access = fault_address = 0;
+        position = cases[current].first; end = cases[current].end; bad_access = fault_address = fault_vector = 0;
         if (!setjmp(fault)) execute(current);
         CHECK(fault_address == cases[current].fault_pc);
+        CHECK(fault_vector == (cases[current].fault_pc ? 8u : 0u));
         CHECK(!bad_access && position == end);
         CHECK(!memcmp(g_m68k.d, cases[current].after_d, sizeof(g_m68k.d)));
         CHECK(!memcmp(g_m68k.a, cases[current].after_a, sizeof(g_m68k.a)));
@@ -1770,11 +1854,13 @@ int main(void) {
 
     def test_rte_uses_the_unified_seam_behind_the_privilege_guard(self):
         code = self._translate_raw('4e73', 0x800)
-        self.assertIn('if (!g_m68k.flag_S) { recomp_m68k_privilege_violation(0x000800); }', code)
-        self.assertIn('{ m68k_rte(); return; } /* RTE */', code)
-        self.assertLess(code.index('privilege_violation'), code.index('m68k_rte'))
-        # TRAP/RTS emission (legacy exception path) is untouched.
-        self.assertIn('recomp_m68k_exception(32 + 0x0)', self._translate_raw('4e40', 0x800))
+        self.assertIn('if (!g_m68k.flag_S) { if (m68k_sync_exception(8, func_table_logical_pc(0x00000800u), '
+                      'func_table_logical_pc(0x00000802u))) { return; } } '
+                      'else { { m68k_rte(); return; } } /* RTE */', code)
+        self.assertIn('m68k_sync_exception(32, func_table_logical_pc(0x00000802u), '
+                      'func_table_logical_pc(0x00000802u))', self._translate_raw('4e40', 0x800))
+        self.assertIn('m68k_sync_exception(4, func_table_logical_pc(0x00000800u), '
+                      'func_table_logical_pc(0x00000802u))', self._translate_raw('4afc', 0x800))
         self.assertIn('{ func_table_rts(); return; }', self._translate_raw('4e75', 0x800))
 
     def test_address_error_instruction_forms_execute_through_the_runtime(self):
@@ -1862,6 +1948,80 @@ int main(void) {
                 0x200, mnemonic, '-(a7), -(a7)', bytes.fromhex(raw), 0x200, 0x202))
             self.assertEqual(code.count('g_m68k.a[7] -= 2'), 2)
             self.assertIn(f'M68K_{mnemonic.upper()}(_bcd_destination, _bcd_source)', code)
+
+    def test_divide_by_zero_paths_use_one_source_read_and_logical_next_pc(self):
+        for raw, accessor, macro in (('82d8', '_postinc16(0)', 'M68K_DIVU'),
+                                     ('83d8', 'm68k_read16_postinc(0)', 'M68K_DIVS'),
+                                     ('82f900003000', 'bus_read16(0x00003000u)', 'M68K_DIVU')):
+            with self.subTest(raw=raw):
+                code = self._translate_raw(raw, 0x1000)
+                next_pc = f'func_table_logical_pc(0x{0x1000 + len(raw) // 2:08X}u)'
+                self.assertEqual(code.count(accessor), 1)
+                self.assertLess(code.index(accessor), code.index('if (!_divisor)'))
+                self.assertIn(f'm68k_sync_exception(5, {next_pc}, {next_pc})', code)
+                self.assertIn(f'else {{ {macro}(g_m68k.d[1], _divisor); }}', code)
+
+    def test_synchronous_exceptions_execute_through_the_runtime(self):
+        """Generated divide-by-zero and privilege code against the real exception entry and RTE."""
+        compiler = shutil.which('gcc') or shutil.which('clang')
+        if compiler is None:
+            self.skipTest('Synchronous exception execution requires GCC or Clang')
+        # Each body is the translated instruction followed by `d2 = 7` (inline continuation).
+        bodies = {0x1000: '82d8', 0x1200: '83d8', 0x1300: '46c0', 0x1400: '4e73', 0x1500: '4e60',
+                  0x1600: '4e40', 0x1700: '4afc'}
+        functions = [f'static void f{address:04X}(void) {{\n{self._translate_raw(raw, address)}\n'
+                     f'    g_m68k.d[2] = 7;\n}}' for address, raw in bodies.items()]
+        # A user-mode RTE that is the LAST instruction of a generated function: the handler resumes
+        # at the next PC, which must be dispatched, not silently returned to the caller. The body
+        # comes from the real generator, followed by a separate function at the next PC.
+        generated = self.generator({0x1800: ('rte', '', 2, bytes.fromhex('4e73'))})
+        self.generate(generated)
+        text = next((self.root / 'output').glob('recomp_001800_*.c')).read_text()
+        functions.append('static ' + text[text.index('void sub_001800'):].replace('sub_001800', 'f1800'))
+        functions.append('static void f1802(void) { g_m68k.d[2] = 7; }')
+        bodies = {**bodies, 0x1800: None, 0x1802: None}
+        register = '\n'.join(f'        func_table_register(0x{a:X}, f{a:04X});' for a in bodies)
+        # entry, user, stacked PC, handler-written continuation (0 = unchanged), d0, then expected
+        # a0, d1, final SR and final A7. Divide stacks the next PC; privilege stacks the instruction.
+        cases = [
+            (0x1000, 1, 0x1002, 0,      0,      0x3002, 0x12345678, 0x0014, 0x3000),
+            (0x1000, 0, 0x1002, 0,      0,      0x3002, 0x12345678, 0x2014, 0x7000),
+            (0x1000, 1, 0x1002, 0x1100, 0,      0x3002, 0x12345678, 0x0014, 0x3000),
+            (0x1200, 1, 0x1202, 0,      0,      0x3002, 0x12345678, 0x0014, 0x3000),
+            (0x1200, 0, 0x1202, 0x1100, 0,      0x3002, 0x12345678, 0x2014, 0x7000),
+            (0x1300, 1, 0x1300, 0x1302, 0x2700, 0x3000, 0x12345678, 0x0015, 0x3000),
+            (0x1300, 1, 0x1300, 0x1100, 0x2700, 0x3000, 0x12345678, 0x0015, 0x3000),
+            (0x1400, 1, 0x1400, 0x1402, 0,      0x3000, 0x12345678, 0x0015, 0x3000),
+            (0x1400, 1, 0x1400, 0x1100, 0,      0x3000, 0x12345678, 0x0015, 0x3000),
+            (0x1500, 1, 0x1500, 0x1502, 0,      0x3000, 0x12345678, 0x0015, 0x3000),
+            # TRAP #0 (vector 32) stacks the next instruction; ILLEGAL (vector 4) stacks its own
+            # address, so resuming it inline would loop: its handler always redirects.
+            (0x1600, 1, 0x1602, 0,      0,      0x3000, 0x12345678, 0x0015, 0x3000),
+            (0x1600, 0, 0x1602, 0,      0,      0x3000, 0x12345678, 0x2015, 0x7000),
+            (0x1600, 1, 0x1602, 0x1100, 0,      0x3000, 0x12345678, 0x0015, 0x3000),
+            (0x1700, 1, 0x1700, 0x1100, 0,      0x3000, 0x12345678, 0x0015, 0x3000),
+            (0x1700, 0, 0x1700, 0x1100, 0,      0x3000, 0x12345678, 0x2015, 0x7000),
+            # RTE last in its function; the handler resumes at the next PC (a separate function).
+            (0x1800, 1, 0x1800, 0x1802, 0,      0x3000, 0x12345678, 0x0015, 0x3000),
+        ]
+        rows = ',\n'.join('{' + ','.join(f'0x{value:X}u' for value in (
+            entry, user, stacked, redirect, d0, a0, d1, sr, a7)) + '}'
+            for entry, user, stacked, redirect, d0, a0, d1, sr, a7 in cases)
+        generator = CodeGenerator(None, None, None, str(self.root))
+        generator._generate_registration([])  # Emits the _postinc helpers the bodies use.
+        (self.root / 'recomp_funcs.h').write_text(generator.sources['recomp_funcs.h'])
+        source = self.root / 'sync_exceptions.c'
+        exe = self.root / ('sync_exceptions.exe' if sys.platform == 'win32' else 'sync_exceptions')
+        source.write_text(C_SOURCE.replace('@FUNCTIONS@', '\n'.join(functions))
+                          .replace('@ROWS@', rows).replace('@REGISTER@', register), encoding='utf-8')
+        repo = Path(__file__).resolve().parents[2]
+        build = subprocess.run([compiler, '-std=c17', '-O1', '-I', str(repo / 'include'), str(source),
+                                str(repo / 'src/m68k.c'), str(repo / 'src/func_table.c'),
+                                str(repo / 'src/address_error.c'), '-o', str(exe)],
+                               capture_output=True, text=True, timeout=120)
+        self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
+        run = subprocess.run([str(exe)], capture_output=True, text=True, timeout=15)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
 
     def test_division_brief_extensions_preserve_next_instruction(self):
         for raw, mnemonic, operands in (

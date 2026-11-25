@@ -209,3 +209,94 @@ registered entry); a `func_table_call`-entered activation that owns nothing (the
 adapters' handler activations) behaves exactly like the old `return;`; a JSR/BSR subroutine or
 code outside dispatch is fatal. See `include/genrecomp/address_error.h` for frame layout and
 lifecycle. Not claimed: frame-write bus order or SSW details beyond the local evidence.
+
+## Synchronous exceptions: supported set and limits
+
+Supported (emitted through `m68k_sync_exception(vector, stacked_pc, inline_pc)` in
+`src/address_error.c`, which builds a six-byte frame and dispatches the handler in a fresh frame):
+
+| Source | Vector | Stacked PC | Notes |
+|---|---|---|---|
+| `TRAP #n` | 32 + n | next instruction | |
+| `ILLEGAL` (`$4AFC` only) | 4 | the `ILLEGAL` instruction itself | resuming it inline would loop, so a handler must redirect |
+| `DIVU.W` / `DIVS.W` by zero | 5 | next instruction | source read once; C cleared (see below) |
+| privileged op in user mode (`MOVE <ea>,SR`, `ANDI/ORI/EORI #,SR`, `MOVE USP`, `RTE`) | 8 | the privileged instruction | the instruction is skipped |
+
+Contract: on entry the CPU is in supervisor mode with T cleared, the old SR and the stacked PC are
+pushed on the supervisor stack, and the handler must end with `RTE` (`m68k_rte()`). If the popped PC
+equals `inline_pc` the generated function carries on inline; any other PC is dispatched as a tail
+jump and must be a registered entry. Logical-PC alias bits (for example `$AB00xxxx`) are carried
+through the stacked PC and the redirect.
+
+Fail-closed (stderr diagnostic, exit 1; covered by the `sync_exception_*` CTest cases): no dispatch
+activation or an unwind barrier, odd SSP, odd or unregistered handler vector, a handler that returns
+without `RTE`, an odd or unregistered `RTE` continuation, and `RTE` inside a JSR/BSR subroutine
+activation. Nested exceptions, a handler that JSRs into code that traps, a tail-jumping handler, a
+TRAP inside an IRQ handler activation, an address error inside a sync handler, a sync exception
+inside a vector-3 handler and a handler that edits the stacked SR were probed with the runtime and
+behaved correctly (probes in the Scratch investigation, not all promoted to tests).
+
+Not supported:
+
+- `CHK`: emitted with the pre-existing legacy path (`recomp_m68k_exception(6)`), which stacks
+  `g_m68k.pc`. Generated code does not maintain that field, so the stacked PC is not the guest PC,
+  and the function always resumes inline after the handler regardless of the popped PC. Do not rely
+  on a taken CHK trap. Left as is on purpose (out of this milestone).
+- `TRAPV`, `RESET`, `STOP`: rejected at generation ("unsupported instruction or operand form").
+- Line A (`$Axxx`) and undecodable opcodes: Capstone does not decode them, so analysis stops the
+  function there. Generation normally then fails with a non-adjacent fall-through error. That exact
+  outcome is not covered by a test; do not treat it as a supported exception path.
+- Line F (`$Fxxx`): rejected at generation (decoded as `dc.w`).
+- Trace (T bit): the flag is cleared on entry and preserved in the stacked SR, but no trace
+  exception is ever raised.
+- Address errors outside the narrow matrix above, bus errors, and `DIVU` odd effective addresses:
+  `DIVU` still reads its source unchecked (only `DIVS` has a checked path), so an odd `DIVU` EA is
+  not an address error. Pre-existing.
+- Exception entry/exit cycle costs and IRQ timing relative to the instruction stream are not
+  modelled. The only IRQ rule covered here is the critical-section deferral described below.
+
+Divide-by-zero flags: the 68000 manual defines C as cleared and N, Z and V as undefined (X is
+unaffected). The generated code clears C and leaves N, Z and V as they were before the divide.
+That is one arbitrary choice for the undefined flags, not a validated hardware behaviour, and no
+reference comparison backs it: the repo has no divide-by-zero cases in its reference corpora (see
+`docs/cpu-validation.md`). The runtime test pins stacked SR `$0014` from `$0015`, which only
+documents this implementation. Guest handlers must not depend on N, Z or V after a divide trap.
+
+An independent source review compared stacked-PC conventions with BlastEm and Exodus. The
+comparison is source-level evidence, not a hardware test.
+
+IRQ delivery and exception frames: the bus clock (`bus_deliver_queued` in `src/bus.c`) does not
+start a pending, unmasked IRQ while `g_m68k_bus_critical` is non-zero, the same rule the VBlank
+callback and `bus_insn_drain` already follow. This covers the stack/vector traffic of synchronous
+exception entry and RTE (`m68k_sync_exception`) and of vector-3 frames. The request stays in
+`g_m68k_irq_pending` and is eligible at a subsequent bus tick once the other delivery guards and
+interrupt mask allow it, with the frame
+complete (entry) or the SR/A7 restored (return). Outside a critical section delivery is unchanged.
+Production-bus regression tests (`test_address_error_bus`, `check_sync_irq`) put a level-4 request
+at mask 3 across sync-frame entry and RTE and check that the IRQ handler runs once, with
+`g_m68k_bus_critical == 0` and a consistent frame/SP; both fail if the guard is removed. Only the
+synchronous TRAP path is exercised by those clock-driven tests.
+
+Direct requests: `recomp_m68k_interrupt()` itself also queues while `g_m68k_bus_critical` is
+non-zero (as it already does during a live timed instruction or the boundary callback). The
+request is recorded in `g_m68k_irq_pending`, keeping the highest level, and the handler is not run
+against a half-built or half-popped frame. Outside a critical section the call behaves as before:
+an unmasked level runs immediately, a masked one is held. `test_address_error_bus`
+(`check_direct_requests`) drives direct requests from inside the sync-TRAP and vector-3 frame build
+and RTE pop through the production bus, and fails if the guard is removed. Limitations:
+- Queuing keeps one level. Requests 4, 6, 5 made in one critical section leave only 6 pending; the
+  lower ones are not replayed afterwards.
+- Delivery after the section waits for the next bus tick or timed-instruction boundary. A path
+  that makes no further bus access leaves the request pending.
+- Level 7 is inconsistent and left as is (pre-existing). `recomp_m68k_interrupt(7)` treats level 7
+  as non-maskable and runs it immediately even at mask 7, and `bus_insn_drain` takes a pending 7
+  at mask 7. The untimed bus clock (`bus_deliver_queued`) only delivers when level > mask, so a
+  queued level 7 at mask 7 stays pending there. `test_address_error_bus` pins both behaviours
+  (`level7-direct`, `level7-queued-clock`); that is a characterisation, not a claim of hardware
+  accuracy.
+
+User-mode RTE as the last instruction of a function: the privilege handler may resume at the next
+PC, which `m68k_sync_exception` reports as an inline continuation. The generator now emits a checked
+tail to that PC after a terminal RTE, so execution dispatches there instead of silently returning
+to the caller. A next PC with no registered entry is fatal. Covered end-to-end by case `0x1800` in
+`test_synchronous_exceptions_execute_through_the_runtime`.

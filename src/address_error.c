@@ -20,8 +20,9 @@
 static uint32_t s_pending_base[AERR_MAX_PENDING];  /* A7 right after stacking. */
 static int s_pending_count;
 
-/* Non-zero while a vector-3 frame is being built or popped. The bus clock (bus.c) then defers
- * the VBlank callback instead of running guest-visible code against a half-built frame. */
+/* Non-zero while an exception frame is being built or popped. The bus clock (bus.c) then defers
+ * the VBlank callback and IRQ delivery, and recomp_m68k_interrupt() queues instead of running
+ * guest-visible code against a half-built frame. */
 unsigned g_m68k_bus_critical;
 
 void m68k_address_error_reset(void) {
@@ -110,14 +111,52 @@ static void rte_vector3(void) {
     g_m68k_bus_critical--;
 }
 
+static _Noreturn void sync_exception_fail(const char *reason, uint32_t value) {
+    fprintf(stderr, "genrecomp: synchronous exception: %s ($%08X)\n", reason, value);
+    exit(EXIT_FAILURE);
+}
+
+bool m68k_sync_exception(uint8_t vector, uint32_t stacked_pc, uint32_t inline_pc) {
+    if (!func_table_can_unwind()) sync_exception_fail("no dispatch activation", stacked_pc);
+    uint32_t sp = g_m68k.flag_S ? g_m68k.a[7] : g_m68k.ssp;
+    if (sp & 1u) sync_exception_fail("odd SSP during exception entry", sp);
+    uint16_t old_sr = m68k_get_sr();
+    g_m68k_bus_critical++;
+    m68k_set_supervisor(true);
+    g_m68k.flag_T = false;
+    g_m68k.a[7] = sp - 6u;
+    g_m68k.ssp = g_m68k.a[7];
+    bus_write32(sp - 4u, stacked_pc);
+    bus_write16(sp - 6u, old_sr);
+    uint32_t handler = bus_read32((uint32_t)vector * 4u);
+    g_m68k_bus_critical--;
+    if (handler & 1u) sync_exception_fail("odd exception handler", handler);
+    g_m68k.pc = handler;
+    func_table_call_exception(handler);
+
+    sp = g_m68k.a[7];
+    if (sp & 1u) sync_exception_fail("odd RTE stack", sp);
+    g_m68k_bus_critical++;
+    uint16_t sr = bus_read16(sp);
+    uint32_t pc = bus_read32(sp + 2u);
+    g_m68k.a[7] = g_m68k.ssp = sp + 6u;
+    m68k_set_sr(sr);
+    g_m68k.pc = pc;
+    if (pc & 1u) sync_exception_fail("odd RTE continuation", pc);
+    if (pc != inline_pc)
+        func_table_tail_checked(pc, "unresolved synchronous RTE continuation");
+    g_m68k_bus_critical--;
+    return pc != inline_pc;
+}
+
 void m68k_rte(void) {
     switch (func_table_frame_kind()) {
     case FUNC_TABLE_FRAME_OWNER:
         rte_vector3();
         return;
     case FUNC_TABLE_FRAME_ENTRY:
-        /* Separate legacy IRQ/TRAP (or host) activation: it owns no vector-3 frame, and
-         * recomp_m68k_exception/interrupt restore their own state after it returns. */
+        /* The caller pops a normal six-byte frame, or restores legacy IRQ state. */
+        func_table_note_exception_rte();
         return;
     case FUNC_TABLE_FRAME_SUBROUTINE:
         fatal("RTE in a JSR/BSR subroutine activation", g_m68k.a[7]);

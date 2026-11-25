@@ -276,6 +276,24 @@ add_address_error_failure(rte_unskipped "RTE stack does not match" "raw_writes=5
 add_address_error_failure(rte_unresolved "no registered entry" "raw_writes=5")
 add_address_error_failure(rte_wrong_frame "RTE in a JSR/BSR subroutine activation" "raw_writes=6")
 
+# Fail-closed synchronous-exception scenarios (m68k_sync_exception and its RTE contract).
+function(add_sync_exception_failure name prefix expected report)
+    add_test(NAME sync_exception_${name} COMMAND ${CMAKE_COMMAND}
+        "-DPROGRAM=$<TARGET_FILE:genrecomp_test_address_error>" "-DCASE=sync_${name}"
+        "-DEXPECTED=${expected}" "-DREPORT=${report}" "-DPREFIX=${prefix}"
+        -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_sync_exception_failure.cmake)
+endfunction()
+set(SYNC_P "genrecomp: synchronous exception:")
+set(DISP_P "genrecomp: fatal dispatch error:")
+add_sync_exception_failure(outside "${SYNC_P}" "no dispatch activation" "raw_writes=0 raw_reads=0")
+add_sync_exception_failure(odd_ssp "${SYNC_P}" "odd SSP during exception entry" "raw_writes=0 raw_reads=0")
+add_sync_exception_failure(odd_vector "${SYNC_P}" "odd exception handler" "raw_writes=2 raw_reads=1")
+add_sync_exception_failure(unregistered_vector "${DISP_P}" "no function" "raw_writes=2 raw_reads=1")
+add_sync_exception_failure(no_rte "${DISP_P}" "synchronous exception handler returned without RTE" "raw_writes=2 raw_reads=1")
+add_sync_exception_failure(rte_unresolved "${DISP_P}" "unresolved synchronous RTE continuation" "raw_writes=2 raw_reads=3")
+add_sync_exception_failure(rte_odd "${SYNC_P}" "odd RTE continuation" "raw_writes=2 raw_reads=3")
+add_sync_exception_failure(rte_in_subroutine "genrecomp: fatal address error:" "RTE in a JSR/BSR subroutine activation" "raw_writes=3 raw_reads=1")
+
 # VBlank callback vs vector-3 frame build / RTE pops through the production bus clock.
 add_executable(genrecomp_test_address_error_bus tests/test_address_error_bus.c)
 target_link_libraries(genrecomp_test_address_error_bus PRIVATE genrecomp)

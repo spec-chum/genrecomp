@@ -41,6 +41,9 @@ void        func_table_set_logical_pc(uint32_t raw);
 void        func_table_register(uint32_t m68k_addr, gen_func_t func);
 gen_func_t  func_table_lookup(uint32_t m68k_addr);
 bool        func_table_call(uint32_t m68k_addr);
+/* Synchronous exception entry has an RTS barrier and must finish via RTE. */
+void        func_table_call_exception(uint32_t target);
+void        func_table_note_exception_rte(void);
 
 /* Tail jump: record the target and return from the current recompiled
  * function; the enclosing func_table_call() runs it without growing the

@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+unsigned g_m68k_bus_critical;  /* normally in address_error.c; this test links only m68k.c */
 static unsigned checks;
 #define CHECK(c) do { checks++; if (!(c)) { fprintf(stderr, "FAIL line=%d: %s\n", __LINE__, #c); exit(1); } } while (0)
 static uint8_t memory[65536];

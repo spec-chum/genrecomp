@@ -2,6 +2,7 @@
 #include "differential.h"
 #include <genrecomp/m68k.h>
 #include <genrecomp/bus.h>
+#include <genrecomp/func_table.h>
 #include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -14,6 +15,11 @@ M68kContext g_m68k;
 #include "diff_operations.h" /* Actual translator output, no expected results. */
 static jmp_buf native_failed;
 static _Noreturn void unexpected_native_access(void) { longjmp(native_failed, 1); }
+uint32_t func_table_logical_pc(uint32_t pc) { return pc; }
+bool m68k_sync_exception(uint8_t vector, uint32_t pc, uint32_t successor) {
+    (void)vector; (void)pc; (void)successor;
+    unexpected_native_access(); /* Divide-by-zero cases are excluded by this driver. */
+}
 uint8_t bus_read8(uint32_t address) { (void)address; unexpected_native_access(); }
 uint16_t bus_read16(uint32_t address) { (void)address; unexpected_native_access(); }
 uint32_t bus_read32(uint32_t address) { (void)address; unexpected_native_access(); }

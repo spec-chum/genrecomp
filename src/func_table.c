@@ -31,6 +31,7 @@ static int s_call_depth;
 static uint32_t s_stack[CALL_STACK_SIZE];
 static uint32_t s_expect[CALL_STACK_SIZE];
 static bool s_has_return[CALL_STACK_SIZE];
+static uint8_t s_exception_rte[CALL_STACK_SIZE]; /* 0 ordinary, 1 awaiting RTE, 2 consumed */
 static uint32_t s_expect_raw[CALL_STACK_SIZE];   /* Raw return word the caller pushed. */
 static uint32_t s_caller_bias[CALL_STACK_SIZE];  /* Caller's bias when it called. */
 /* A normal RTS may pop another alias of the same physical return. The caller's
@@ -279,7 +280,7 @@ static void rts_pop(bool timed, uint32_t insn_pc, unsigned extra) {
 void func_table_rts(void) { rts_pop(false, 0, 0); }
 void func_table_rts_timed(uint32_t insn_pc, unsigned extra) { rts_pop(true, insn_pc, extra); }
 
-static bool dispatch_call(uint32_t raw_addr, uint32_t ret, bool has_return) {
+static bool dispatch_call(uint32_t raw_addr, uint32_t ret, bool has_return, bool exception) {
     uint32_t caller_bias = s_pc_bias;
     if (s_call_depth >= CALL_STACK_SIZE) dispatch_fail("call depth limit exceeded", canon(raw_addr));
     int frame = s_call_depth++;
@@ -288,6 +289,7 @@ static bool dispatch_call(uint32_t raw_addr, uint32_t ret, bool has_return) {
     s_expect_raw[frame] = ret;
     s_caller_bias[frame] = caller_bias;
     s_has_return[frame] = has_return;
+    s_exception_rte[frame] = exception ? 1 : 0;
     s_ret_sp[frame] = has_return ? canon(g_m68k.a[7]) : 0;
     s_return_bias_set[frame] = false;
     s_owner[frame] = 0;
@@ -324,6 +326,8 @@ static bool dispatch_call(uint32_t raw_addr, uint32_t ret, bool has_return) {
         next = s_tail;
     }
     if (s_owner[frame]) dispatch_fail("vector-3 handler activation returned without RTE", s_stack[frame]);
+    if (s_exception_rte[frame] == 1)
+        dispatch_fail("synchronous exception handler returned without RTE", s_stack[frame]);
     s_jb[frame] = NULL;
 
     /* Normal return: the popped word's logical PC if RTS supplied one, else the
@@ -334,9 +338,20 @@ static bool dispatch_call(uint32_t raw_addr, uint32_t ret, bool has_return) {
 }
 
 bool func_table_call(uint32_t m68k_addr) {
-    return dispatch_call(m68k_addr, 0, false);
+    return dispatch_call(m68k_addr, 0, false, false);
 }
 
 bool func_table_call_expecting(uint32_t m68k_addr, uint32_t ret) {
-    return dispatch_call(m68k_addr, ret, true);
+    return dispatch_call(m68k_addr, ret, true, false);
+}
+
+void func_table_call_exception(uint32_t target) {
+    int previous = func_table_barrier_enter();
+    dispatch_call(target, 0, false, true);
+    func_table_barrier_leave(previous);
+}
+
+void func_table_note_exception_rte(void) {
+    int frame = s_call_depth - 1;
+    if (frame >= 0 && s_exception_rte[frame] == 1) s_exception_rte[frame] = 2;
 }
