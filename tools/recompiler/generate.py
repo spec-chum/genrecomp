@@ -66,6 +66,8 @@ class M68KTranslator:
         self.labels = labels  # addr -> label name
         self.func_start = 0
         self.func_end = 0
+        self.local_instructions: set[int] | None = None  # Set for a concrete emitted body.
+        self.pc_switches: dict[int, list[int]] = {}
         # Emit checked word/long accessors (address_error.h) for the supported forms below.
         # False reproduces the unchecked bus_* emission for those forms.
         self.checked_access = True
@@ -1462,6 +1464,8 @@ class M68KTranslator:
 
     def _is_local_target(self, target):
         """Check if target address is within current function."""
+        if self.local_instructions is not None:
+            return target in self.local_instructions
         return self.func_start <= target < self.func_end
 
     def _control(self, raw_bytes, addr):
@@ -1508,12 +1512,12 @@ class M68KTranslator:
     def _gen_jmp(self, ops, addr, raw_bytes):
         control = self._control(raw_bytes, addr)
         if control is not None:
-            target, expression, _, absolute = control
+            target, expression, local, absolute = control
             label = self.labels.get(target, f'sub_{target:06X}')
-            if label.startswith('loc_'):
+            if label.startswith('loc_') and (self.local_instructions is None or self._is_local_target(target)):
                 if absolute is not None:  # Absolute JMP replaces the logical PC.
                     return f'{{ func_table_set_logical_pc(0x{absolute:08X}u); goto {label}; }}'
-                if decode_control_operand(raw_bytes, addr)[1] == target:
+                if local:
                     return f'goto {label};'  # No 24-bit wrap: bias is unchanged.
             return f'{{ func_table_call({expression}); return; }} /* {label} */'
         cases = getattr(self, 'pc_switches', {}).get(addr)
@@ -1528,7 +1532,7 @@ class M68KTranslator:
                 f'case 0x{t:06X}: {{ func_table_set_logical_pc(_j); goto {self.labels[t]}; }}'
                 if self._is_local_target(t)
                 else f'case 0x{t:06X}: {{ func_table_tail(_j); return; }}'
-                for t in sorted(set(cases)) if t < self.rom.size)
+                for t in sorted(set(cases)))
             return (f'{{ uint32_t _j = (uint32_t)({ea_addr}); switch (_j & 0x00FFFFFFu) {{ {body} '
                     f'default: {{ func_table_call(_j); return; }} }} }} /* switch via {ops[0]} */')
         # True indirect JMP through register/EA
@@ -1700,6 +1704,8 @@ class CodeGenerator:
         self.ramcode = []                # RamCodeSpan list (opt-in "ram_code" config; see ramcode.py)
         # Do not touch existing output until every instruction translates.
         self.sources = {}
+        self.control_sites = {}
+        self.title = 'a Genesis ROM'
 
     def generate_all(self):
         """Generate all recompiled C files."""
@@ -1707,7 +1713,15 @@ class CodeGenerator:
 
         if not functions:
             raise GenerationError('analysis found no functions to translate')
+        instructions = self.analyzer.instructions
+        end = 0
+        for addr in sorted(instructions):
+            if addr < end:
+                raise GenerationError(f'overlapping decoded instruction at ${addr:06X} (previous ends at ${end:06X})')
+            end = addr + instructions[addr][2]
         self.sources.clear()
+        self.cross_func_targets.clear()
+        self.control_sites.clear()
 
         # Split into chunks for manageable file sizes
         chunks = []
@@ -1729,8 +1743,8 @@ class CodeGenerator:
         # Each pass may discover new targets from newly-split functions.
         for iteration in range(10):  # safety limit
             unregistered = self.cross_func_targets - set(f['start'] for f in functions)
-            # Filter to valid ROM addresses
-            unregistered = {a for a in unregistered if 0x200 <= a < self.rom.size and not (a & 1)}
+            # Only split at surviving instruction starts; never decode bytes in the emitter.
+            unregistered &= self.analyzer.instructions.keys()
             if not unregistered:
                 break
             print(f"  Pass {iteration+1}: {len(unregistered)} cross-function targets — splitting and regenerating...")
@@ -1749,6 +1763,7 @@ class CodeGenerator:
                 chunks.append((chunk_name, chunk))
             self.sources.clear()
             self.cross_func_targets.clear()
+            self.control_sites.clear()
             all_func_names = []
             for chunk_name, chunk_funcs in chunks:
                 self._generate_chunk(chunk_name, chunk_funcs, functions)
@@ -1756,13 +1771,21 @@ class CodeGenerator:
                     all_func_names.append(f['name'])
             print(f"    Now have {len(functions)} functions")
 
-        unresolved = self.cross_func_targets - {f['start'] for f in functions}
-        unresolved = {a for a in unresolved if 0x200 <= a < self.rom.size and not (a & 1)}
+        rom_starts = {f['start'] for f in functions}
+        ram_starts = {addr for span in self.ramcode for addr in span.entries}
+        unresolved = self.cross_func_targets - rom_starts - ram_starts
         if unresolved:
-            targets = ', '.join(f'${a:06X}' for a in sorted(unresolved))
-            raise GenerationError(f'unregistered ROM targets after function discovery: {targets}')
+            sites = {target: [] for target in unresolved}
+            for addr, (_, _, _, targets) in sorted(self.control_sites.items()):
+                for target in targets:
+                    if target in sites:
+                        sites[target].append(f'${addr:06X}')
+            details = ', '.join(f'${target:06X}' + (f' (from {", ".join(sites[target])})' if sites[target] else '')
+                                for target in sorted(unresolved))
+            raise GenerationError(f'unregistered ROM targets or external static targets after function discovery: {details}')
 
         ram_entries = self._generate_ramcode(functions)
+        self._generate_control_inventory(rom_starts, ram_starts)
 
         # Generate registration header, then publish only complete output.
         self._generate_registration(functions, ram_entries)
@@ -1780,6 +1803,20 @@ class CodeGenerator:
         print(f"\nGenerated {len(chunks)} source files with {len(functions)} functions")
         print(f"Output directory: {self.output_dir}")
 
+    def _generate_control_inventory(self, rom_starts, ram_starts):
+        import json
+
+        sites = []
+        for addr, (mnemonic, operands, kind, targets) in sorted(self.control_sites.items()):
+            sites.append({
+                'site': f'0x{addr:06X}', 'mnemonic': mnemonic, 'operands': operands, 'kind': kind,
+                'targets': [{'address': f'0x{target:06X}', 'status': (
+                    'declared-ram' if target in ram_starts else
+                    'registered-rom' if target in rom_starts else 'local'
+                )} for target in targets],
+            })
+        self.sources['recomp_control_flow.json'] = json.dumps({'sites': sites}, indent=2) + '\n'
+
     def _generate_ramcode(self, functions):
         '''Translate each declared RAM-code span; returns [(entry address, entry name)].'''
         if not self.ramcode:
@@ -1791,8 +1828,9 @@ class CodeGenerator:
         names = {f['name'] for f in functions} | set(self.analyzer.labels.values())
         entries = []
         for span in self.ramcode:
-            text, span_entries = ramcode.generate_span(span, self.rom, CodeGenerator, M68KTranslator, options,
-                                                       starts, names, GenerationError)
+            text, span_entries, sites = ramcode.generate_span(span, self.rom, CodeGenerator, M68KTranslator,
+                                                              options, starts, names, GenerationError)
+            self.control_sites.update(sites)
             self.sources[f'recomp_ramcode_{span.ram:06X}_{span.ram_hi:06X}.c'] = text
             entries.extend(span_entries)
         return entries
@@ -1814,7 +1852,7 @@ class CodeGenerator:
             for i in range(len(all_functions) - 1):
                 next_func_map[all_functions[i]['start']] = all_functions[i + 1]
 
-        regions = self._fallthrough_regions(all_functions or funcs)
+        regions = self._fallthrough_regions(all_functions or funcs, self.analyzer.instructions)
 
         for func in funcs:
             region = regions[func['start']]
@@ -1825,7 +1863,7 @@ class CodeGenerator:
         self.sources[f'{chunk_name}.c'] = '\n'.join(lines)
 
     @staticmethod
-    def _fallthrough_regions(functions):
+    def _fallthrough_regions(functions, instructions):
         """Group functions that run into each other into regions.
 
         The analyzer splits code at every externally-referenced address, so a
@@ -1840,7 +1878,7 @@ class CodeGenerator:
             if cur:
                 prev = cur[-1]
                 last = prev['insn_addrs'][-1] if prev['insn_addrs'] else None
-                mnem = CodeGenerator._mnem_of(prev, last)
+                mnem = instructions[last][0] if last in instructions else ''
                 runs_on = (prev['end'] == f['start'] and not prev['has_return']
                            and not mnem.startswith(('bra', 'jmp')))
                 if not runs_on:
@@ -1852,16 +1890,8 @@ class CodeGenerator:
             regions[g['start']] = cur
         return regions
 
-    _instructions = None
-
-    @staticmethod
-    def _mnem_of(func, addr):
-        insns = CodeGenerator._instructions
-        return insns[addr][0] if insns and addr in insns else ''
-
     def _generate_function(self, func, next_func=None, region=None):
         """Generate C code for one function (entered at func['start'])."""
-        CodeGenerator._instructions = self.analyzer.instructions
         region = region or [func]
         lines = []
         name = func['name']
@@ -1884,32 +1914,45 @@ class CodeGenerator:
         if start != reg_start:
             lines.append(f'    goto {self.analyzer.labels[start]};')
 
+        local_instructions = set(insn_addrs)
         for addr in insn_addrs:
+            if addr in self.analyzer.instructions:
+                target = decode_control_target(self.analyzer.instructions[addr][3], addr)
+                if target is not None and target in local_instructions:
+                    self.analyzer.labels.setdefault(target, f'loc_{target:06X}')
+        self.translator.local_instructions = local_instructions
+        for i, addr in enumerate(insn_addrs):
             if addr not in self.analyzer.instructions:
                 raise GenerationError(f'missing instruction ${addr:06X} in function {name}')
             mnemonic, op_str, size, raw = self.analyzer.instructions[addr]
+            base = mnemonic.split('.')[0]
+            target = decode_control_target(raw, addr)
+            cases = self.translator.pc_switches.get(addr, ())
+            if target is not None:
+                self.control_sites[addr] = (mnemonic, op_str, 'static', (target,))
+            elif cases:
+                self.control_sites[addr] = (mnemonic, op_str, 'switch', sorted(set(cases)))
+            elif base in ('jmp', 'jsr'):
+                self.control_sites[addr] = (mnemonic, op_str, 'unresolved-indirect', ())
+            if (i + 1 < len(insn_addrs) and base not in ('bra', 'jmp', 'rts', 'rte', 'rtr')
+                    and addr + size != insn_addrs[i + 1]):
+                raise GenerationError(f'non-adjacent fall-through at ${addr:06X}: '
+                                      f'expected ${addr + size:06X}, found ${insn_addrs[i + 1]:06X}')
             c_lines = self.translator.translate_instruction(addr, mnemonic, op_str, raw, reg_start, reg_end)
             lines.extend(c_lines)
+        self.translator.local_instructions = None
 
-        # If function didn't end with RTS/RTE/JMP/BRA, it falls through to the
-        # next function. Generate a call to the next function so execution continues.
-        # Skip if the last emitted line already returns (e.g. func_table_call + return).
         func = region[-1]
-        if not func['has_return'] and next_func:
-            # Check if the last line is an unconditional return/jump.
-            # Conditional returns (inside if) still need fall-through.
-            last_code = lines[-1].strip() if lines else ''
-            needs_fallthrough = True
-            if last_code == 'return;' or last_code.endswith('return; } /* RTE */'):
-                needs_fallthrough = False
-            elif ('{ func_table_call(' in last_code and 'return; }' in last_code
-                  and not last_code.startswith('if') and 'bus_insn_begin' not in last_code):
-                # A timed conditional (BNE, DBRA) starts with its bus_insn_begin and keeps a fall-through.
-                needs_fallthrough = False
-            if needs_fallthrough:
-                next_name = next_func['name']
-                lines.append(f'    /* Fall through to next function */')
-                lines.append(f'    func_table_tail(func_table_logical_pc(0x{next_func["start"]:06X})); /* {next_name} */')
+        last_addr = insn_addrs[-1]
+        last_base = self.analyzer.instructions[last_addr][0].split('.')[0]
+        if not func['has_return'] and last_base not in ('bra', 'jmp', 'rts', 'rte', 'rtr'):
+            if next_func is None or func['end'] != next_func['start']:
+                found = f'${next_func["start"]:06X}' if next_func else 'end of translated code'
+                raise GenerationError(f'non-adjacent fall-through at ${last_addr:06X}: '
+                                      f'expected ${func["end"]:06X}, found {found}')
+            next_name = next_func['name']
+            lines.append('    /* Fall through to next function */')
+            lines.append(f'    func_table_tail(func_table_logical_pc(0x{next_func["start"]:06X})); /* {next_name} */')
 
         lines.append(f'}}')
 
@@ -1922,24 +1965,15 @@ class CodeGenerator:
                 label_name = stripped[:-1]
                 defined_labels.add(label_name)
 
-        # Replace gotos to undefined labels with func_table_call
-        fixed_lines = []
-        for line in lines:
-            m = re.search(r'goto ((?:loc|sub|jt|vec|main_game_entry)_?([0-9A-Fa-f]+));', line)
-            if m and m.group(1) not in defined_labels:
-                addr_val = int(m.group(2), 16)
-                self.cross_func_targets.add(addr_val)
-                line = line.replace(
-                    f'goto {m.group(1)};',
-                    f'{{ func_table_call(func_table_logical_pc(0x{addr_val:06X})); return; }}'
-                )
-            fixed_lines.append(line)
+        undefined = set(re.findall(r'goto (\w+);', '\n'.join(lines))) - defined_labels
+        if undefined:
+            raise GenerationError(f'undefined C labels in {name}: {", ".join(sorted(undefined))}')
 
         # Jumps out of the function are tail calls: hand them to the
         # dispatcher's trampoline so M68K loops through JMP/BRA chains don't
         # grow the C stack (genrecomp func_table_tail).
-        fixed_lines = [re.sub(r'func_table_call\(([^;]*)\); return;', r'func_table_tail(\1); return;', l)
-                       for l in fixed_lines]
+        fixed_lines = [re.sub(r'func_table_call\(([^;]*)\); return;', r'func_table_tail(\1); return;', line)
+                       for line in lines]
 
         # Drop labels nothing jumps to (every instruction address with a
         # label gets one, which would otherwise trip unused-label warnings)
@@ -1950,7 +1984,7 @@ class CodeGenerator:
         # Also track all func_table_call targets already in the code
         # (from translator's _gen_bsr, _gen_bcc, etc.)
         for line in fixed_lines:
-            for m in re.finditer(r'func_table_(?:call|tail|jsr)\((?:func_table_logical_pc\()?0x([0-9A-Fa-f]+)u?[,)]', line):
+            for m in re.finditer(r'func_table_(?:call|tail|jsr(?:_timed)?)\((?:func_table_logical_pc\()?0x([0-9A-Fa-f]+)u?[,)]', line):
                 self.cross_func_targets.add(int(m.group(1), 16) & 0xFFFFFF)
             for m in re.finditer(r'case 0x([0-9A-Fa-f]+): \{ func_table_tail\(_j\)', line):
                 self.cross_func_targets.add(int(m.group(1), 16))
@@ -2041,8 +2075,8 @@ def main():
     except ExclusionConflict as error:
         raise GenerationError(str(error)) from error
 
-    # Phase 1.5: discover additional entry points from cross-function calls
-    # that reference addresses not in any discovered function
+    # Promote existing, overlap-checked instructions to entries. Never start a
+    # second disassembly here: recursive descent already followed static edges.
     extra_entries = set()
     for func in analyzer.functions.values():
         for call_addr in func['calls']:
@@ -2052,24 +2086,12 @@ def main():
     for addr, (mnemonic, _, _, raw) in analyzer.instructions.items():
         if mnemonic.split('.')[0] in ('jmp', 'jsr', 'bra', 'bsr'):
             target = decode_control_target(raw, addr)
-            if target and target not in analyzer.functions and 0x200 <= target < rom.size and not (target & 1):
+            if target is not None and target in analyzer.instructions and target not in analyzer.functions:
                 extra_entries.add(target)
 
+    extra_entries &= analyzer.instructions.keys()
     if extra_entries:
-        print(f"\n--- Phase 1.5: Discovering {len(extra_entries)} additional functions ---")
-        work = list(extra_entries)
-        while work:
-            new_work = []
-            for addr in work:
-                if addr in analyzer.visited or addr >= rom.size or addr < 0x200 or (addr & 1):
-                    continue
-                new_targets = analyzer._disassemble_block(addr)
-                for target, is_call in new_targets:
-                    if target not in analyzer.visited and 0x200 <= target < rom.size and not (target & 1):
-                        new_work.append(target)
-                        if is_call:
-                            extra_entries.add(target)
-            work = new_work
+        print(f"\n--- Phase 1.5: Promoting {len(extra_entries)} decoded entries ---")
         analyzer._build_functions(extra_entries | set(analyzer.functions.keys()))
         print(f"Now have {len(analyzer.functions)} functions, {len(analyzer.instructions)} instructions")
 

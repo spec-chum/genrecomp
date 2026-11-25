@@ -140,12 +140,21 @@ also use the bias. See `recomp-runtime.md` for limits.
   operands, empty functions and missing instruction records stop generation with
   exit status 1. Diagnostics include the instruction address, mnemonic/operands
   and raw bytes. Data decoded as code (`dc.w`) is rejected too: fix the analysis
-  or `code_ranges`, rather than silently omitting it. Unresolved static ROM call
-  targets after the discovery limit also fail generation.
+  or `code_ranges`, rather than silently omitting it. Late entry promotion uses
+  only instruction starts that survived analysis, without decoding more bytes.
+  Remaining overlaps, missing fall-through instructions and static transfers
+  that cannot reach a local label, a registered ROM entry or a declared RAM
+  entry fail generation.
+- **Target inventory:** `recomp_control_flow.json` lists static branch/call
+  sites and computed `JMP`/`JSR` sites, including those in declared RAM code.
+  Targets are physical 24-bit addresses. Unresolved indirect sites remain
+  runtime dispatches; switch cases are recognized candidates, not proof that
+  the default dispatch path is unreachable.
 - **Output safety:** sources are held until translation succeeds, so translation
   failures do not delete or overwrite existing output or leave partial new chunks.
   Build scripts must honour the exit status; previous output can remain after a
-  failed generation. Successful generation replaces only generated sources/header.
+  failed generation. Successful generation replaces only generated C files,
+  the header and the target inventory.
   This does not make publication transactional against filesystem/I/O errors.
 
 ## Getting a new title to run

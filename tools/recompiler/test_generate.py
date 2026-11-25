@@ -1,6 +1,7 @@
 """Fail-closed generation tests. Run with the same Capstone PYTHONPATH as generate.py."""
 import contextlib
 import io
+import json
 from pathlib import Path
 import re
 import shutil
@@ -79,7 +80,7 @@ class GenerationTests(unittest.TestCase):
         (output / 'keep.txt').write_text('not generated')
         self.generate(generator)
         self.assertEqual({p.name for p in output.iterdir()},
-                         {'recomp_000200_000202.c', 'recomp_funcs.h', 'keep.txt'})
+                         {'recomp_000200_000202.c', 'recomp_funcs.h', 'recomp_control_flow.json', 'keep.txt'})
         self.assertIn('func_table_register(0x000200', (output / 'recomp_funcs.h').read_text())
 
     def test_empty_or_incomplete_analysis_fails(self):
@@ -2093,20 +2094,63 @@ int main(void) {
             with self.subTest(mnemonic=mnemonic, operands=operands, form='untimed neighbour'):
                 self.assertNotIn('bus_insn', translated(mnemonic, operands, raw, local, instrument_timing=True))
 
-    def test_timed_non_local_bne_at_function_end_keeps_its_fall_through(self):
-        """A timed non-local BNE ending a function that has no return must still fall through to the next
-        function (its emitted line contains an inner func_table_call but is conditional)."""
+    def test_conditional_fall_through_requires_the_next_guest_instruction(self):
         for flags in ({}, {'instrument_timing': True}):
             with self.subTest(**flags):
                 instructions = {0x200: ('bne.w', '$300', 4, bytes.fromhex('660000fe')),
                                 0x300: ('rts', '', 2, bytes.fromhex('4e75'))}
                 generator = self.generator(instructions)
-                generator.translator = M68KTranslator(None, {}, **flags)
+                generator.translator = M68KTranslator(None, generator.analyzer.labels, **flags)
+                generator.analyzer.functions[0x200]['has_return'] = False
+                generator.output_dir = str(self.root / 'gap')
+                with self.assertRaisesRegex(GenerationError, r'expected \$000204, found \$000300'):
+                    self.generate(generator)
+                self.assertFalse(Path(generator.output_dir).exists())
+                instructions[0x204] = ('rts', '', 2, bytes.fromhex('4e75'))
+                generator = self.generator(instructions)
+                generator.translator = M68KTranslator(None, generator.analyzer.labels, **flags)
                 generator.analyzer.functions[0x200]['has_return'] = False
                 self.generate(generator)
-                source = ''.join(p.read_text() for p in sorted(Path(generator.output_dir).glob('recomp_*.c')))
-                self.assertIn('Fall through to next function', source)
-                self.assertIn('func_table_tail(func_table_logical_pc(0x000300));', source)
+                source = (Path(generator.output_dir) / 'recomp_000200_000204.c').read_text()
+                self.assertIn('func_table_tail(func_table_logical_pc(0x00000300u));', source)
+                self.assertIn('func_table_rts();', source)  # Untaken path reaches the adjacent RTS.
+
+    def test_internal_gap_and_final_fall_through_fail(self):
+        for addresses in ([0x200, 0x206], [0x200]):
+            with self.subTest(addresses=addresses):
+                generator = self.generator({0x200: ('nop', '', 2, b'\x4e\x71'),
+                                            0x206: ('rts', '', 2, b'\x4e\x75')})
+                functions = generator.analyzer.functions
+                del functions[0x206]
+                functions[0x200].update(insn_addrs=addresses, has_return=len(addresses) > 1)
+                with self.assertRaisesRegex(GenerationError, r'fall-through at \$000200: expected \$000202'):
+                    self.generate(generator)
+
+    def test_static_targets_cannot_escape_registration_checks(self):
+        for target in (0, 0x201, 0x400, 0xFFF200):
+            with self.subTest(target=target):
+                for timed in (False, True):
+                    generator = self.generator({0x200: ('jsr', f'${target:x}.l', 6,
+                                                         struct.pack('>HI', 0x4EB9, target))})
+                    generator.translator.instrument_call_timing = timed
+                    with self.assertRaisesRegex(GenerationError, rf'\${target:06X} \(from \$000200\)'):
+                        self.generate(generator)
+
+    def test_overlapping_instructions_fail_before_emission(self):
+        generator = self.generator({0x200: ('bra.w', '$202', 4, bytes.fromhex('60000000')),
+                                    0x202: ('rts', '', 2, b'\x4e\x75')})
+        with self.assertRaisesRegex(GenerationError, r'overlapping decoded instruction at \$000202'):
+            self.generate(generator)
+
+    def test_inventory_records_static_and_unresolved_indirect_sites(self):
+        generator = self.generator({0x200: ('bra.w', '$300', 4, bytes.fromhex('600000fe')),
+                                    0x300: ('jmp', '(a0)', 2, b'\x4e\xd0')})
+        self.generate(generator)
+        sites = json.loads((Path(generator.output_dir) / 'recomp_control_flow.json').read_text())['sites']
+        self.assertEqual([(s['site'], s['kind'], s['targets']) for s in sites], [
+            ('0x000200', 'static', [{'address': '0x000300', 'status': 'registered-rom'}]),
+            ('0x000300', 'unresolved-indirect', []),
+        ])
 
     def test_cli_exits_nonzero_without_partial_output(self):
         rom = bytearray(0x400)

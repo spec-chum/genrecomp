@@ -236,7 +236,7 @@ def _label_targets(span, instructions, labels):
 
 def generate_span(span, rom, generator_class, translator_class, translator_options,
                   rom_function_starts, ordinary_names, error):
-    """Return (source_text, [(entry address, entry name)]) for one span."""
+    """Return source text, registration entries and control-flow sites for one span."""
     instructions = _decode_span(span, rom, error)
     labels = {}
     _label_targets(span, instructions, labels)
@@ -252,8 +252,7 @@ def generate_span(span, rom, generator_class, translator_class, translator_optio
     generator.title = f'RAM code {span}'
 
     ordered = [functions[a] for a in sorted(functions)]
-    generator_class._instructions = instructions
-    regions = generator_class._fallthrough_regions(ordered)
+    regions = generator_class._fallthrough_regions(ordered, instructions)
     following = {ordered[i]['start']: ordered[i + 1] for i in range(len(ordered) - 1)}
 
     image = bytes(rom.data[span.source_lo:span.source_hi])
@@ -300,4 +299,4 @@ def generate_span(span, rom, generator_class, translator_class, translator_optio
         '',
         *bodies, *guards,
     ])
-    return text, [(a, functions[a]['entry_name']) for a in sorted(functions)]
+    return text, [(a, functions[a]['entry_name']) for a in sorted(functions)], generator.control_sites

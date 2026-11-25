@@ -143,6 +143,15 @@ class RamCodeTests(unittest.TestCase):
         self.assertIn('func_table_tail(0x00000200u)',
                       (output / 'recomp_ramcode_FFF200_FFF204.c').read_text())
 
+    def test_rom_static_call_to_declared_ram_entry_is_reported(self):
+        startup = bytes.fromhex('4eb900fff200' '4e75')
+        run, output = self.generate(synthetic_rom(startup=startup),
+                                    {'ram_code': [self.declaration()]})
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        sites = json.loads((output / 'recomp_control_flow.json').read_text())['sites']
+        self.assertIn({'address': '0xFFF200', 'status': 'declared-ram'},
+                      next(site for site in sites if site['site'] == '0x000200')['targets'])
+
     # ---- generated output -----------------------------------------------------------------------------
 
     def test_without_declaration_no_ram_code_is_emitted(self):
