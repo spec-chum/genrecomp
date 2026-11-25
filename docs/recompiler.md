@@ -93,6 +93,37 @@ The local patch uses the byte reader only for this addressing form; other
 5.0.6 decoding is unchanged by the patch. A fresh stock-wheel install does not
 include the backport.
 
+#### Capstone setup
+
+The ROM analyser and RAM-code discovery construct their Capstone M68K decoders through
+`analyze.new_disassembler()`. It decodes `013C AB01 4E71` and raises `CapstoneCompatibilityError` unless
+the result is a four-byte `btst` followed by a `nop` at +4, so `analyze.py`,
+`generate.py` and RAM-code discovery refuse to run on a stock 5.0.6 wheel instead of
+mis-sizing code. Run `python -m unittest test_capstone` from `tools/recompiler/` to check
+an environment; it also covers the build helper's safety checks and the patch's scope.
+
+To build a patched library locally (Windows; MSVC x64, CMake, Ninja and git), use a
+git checkout of Capstone tag `5.0.6` (commit `accf4df62f1fba6f92cae692985d27063552601c`)
+and run:
+
+```powershell
+pwsh -NoProfile -File tools/recompiler/build-capstone-btst.ps1 `
+    -Source <capstone-checkout> -OutDir <new-empty-dir> [-Cmake <cmake.exe>]
+$env:PYTHONPATH = '<new-empty-dir>'   # before running the recompiler tools
+```
+
+Before writing anything the script requires `-Source` to be a clean git repository root
+at exactly the pinned commit (a plain source tree cannot be verified and is rejected), and
+`-OutDir` to be empty or absent and neither equal to, inside, nor containing `-Source`
+(links and junctions are resolved). It builds from `git archive` of the pinned commit, so
+the checkout is never modified, applies the patch, and writes a copy of the Python bindings
+with the patched `capstone.dll` under
+`<OutDir>/capstone/`. No installed Capstone is touched. The DLL is not bit-for-bit
+reproducible across build directories, so check behaviour (`test_capstone`), not the hash.
+The helper's `-ExpectedCommit` and `-ValidateOnly` options are test hooks; overriding the
+commit bypasses the normal source pin. Standalone validation runners construct their own
+decoders and do not use this gate.
+
 ### Address keys and control-flow operands
 
 Discovered code, labels, vectors, configured seeds and explicit offset-table

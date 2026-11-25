@@ -18,7 +18,6 @@ import sys
 import os
 import re
 from collections import defaultdict
-from capstone import Cs, CS_ARCH_M68K, CS_MODE_M68K_000
 from capstone.m68k import *
 
 # Import the analyzer

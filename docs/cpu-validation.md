@@ -17,12 +17,16 @@ python tools/recompiler/test_analyze.py
 python tools/recompiler/test_generate.py
 ```
 
-The Python tests need Python 3.10+ and Capstone (tested with 5.0.6). Use your
-existing Python environment, or create one with
-`python -m venv build/validation-venv`. Activate it with
-`source build/validation-venv/bin/activate` on Linux/macOS, or
-`build\validation-venv\Scripts\Activate.ps1` in Windows PowerShell. Then run
-`python -m pip install capstone==5.0.6` inside that environment.
+The Python tests need Python 3.10+ and a Capstone 5.0.6 that carries the
+[BTST backport](../tools/recompiler/capstone-5.0.6-btst.patch). The recompiler tools
+check this at start-up and fail closed on the stock wheel, so a plain
+`pip install capstone==5.0.6` is not enough for `test_analyze.py`,
+`test_generate.py` or the generator itself. Build a patched copy into a new local
+directory with `tools/recompiler/build-capstone-btst.ps1` and put it first on
+`PYTHONPATH`; see "Capstone setup" in [recompiler.md](recompiler.md#capstone-setup).
+`python -m unittest test_capstone` (from `tools/recompiler/`) confirms the environment.
+The `tools/validation/check_*.py` runners construct Capstone directly and do not
+perform this check.
 
 CTest includes sized-register/dispatch checks, fatal-dispatch subprocess tests,
 a closed-form ASL oracle with 9,659,548 comparisons, and directed ABCD/DIVS

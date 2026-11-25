@@ -22,6 +22,37 @@ import os
 from collections import defaultdict
 from capstone import Cs, CS_ARCH_M68K, CS_MODE_M68K_000
 
+class CapstoneCompatibilityError(RuntimeError):
+    """The loaded Capstone lacks the BTST immediate-length fix (see docs/recompiler.md)."""
+
+
+# Dynamic BTST Dn,#imm (013C) takes one extension word, so the instruction is 4 bytes and the
+# NOP behind it starts at +4. Stock 5.0.6 swallows the NOP as a six-byte instruction.
+_BTST_PROBE = bytes.fromhex('013CAB014E71')
+
+
+def check_capstone_btst(cs):
+    """Fail closed unless `cs` decodes the probe as a four-byte btst then a NOP at +4."""
+    try:
+        decoded = list(cs.disasm(_BTST_PROBE, 0x1000))
+    except Exception as error:  # a broken or mismatched Capstone must not pass silently
+        raise CapstoneCompatibilityError(f'Capstone BTST probe failed to decode: {error}') from error
+    shape = [(i.mnemonic.split('.')[0], i.address - 0x1000, i.size) for i in decoded]
+    if shape != [('btst', 0, 4), ('nop', 4, 2)]:
+        got = ', '.join(f'{m} at +{a} ({n} bytes)' for m, a, n in shape) or 'nothing'
+        raise CapstoneCompatibilityError(
+            f'Capstone decodes 013C AB01 4E71 as [{got}], expected a 4-byte btst then nop at +4. '
+            'Apply tools/recompiler/capstone-5.0.6-btst.patch (see docs/recompiler.md, "Capstone setup").')
+    return cs
+
+
+def new_disassembler(detail=False):
+    """The only way tools in this directory should build a Capstone M68K disassembler."""
+    cs = Cs(CS_ARCH_M68K, CS_MODE_M68K_000)
+    cs.detail = detail
+    return check_capstone_btst(cs)
+
+
 class VectorOmissionError(ValueError):
     """Invalid per-title "omit_vectors" declaration."""
 
@@ -219,8 +250,7 @@ class M68KAnalyzer:
 
     def __init__(self, rom):
         self.rom = rom
-        self.cs = Cs(CS_ARCH_M68K, CS_MODE_M68K_000)
-        self.cs.detail = True
+        self.cs = new_disassembler(detail=True)
 
         self.visited = set()
         self.instructions = {}          # addr -> (mnemonic, op_str, size, bytes)

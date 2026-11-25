@@ -25,9 +25,7 @@ Without a "ram_code" key none of this runs and output is byte-for-byte unchanged
 import re
 from types import SimpleNamespace
 
-from capstone import Cs, CS_ARCH_M68K, CS_MODE_M68K_000
-
-from analyze import decode_asl_brief, decode_div_brief, decode_sbcd_memory, decode_control_target
+from analyze import new_disassembler, decode_asl_brief, decode_div_brief, decode_sbcd_memory, decode_control_target
 
 WORK_RAM_LO, WORK_RAM_HI = 0xFF0000, 0x1000000
 TERMINATORS = {'bra', 'jmp', 'rts', 'rte', 'rtr'}
@@ -158,7 +156,7 @@ def _is_control(base):
 def _decode_span(span, rom, error):
     """Recursive descent from the declared entries only, confined to the span.
     Returns (instructions, local_targets): instructions addr -> (mnemonic, op_str, size, bytes)."""
-    cs = Cs(CS_ARCH_M68K, CS_MODE_M68K_000)
+    cs = new_disassembler()
     image = bytes(rom.data[span.source_lo:span.source_hi])
     instructions, work = {}, sorted(span.entries)
     while work:
