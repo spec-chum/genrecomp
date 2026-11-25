@@ -252,6 +252,7 @@ Supported (emitted through `m68k_sync_exception(vector, stacked_pc, inline_pc)` 
 | `ILLEGAL` (`$4AFC` only) | 4 | the `ILLEGAL` instruction itself | resuming it inline would loop, so a handler must redirect |
 | `DIVU.W` / `DIVS.W` by zero | 5 | next instruction | source read once; C cleared (see below) |
 | privileged op in user mode (`MOVE <ea>,SR`, `ANDI/ORI/EORI #,SR`, `MOVE USP`, `RTE`) | 8 | the privileged instruction | the instruction is skipped |
+| `CHK.W <ea>,Dn` | 6 | next instruction | see "CHK" below |
 
 Contract: on entry the CPU is in supervisor mode with T cleared, the old SR and the stacked PC are
 pushed on the supervisor stack, and the handler must end with `RTE` (`m68k_rte()`). If the popped PC
@@ -269,10 +270,6 @@ behaved correctly (probes in the Scratch investigation, not all promoted to test
 
 Not supported:
 
-- `CHK`: emitted with the pre-existing legacy path (`recomp_m68k_exception(6)`), which stacks
-  `g_m68k.pc`. Generated code does not maintain that field, so the stacked PC is not the guest PC,
-  and the function always resumes inline after the handler regardless of the popped PC. Do not rely
-  on a taken CHK trap. Left as is on purpose (out of this milestone).
 - `TRAPV`, `RESET`, `STOP`: rejected at generation ("unsupported instruction or operand form").
 - Line A (`$Axxx`) and undecodable opcodes: Capstone does not decode them, so analysis stops the
   function there. Generation normally then fails with a non-adjacent fall-through error. That exact
@@ -285,6 +282,41 @@ Not supported:
   not an address error. Pre-existing.
 - Exception entry/exit cycle costs and IRQ timing relative to the instruction stream are not
   modelled. The only IRQ rule covered here is the critical-section deferral described below.
+
+CHK.W: traps when `Dn.w` is negative (N set) or when `Dn.w` is greater than the bound, compared as
+signed words (N cleared). The negative test comes first. A negative bound always causes a trap:
+N is set if `Dn.w` is negative, otherwise it is cleared. The bound is read exactly once
+(`(An)+` and `-(An)` update once, and `CHK Dn,Dn` aliasing is well defined: it traps only when `Dn` is
+negative). The stacked PC is the next instruction (extension words included) and the stacked SR
+carries the new N with the original system byte and X. After the handler's `RTE` the function resumes
+inline at that PC, or tail-jumps to a handler-written PC exactly like the other sources, so a
+redirect works.
+
+Indexed bounds, `d8(An,Xn)` and `d8(PC,Xn)`, are decoded from the instruction bytes
+(`decode_chk_brief`) with the 68000 brief extension word: always one word, extension bits 10-8
+ignored. Capstone applies 68020 rules to those bits, which lost `d8`, added a scale or consumed the
+following instructions. GPGX and Exodus both ignore the bits (source review). Other indexed
+instructions are not covered by this fix; only some have their own brief-extension decoders.
+
+Evidence: `test_chk_executes_through_the_runtime` runs the generated code against the production
+runtime in both privilege modes, plain and with a `$AB` logical-PC alias, from varied initial T,
+interrupt mask, X and N, with register, immediate, indirect, `(A7)+`, `-(A7)`, displacement,
+indexed, PC-relative and absolute bounds. The expected state follows Exodus
+(`Devices/M68000/CHK.h`, source review only, not executed). The unmodified GPGX Musashi core agrees
+**only partly**: it never clears N when `Dn.w` is greater than the bound. In a replay of the test's
+inputs (3776 runs, no logical-PC alias), the only differences in compared state were stacked and
+restored N in the 912 above-bound runs that started with N=1. Agreement above the bound with initial
+N=0 is therefore no evidence that N is cleared; that behaviour rests on the Exodus source (whose own
+comments ask for more flag testing), not on a differential result. An earlier 60-run GPGX comparison
+started every case with N=0 and has the same limitation.
+
+Only the defined state is claimed: Z, V and C are undefined on a 68000 and the generated code leaves
+them untouched (both references clear V and C but disagree on Z: GPGX sets it when `Dn.w` is zero,
+Exodus when `Dn.w` is negative, so Z is not a settled value), and N is left alone when no trap is
+taken. T is only checked as stacked, cleared for the handler and restored: trace exceptions are not
+modelled here and are disabled in the GPGX build. Cycle cost and a faulting (odd) bound address are
+not modelled. Both emulators are software references, not hardware captures, and the local
+SingleStepTests checkout has no CHK file.
 
 Divide-by-zero flags: the 68000 manual defines C as cleared and N, Z and V as undefined (X is
 unaffected). The generated code clears C and leaves N, Z and V as they were before the divide.
@@ -328,8 +360,8 @@ and RTE pop through the production bus, and fails if the guard is removed. Limit
   request (no replay of lower ones). `test_address_error_bus` covers direct, clock, critical-section
   deferral, instruction boundary, duplicate prevention and levels 1-6 at mask 7. Not claimed:
   hardware-accurate IPL edge/level-sensitive behaviour. The legacy `recomp_m68k_exception()`
-  frame path (used by CHK) does not use the frame critical guard and can be interrupted while
-  building or restoring a frame; that legacy path remains outside this fix.
+  frame path no longer has a generated caller (CHK now uses `m68k_sync_exception`); it still does
+  not use the frame critical guard and remains outside this fix.
 
 User-mode RTE as the last instruction of a function: the privilege handler may resume at the next
 PC, which `m68k_sync_exception` reports as an inline continuation. The generator now emits a checked

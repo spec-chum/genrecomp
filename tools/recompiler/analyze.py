@@ -243,6 +243,35 @@ def decode_div_brief(code, addr):
     return mnemonic, operands, 4, bytes(code[:4])
 
 
+def decode_chk_brief(code, addr):
+    """CHK.W indexed sources, d8(An,Xn) and d8(PC,Xn), with 68000 brief-extension semantics.
+
+    Capstone applies 68020 rules to extension bits 10-8: it can drop d8, add a scale or consume
+    following instructions. The 68000 form is always four bytes and ignores those bits.
+    """
+    if len(code) < 4:
+        return None
+    opcode = int.from_bytes(code[:2], 'big')
+    if (opcode & 0xF1C0) != 0x4180:
+        return None
+    mode, register = (opcode >> 3) & 7, opcode & 7
+    if mode != 6 and not (mode == 7 and register == 3):
+        return None
+    extension = int.from_bytes(code[2:4], 'big')
+    displacement = int.from_bytes(code[3:4], 'big', signed=True)
+    index_kind = 'a' if extension & 0x8000 else 'd'
+    index = (extension >> 12) & 7
+    index_size = 'l' if extension & 0x0800 else 'w'
+    if mode == 7:
+        base = 'pc'
+        disp = f'${(addr + 2 + displacement) & 0xFFFFFFFF:x}'
+    else:
+        base = f'a{register}'
+        disp = f'-${-displacement:x}' if displacement < 0 else f'${displacement:x}'
+    operands = f'{disp}({base}, {index_kind}{index}.{index_size}), d{(opcode >> 9) & 7}'
+    return 'chk.w', operands, 4, bytes(code[:4])
+
+
 class M68KAnalyzer:
     CALL_MNEMONICS = {'bsr', 'jsr'}
     UNCONDITIONAL_ENDS = {'bra', 'jmp', 'rts', 'rte', 'rtr'}
@@ -593,7 +622,8 @@ class M68KAnalyzer:
 
             self.visited.add(addr)
             code = bytes(self.rom.data[addr:min(addr+10, self.rom.size)])
-            brief = decode_asl_brief(code) or decode_div_brief(code, addr) or decode_sbcd_memory(code)
+            brief = (decode_asl_brief(code) or decode_div_brief(code, addr)
+                     or decode_chk_brief(code, addr) or decode_sbcd_memory(code))
             if brief:
                 if self._stop_at_excluded(start_addr, addr, brief[2]):
                     break

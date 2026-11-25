@@ -309,7 +309,7 @@ class M68KTranslator:
         if base == 'movep':
             return self._gen_movep(ops, size)
         if base == 'chk':
-            return self._gen_chk(ops)
+            return self._gen_chk(ops, addr, raw_bytes)
 
         # ---- Bit operations ----
         if base == 'btst':
@@ -1120,14 +1120,22 @@ class M68KTranslator:
             return f'{{ uint32_t _ea = {ea}; {dst_r} = {val}; }}'
         return None
 
-    def _gen_chk(self, ops):
-        """CHK <ea>,Dn: trap (vector 6) if Dn < 0 or Dn > bound."""
+    def _gen_chk(self, ops, addr, raw_bytes):
+        """CHK.W <ea>,Dn: vector 6 if Dn.w < 0 (N set) or Dn.w > bound.w (N cleared), signed.
+
+        The bound is read exactly once (so (An)+ / -(An) update once, and Dn may alias the
+        bound), before the compare. The stacked PC is the next instruction and the stacked SR
+        carries the new N. Z, V and C are undefined on a 68000 and are left untouched; N is
+        left untouched when no trap is taken. A negative bound always traps; N reflects whether
+        Dn.w is negative."""
         d = self._reg(ops[1])
-        if not d:
+        if not d or len(raw_bytes) < 2:
             return None
         bound = self._ea_read(ops[0], 16)
+        next_pc = self._logical_pc(f'0x{(addr + len(raw_bytes)) & 0xFFFFFFFF:08X}u')
         return (f'{{ int16_t _b = (int16_t)({bound}); int16_t _v = (int16_t){d}; '
-                f'if (_v < 0 || _v > _b) {{ g_m68k.flag_N = _v < 0; recomp_m68k_exception(6); }} }}')
+                f'if (_v < 0 || _v > _b) {{ g_m68k.flag_N = _v < 0; '
+                f'if (m68k_sync_exception(6, {next_pc}, {next_pc})) {{ return; }} }} }}')
 
     def _gen_link(self, ops):
         r = self._reg(ops[0])

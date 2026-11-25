@@ -93,6 +93,110 @@ int main(void) {
 }
 '''
 
+CHK_C_SOURCE = r'''#include <genrecomp/genrecomp.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "recomp_funcs.h"
+#define CHECK(c) do { if (!(c)) { fprintf(stderr, "alias=%u state=%u case=%u line=%d: %s\n", alias, state, current, __LINE__, #c); exit(2); } } while (0)
+static unsigned current, alias, state;
+static uint8_t memory[0x10000];
+static uint32_t map(uint32_t a) { a &= 0xFFFFFF; if (a >= 0xFF0000) a &= 0xFFFF; CHECK(a < sizeof memory); return a; }
+/* Bound reads are counted in total and before the first write (the exception frame may overlap the bound). */
+static unsigned bound_reads, early_reads, writes;
+static uint32_t bound_address, early_full;
+uint8_t bus_read8(uint32_t a) { return memory[map(a)]; }
+uint16_t bus_read16(uint32_t a) {
+    if (bound_address && (a & 0xFFFFFF) == bound_address) { bound_reads++; if (!writes) { early_reads++; early_full = a; } }
+    return (uint16_t)(bus_read8(a) << 8 | bus_read8(a + 1));
+}
+uint32_t bus_read32(uint32_t a) { return (uint32_t)bus_read16(a) << 16 | bus_read16(a + 2); }
+void bus_write8(uint32_t a, uint8_t v) { writes++; memory[map(a)] = v; }
+void bus_write16(uint32_t a, uint16_t v) { bus_write8(a, (uint8_t)(v >> 8)); bus_write8(a + 1, (uint8_t)v); }
+void bus_write32(uint32_t a, uint32_t v) { bus_write16(a, (uint16_t)(v >> 16)); bus_write16(a + 2, (uint16_t)v); }
+void bus_insn_begin(uint32_t pc) { (void)pc; }
+void bus_insn_end(uint32_t pc, unsigned extra) { (void)pc; (void)extra; }
+@FUNCTIONS@
+/* Z, V and C are undefined after CHK: they are masked out of every comparison. */
+#define DEFINED(sr) ((unsigned)(sr) & ~0x0007u)
+static const struct { uint32_t entry; int user; uint32_t d0, d1, a0, bound_at; uint16_t bound; int trap, n;
+                      uint32_t a0_final, redirect, stacked, full; int pcrel, sp_delta; } cases[] = {
+@ROWS@
+};
+/* Initial T (bit 15) and interrupt mask (bits 10-8), crossed with initial X (bit 4) and N (bit 3). */
+static const uint16_t systems[] = { 0x0000, 0x8000, 0x0500, 0x8700 };
+static const uint16_t ccrs[] = { 0x00, 0x08, 0x10, 0x18 };
+static unsigned handler_runs;
+static uint32_t redirect_to, seen_pc, seen_a7, seen_ssp, seen_usp;
+static uint16_t seen_sr;
+static bool seen_s, seen_t;
+static unsigned seen_mask;
+static void handler(void) {
+    handler_runs++;
+    seen_s = g_m68k.flag_S; seen_t = g_m68k.flag_T; seen_mask = g_m68k.int_mask; seen_a7 = g_m68k.a[7];
+    seen_usp = g_m68k.usp; seen_ssp = g_m68k.ssp;
+    seen_sr = bus_read16(g_m68k.a[7]); seen_pc = bus_read32(g_m68k.a[7] + 2);
+    if (redirect_to) bus_write32(g_m68k.a[7] + 2, redirect_to);
+    m68k_rte();
+}
+static void redirect_target(void) { g_m68k.d[3] = 9; }
+int main(void) {
+    for (alias = 0; alias < 2; alias++)
+    for (state = 0; state < 16; state++)
+    for (current = 0; current < sizeof cases / sizeof cases[0]; current++) {
+        uint32_t base = alias ? 0xAB000000u : 0;
+        int user = cases[current].user;
+        unsigned initial = (user ? 0u : 0x2000u) | systems[state / 4] | ccrs[state % 4];
+        uint32_t sp = user ? 0x3000u : 0x7000u;
+        uint32_t sp_final = sp + (uint32_t)cases[current].sp_delta;       /* A7 EA side effect */
+        uint32_t frame = (user ? 0x7000u : sp_final) - 6u;               /* below SSP, after the EA */
+        memset(memory, 0, sizeof memory); memset(&g_m68k, 0, sizeof g_m68k);
+        func_table_init(); m68k_address_error_reset();
+@REGISTER@
+        func_table_register(0x1100, redirect_target); func_table_register(0x0800, handler);
+        bus_write32(6 * 4, 0x800);
+        m68k_set_sr((uint16_t)initial);
+        g_m68k.usp = 0x3000; g_m68k.ssp = 0x7000; g_m68k.a[7] = sp;
+        g_m68k.a[0] = cases[current].a0; g_m68k.d[0] = cases[current].d0; g_m68k.d[1] = cases[current].d1;
+        g_m68k.d[2] = g_m68k.d[3] = 0;
+        bound_address = 0;
+        if (cases[current].bound_at) bus_write16(cases[current].bound_at, cases[current].bound);
+        bound_address = cases[current].bound_at; bound_reads = early_reads = writes = 0; early_full = 0;
+        handler_runs = 0;
+        redirect_to = cases[current].redirect ? base + cases[current].redirect : 0;
+        CHECK(func_table_call(base + cases[current].entry));
+        CHECK(g_m68k.a[0] == cases[current].a0_final);   /* EA side effect applied exactly once */
+        if (cases[current].bound_at) {
+            uint32_t at = cases[current].bound_at & 0xFFFFu;
+            int overlaps = cases[current].trap && at + 2 > frame && at < frame + 6;
+            CHECK(early_reads == 1);                     /* bound fetched once, before any frame write */
+            CHECK(overlaps || bound_reads == 1);
+            CHECK(early_full == cases[current].full + (cases[current].pcrel ? base : 0));  /* logical PC */
+        }
+        CHECK(g_m68k_bus_critical == 0 && g_m68k.a[7] == sp_final);
+        CHECK(user ? g_m68k.ssp == 0x7000u : g_m68k.usp == 0x3000u);         /* inactive bank untouched */
+        if (!cases[current].trap) {
+            CHECK(handler_runs == 0 && g_m68k.d[2] == 7 && g_m68k.d[3] == 0);
+            /* N is undefined without a trap; X, T, S and the mask are unchanged. */
+            CHECK((DEFINED(m68k_get_sr()) & ~0x08u) == (DEFINED(initial) & ~0x08u));
+            continue;
+        }
+        /* The new N replaces the initial N (cleared above the bound); everything else defined survives. */
+        unsigned expect = (DEFINED(initial) & ~0x08u) | (cases[current].n ? 0x08u : 0u);
+        CHECK(handler_runs == 1 && seen_s && !seen_t && seen_mask == ((initial >> 8) & 7u));
+        CHECK(seen_a7 == frame && seen_ssp == seen_a7 && seen_usp == (user ? sp_final : 0x3000u));
+        CHECK(DEFINED(seen_sr) == expect);               /* stacked SR: original system byte, X, new N */
+        CHECK(seen_pc == base + cases[current].stacked); /* next instruction, logical alias kept */
+        CHECK(DEFINED(m68k_get_sr()) == expect);         /* RTE restored the stacked SR */
+        CHECK(g_m68k.pc == base + (cases[current].redirect ? cases[current].redirect : cases[current].stacked));
+        if (cases[current].redirect) CHECK(g_m68k.d[2] == 0 && g_m68k.d[3] == 9);
+        else CHECK(g_m68k.d[2] == 7 && g_m68k.d[3] == 0);
+    }
+    printf("chk ok\n");
+    return 0;
+}
+'''
+
 
 class GenerationTests(unittest.TestCase):
     def setUp(self):
@@ -1800,11 +1904,12 @@ int main(void) {
 
     def _translate_raw(self, raw_hex, address, checked=True):
         from capstone import Cs, CS_ARCH_M68K, CS_MODE_M68K_000
-        from analyze import decode_div_brief
+        from analyze import decode_chk_brief, decode_div_brief
         translator = M68KTranslator(None, {})
         translator.checked_access = checked
         raw = bytes.fromhex(raw_hex)
         brief = decode_div_brief(raw, address) if (raw[0] & 0xF1) == 0x81 else None
+        brief = brief or decode_chk_brief(raw, address)
         if brief:
             mnemonic, operands, size = brief[:3]
         else:
@@ -2022,6 +2127,151 @@ int main(void) {
         self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
         run = subprocess.run([str(exe)], capture_output=True, text=True, timeout=15)
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+
+    def test_chk_emits_a_synchronous_vector_6_with_signed_compare_and_single_bound_read(self):
+        post = self._translate_raw('4198', 0x1000)   # CHK.W (A0)+,D0
+        self.assertEqual(post.count('m68k_read16_postinc(') + post.count('_postinc16('), 1)
+        self.assertIn('m68k_sync_exception(6, func_table_logical_pc(0x00001002u), '
+                      'func_table_logical_pc(0x00001002u))', post)
+        self.assertNotIn('recomp_m68k_exception', post)
+        self.assertIn('if (_v < 0 || _v > _b)', post)
+        # Stacked PC is the next instruction, including extension words.
+        self.assertIn('func_table_logical_pc(0x00001004u)', self._translate_raw('41a80002', 0x1000))
+        self.assertIn('func_table_logical_pc(0x00001004u)', self._translate_raw('41bc0007', 0x1000))
+
+    def test_chk_executes_through_the_runtime(self):
+        """CHK normal and both trap outcomes, handler resume and redirect, against the real runtime.
+
+        Every case runs in both privilege modes, plain and $AB-aliased, from every combination of
+        initial T, interrupt mask, X and N. Expected stacked PC and SR follow Exodus (CHK.h source:
+        PC set to the next instruction before the frame; N set for Dn < 0, tested before the bound;
+        N cleared for Dn > bound). GPGX/Musashi agrees on trap conditions and stacked PC but does
+        not clear N above the bound, so it is no evidence for that. Only X, N and the system byte
+        are compared: Z, V and C are undefined on a 68000 and differ between emulators, and N is
+        undefined without a trap. Trace is not modelled; T is only checked as saved and restored."""
+        compiler = shutil.which('gcc') or shutil.which('clang')
+        if compiler is None:
+            self.skipTest('CHK execution regression requires GCC or Clang')
+        W = 0xFFFF0000   # upper register bits must be ignored by the word compare
+        # (raw, d0, d1, a0, bound_at, bound, trap, n, a0_final, redirect)
+        # (An): 4190  (An)+: 4198  -(An): 41A0  d16(An): 41A8  D1: 4181  alias D0,D0: 4180  #imm: 41BC
+        cases = [
+            # Normal (no trap): inside, lower edge 0, upper edge equal to the bound, upper bits ignored.
+            ('4198', 5, 0, 0x2FFE, 0x2FFE, 10, 0, 0, 0x3000, 0),
+            ('4198', 0, 0, 0x2FFE, 0x2FFE, 10, 0, 0, 0x3000, 0),
+            ('4198', 10, 0, 0x2FFE, 0x2FFE, 10, 0, 0, 0x3000, 0),
+            ('4198', W | 0x7FFF, 0, 0x2FFE, 0x2FFE, 0x7FFF, 0, 0, 0x3000, 0),
+            ('4198', 0x10000, 0, 0x2FFE, 0x2FFE, 0, 0, 0, 0x3000, 0),    # low word 0, bound 0
+            # Dn < 0 (N set), tested before the bound: positive, negative and maximal bounds.
+            ('4198', 0x8000, 0, 0x2FFE, 0x2FFE, 10, 1, 1, 0x3000, 0),
+            ('4198', W | 0xFFFF, 0, 0x2FFE, 0x2FFE, 0x8000, 1, 1, 0x3000, 0),
+            ('4198', W | 0xFFFE, 0, 0x2FFE, 0x2FFE, 0xFFFF, 1, 1, 0x3000, 0),
+            ('4198', 0x8000, 0, 0x2FFE, 0x2FFE, 0x7FFF, 1, 1, 0x3000, 0),
+            # Dn > bound (N cleared): signed edges and negative bounds (even Dn = 0 traps).
+            ('4198', 11, 0, 0x2FFE, 0x2FFE, 10, 1, 0, 0x3000, 0),
+            ('4198', 0x7FFF, 0, 0x2FFE, 0x2FFE, 0x7FFE, 1, 0, 0x3000, 0),
+            ('4198', 0, 0, 0x2FFE, 0x2FFE, 0xFFFF, 1, 0, 0x3000, 0),     # bound -1
+            ('4198', 0, 0, 0x2FFE, 0x2FFE, 0x8000, 1, 0, 0x3000, 0),     # bound -32768
+            ('4198', 5, 0, 0x2FFE, 0x2FFE, 0xFFFB, 1, 0, 0x3000, 0),     # bound -5
+            # Handler redirect (no inline resume) for both trap kinds.
+            ('4198', 0x8000, 0, 0x2FFE, 0x2FFE, 10, 1, 1, 0x3000, 0x1100),
+            ('4198', 11, 0, 0x2FFE, 0x2FFE, 10, 1, 0, 0x3000, 0x1100),
+            # Other EA forms: one side effect, one read, correct next PC.
+            ('41a0', 11, 0, 0x3000, 0x2FFE, 10, 1, 0, 0x2FFE, 0),
+            ('41a0', 5, 0, 0x3000, 0x2FFE, 10, 0, 0, 0x2FFE, 0),
+            ('41a80002', 11, 0, 0x2FFC, 0x2FFE, 10, 1, 0, 0x2FFC, 0),
+            ('41a80002', 0x8000, 0, 0x2FFC, 0x2FFE, 10, 1, 1, 0x2FFC, 0),
+            ('4190', 11, 0, 0x2FFE, 0x2FFE, 10, 1, 0, 0x2FFE, 0),
+            # Register and immediate bounds.
+            ('4181', 11, 10, 0x3000, 0, 0, 1, 0, 0x3000, 0),
+            ('4181', 5, W | 10, 0x3000, 0, 0, 0, 0, 0x3000, 0),
+            ('4181', 0, 0x8000, 0x3000, 0, 0, 1, 0, 0x3000, 0),          # D1 bound negative
+            ('41bc000a', 11, 0, 0x3000, 0, 0, 1, 0, 0x3000, 0),
+            ('41bc8000', 0, 0, 0x3000, 0, 0, 1, 0, 0x3000, 0),           # immediate bound negative
+            # Source/destination alias: CHK D0,D0 traps only when negative (N set).
+            ('4180', 0x7FFF, 0, 0x3000, 0, 0, 0, 0, 0x3000, 0),
+            ('4180', 0, 0, 0x3000, 0, 0, 0, 0, 0x3000, 0),
+            ('4180', 0x8000, 0, 0x3000, 0, 0, 1, 1, 0x3000, 0),
+            ('4180', W | 0xFFFF, 0, 0x3000, 0, 0, 1, 1, 0x3000, 0),
+        ]
+        # D0 against a bound of 10: no trap, above the bound, negative, and a redirected trap.
+        outcomes = ((5, 10, 0, 0, 0), (11, 10, 1, 0, 0), (0x8000, 10, 1, 1, 0), (11, 10, 1, 0, 0x1100))
+        # A7 as the bound pointer: (raw, bound address - active SP, A7 change). The bound is on the
+        # active stack (USP or SSP); a supervisor (A7)+ frame then overwrites it.
+        a7_forms = (('419f', 0, 2), ('41a7', -2, -2))
+        # (raw, d1, a0, bound address, full bus address); ('pc', k) is k bytes from the CHK opcode.
+        ea_forms = (
+            ('41a8fffe', 0, 0x3000, 0x2FFE, 0x2FFE),                  # -2(A0)
+            ('41b01002', 0x1234FFFE, 0x2FFE, 0x2FFE, 0x2FFE),         # 2(A0,D1.W), negative word index
+            ('41b018fe', 0x1002, 0x1FFE, 0x2FFE, 0x2FFE),             # -2(A0,D1.L)
+            ('41b08000', 0, 0x17FF, 0x2FFE, 0x2FFE),                  # 0(A0,A0.W)
+            # Extension bits 10-8 are ignored on a 68000 (Capstone applies 68020 rules to them).
+            ('41b01102', 0x1234FFFE, 0x2FFE, 0x2FFE, 0x2FFE),
+            ('41b01120', 0x1234FFFE, 0x2FDC, 0x2FFA, 0x2FFA),
+            ('41b01202', 0x1234FFFE, 0x2FFE, 0x2FFE, 0x2FFE),
+            ('41b01702', 0x1234FFFE, 0x2FFE, 0x2FFE, 0x2FFE),
+            ('41b82ffe', 0, 0, 0x2FFE, 0x2FFE),                       # abs.W
+            ('41b88000', 0, 0, 0xFF8000, 0xFFFF8000),                 # abs.W, sign extended
+            ('41b900002ffe', 0, 0, 0x2FFE, 0x2FFE),                   # abs.L
+            ('41b900ff2000', 0, 0, 0xFF2000, 0xFF2000),
+            ('41ba0020', 0, 0, ('pc', 0x22), None),                   # d16(PC), forward and back
+            ('41baffe0', 0, 0, ('pc', -0x1E), None),
+            ('41bb1010', 0x1234FFFE, 0, ('pc', 0x10), None),          # d8(PC,D1.W)
+            ('41bb18f0', 0x20, 0, ('pc', 0x12), None),                # d8(PC,D1.L)
+            ('41bb8000', 0, 0x20, ('pc', 0x22), None),                # d8(PC,A0.W)
+            ('41bb1210', 0x1234FFFE, 0, ('pc', 0x10), None),          # PC forms with bits 10-8 set
+            ('41bb1510', 0x1234FFFE, 0, ('pc', 0x10), None),
+            ('41bb1120', 0x1234FFFE, 0, ('pc', 0x20), None),
+        )
+        # Each run: (raw, values(entry, user) -> d0, d1, a0, a0_final, bound_at, full, pcrel, bound,
+        # sp_delta, trap, n, redirect).
+        def table_row(d0, d1, a0, bound_at, bound, trap, n, a0_final, redirect):
+            return lambda entry, user: (d0, d1, a0, a0_final, bound_at, bound_at, 0, bound, 0, trap, n, redirect)
+
+        def a7_row(offset, delta, d0, bound, trap, n, redirect):
+            def values(entry, user):
+                at = (0x3000 if user else 0x7000) + offset
+                return d0, 0, 0x1234, 0x1234, at, at, 0, bound, delta, trap, n, redirect
+            return values
+
+        def ea_row(d1, a0, where, full, d0, bound, trap, n, redirect):
+            def values(entry, user):
+                pcrel = isinstance(where, tuple)
+                at = entry + where[1] if pcrel else where
+                return d0, d1, a0, a0, at, at if pcrel else full, int(pcrel), bound, 0, trap, n, redirect
+            return values
+
+        runs = [(case[0], table_row(*case[1:])) for case in cases]
+        runs += [(raw, a7_row(offset, delta, *outcome)) for raw, offset, delta in a7_forms for outcome in outcomes]
+        runs += [(raw, ea_row(*form, *outcome)) for raw, *form in ea_forms for outcome in outcomes]
+        bodies, rows = [], []
+        for i, (raw, values) in enumerate(runs):
+            entry = 0x4000 + 0x40 * i
+            bodies.append(f'static void c{i}(void) {{\n{self._translate_raw(raw, entry)}\n'
+                          '    g_m68k.d[2] = 7;\n}')
+            stacked = entry + len(raw) // 2
+            for user in (0, 1):   # both privilege modes; entries are shared
+                d0, d1, a0, a0_final, bound_at, full, pcrel, bound, delta, trap, n, redirect = values(entry, user)
+                fields = (entry, user, d0, d1, a0, bound_at, bound, trap, n, a0_final, redirect, stacked, full)
+                rows.append('{' + ','.join(f'0x{v:X}u' for v in fields) + f',{pcrel},{delta}}}')
+        self.assertLess(0x4000 + 0x40 * len(runs), 0x6F00)   # entries (and PC bounds) stay below the stacks
+        register = '\n'.join(f'        func_table_register(0x{0x4000 + 0x40 * i:X}, c{i});' for i in range(len(runs)))
+        generator = CodeGenerator(None, None, None, str(self.root))
+        generator._generate_registration([])
+        (self.root / 'recomp_funcs.h').write_text(generator.sources['recomp_funcs.h'])
+        source = self.root / 'chk_exceptions.c'
+        exe = self.root / ('chk_exceptions.exe' if sys.platform == 'win32' else 'chk_exceptions')
+        source.write_text(CHK_C_SOURCE.replace('@FUNCTIONS@', '\n'.join(bodies))
+                          .replace('@ROWS@', ',\n'.join(rows)).replace('@REGISTER@', register), encoding='utf-8')
+        repo = Path(__file__).resolve().parents[2]
+        build = subprocess.run([compiler, '-std=c17', '-O1', '-I', str(repo / 'include'), str(source),
+                                str(repo / 'src/m68k.c'), str(repo / 'src/func_table.c'),
+                                str(repo / 'src/address_error.c'), '-o', str(exe)],
+                               capture_output=True, text=True, timeout=120)
+        self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
+        run = subprocess.run([str(exe)], capture_output=True, text=True, timeout=15)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertIn('chk ok', run.stdout)
 
     def test_division_brief_extensions_preserve_next_instruction(self):
         for raw, mnemonic, operands in (

@@ -6,9 +6,11 @@ import os
 import struct
 import sys
 import tempfile
+from types import SimpleNamespace
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import analyze  # noqa: E402
+import ramcode  # noqa: E402
 from generate import M68KTranslator  # noqa: E402
 
 
@@ -193,7 +195,53 @@ def test_sbcd_memory_decode():
     print('test_analyze sbcd memory: ok')
 
 
+def test_chk_brief_decode():
+    # (code, operands): CHK.W indexed with extension bits 10-8 set, which Capstone reads as 68020 forms.
+    # Each is four bytes, keeps d8 and takes no scale, so the following RTS stays at $204.
+    cases = (
+        ('43b00010', '$10(a0, d0.w), d1'),
+        ('43b00110', '$10(a0, d0.w), d1'),           # full-format bit: Capstone drops d8
+        ('43b00120', '$20(a0, d0.w), d1'),           # Capstone consumes the next word as a displacement
+        ('43b09ffe', '-$2(a0, a1.l), d1'),
+        ('4fb7f780', '-$80(a7, a7.w), d7'),
+        ('43bb0004', '$206(pc, d0.w), d1'),
+        ('43bb0204', '$206(pc, d0.w), d1'),          # Capstone adds a scale
+        ('43bb0104', '$206(pc, d0.w), d1'),          # Capstone prints an unusable operand
+        ('43bb97fc', '$1fe(pc, a1.w), d1'),
+    )
+    for code, operands in cases:
+        raw = bytes.fromhex(code + '4e75')
+        path = rom_with(raw)
+        try:
+            a = analyze.M68KAnalyzer(analyze.GenesisROM(path))
+            a.analyze()
+            assert a.instructions[0x200] == ('chk.w', operands, 4, raw[:4]), (code, a.instructions[0x200])
+            assert a.instructions[0x204][0] == 'rts', (code, a.instructions)
+        finally:
+            os.unlink(path)
+        # RAM code has its own decode loop; PC-relative targets are in its run addresses.
+        span = ramcode.RamCodeSpan(0, len(raw), 0xFF0000, {0xFF0000: 'entry'})
+        found = ramcode._decode_span(span, SimpleNamespace(data=raw), ValueError)
+        ram_operands = operands.replace('$206(pc', '$ff0006(pc').replace('$1fe(pc', '$fefffe(pc')
+        assert found[0xFF0000] == ('chk.w', ram_operands, 4, raw[:4]), (code, found)
+        assert found[0xFF0004][0] == 'rts', (code, found)
+    # Only word CHK with the two indexed EAs is claimed, and a truncated extension is left to Capstone.
+    claimed = {word for word in range(0x10000)
+               if analyze.decode_chk_brief(word.to_bytes(2, 'big') + b'\x00\x00', 0x200)}
+    expected = {0x4180 | dn << 9 | ea for dn in range(8) for ea in (*range(0x30, 0x38), 0x3B)}
+    assert claimed == expected, sorted(map(hex, claimed ^ expected))
+    assert analyze.decode_chk_brief(b'\x43\xb0\x00', 0x200) is None
+    # Every extension word: four bytes, and bits 10-8 never change the operand.
+    for opcode in (0x43B0, 0x43BB):
+        for extension in range(0x10000):
+            decode = [analyze.decode_chk_brief(struct.pack('>HH', opcode, e), 0x200)[1:3]
+                      for e in (extension, extension & ~0x0700)]
+            assert decode[0] == decode[1] and decode[0][1] == 4, (hex(opcode), hex(extension), decode)
+    print('test_analyze chk brief: ok')
+
+
 if __name__ == '__main__':
     main()
     test_omit_vectors()
     test_sbcd_memory_decode()
+    test_chk_brief_decode()
