@@ -2093,11 +2093,14 @@ int main(void) {
                                                           address, address + size))
 
     def test_address_error_support_matrix_emission(self):
-        # (raw, stacked-PC offset, accessor) for every wired form; PC-relative DIVS/DIVU is program space.
+        # (raw, stacked-PC offset, accessor) for every wired form; PC-relative DIV/MUL is program space.
         wired = [
             ('e1d0', 2, 'm68k_read16('), ('e1d8', 2, 'm68k_read16('), ('e1e0', 4, 'm68k_read16('),
             ('e1e80004', 2, 'm68k_read16('), ('e1f00004', 2, 'm68k_read16('),
             ('e1f82001', 4, 'm68k_read16('), ('e1f900002001', 6, 'm68k_read16('),
+            ('e0d0', 2, 'm68k_read16('), ('e2d0', 2, 'm68k_read16('), ('e3d0', 2, 'm68k_read16('),
+            ('e4d0', 2, 'm68k_read16('), ('e5d0', 2, 'm68k_read16('),
+            ('e6d0', 2, 'm68k_read16('), ('e7d0', 2, 'm68k_read16('),
             ('83d0', 2, 'm68k_read16('), ('83d8', 2, 'm68k_read16_postinc('), ('83e0', 4, 'm68k_read16_predec('),
             ('83e80004', 2, 'm68k_read16('), ('83f00004', 2, 'm68k_read16('),
             ('83f82001', 4, 'm68k_read16('), ('83f900002001', 6, 'm68k_read16('),
@@ -2106,6 +2109,16 @@ int main(void) {
             ('82e80004', 2, 'm68k_read16('), ('82f00004', 2, 'm68k_read16('),
             ('82f82001', 4, 'm68k_read16('), ('82f900002001', 6, 'm68k_read16('),
             ('82fa0001', 2, 'm68k_read16_program('), ('82fb0001', 2, 'm68k_read16_program('),
+            ('c0d0', 2, 'm68k_read16('), ('c0d8', 2, 'm68k_read16_postinc('), ('c0e0', 4, 'm68k_read16_predec('),
+            ('c0e80004', 2, 'm68k_read16('), ('c0f00004', 2, 'm68k_read16('),
+            ('c0f82001', 4, 'm68k_read16('), ('c0f900002001', 6, 'm68k_read16('),
+            ('c0fa0001', 2, 'm68k_read16_program('), ('c0fb0001', 2, 'm68k_read16_program('),
+            ('c1d0', 2, 'm68k_read16('), ('c1d8', 2, 'm68k_read16_postinc('), ('c1e0', 4, 'm68k_read16_predec('),
+            ('c1e80004', 2, 'm68k_read16('), ('c1f00004', 2, 'm68k_read16('),
+            ('c1f82001', 4, 'm68k_read16('), ('c1f900002001', 6, 'm68k_read16('),
+            ('c1fa0001', 2, 'm68k_read16_program('), ('c1fb0001', 2, 'm68k_read16_program('),
+            ('4e50fff8', 0, 'm68k_address_error('), ('4e58', 4, 'm68k_read32('),
+            ('4850', 0, 'm68k_write32_predec('), ('48782004', 0, 'm68k_write32_predec('),
             ('3010', 2, 'm68k_read16('), ('2010', 2, 'm68k_read32('),
             ('3080', 2, 'm68k_write16('), ('2080', 2, 'm68k_write32('),
         ]
@@ -2120,9 +2133,10 @@ int main(void) {
                 self.assertNotIn('m68k_insn_meta', raw_code)
                 self.assertNotIn('m68k_read', raw_code)
                 self.assertNotIn('m68k_write', raw_code)
-        # Everything outside the narrow matrix keeps raw accesses and gets no metadata:
-        # other families (ADD, MULS, MULU, LSL memory), MOVE with other EAs/sizes/directions.
-        for raw in ('d050', 'c1d0', 'c2d0', 'e3d0', '3018', '30280004', '1010', '3290', '3ad0'):
+                self.assertNotIn('m68k_address_error', raw_code)
+        # Everything outside the current matrix keeps raw accesses and gets no metadata:
+        # other families (ADD), MOVE with other EAs/sizes/directions.
+        for raw in ('d050', '3018', '30280004', '1010', '3290', '3ad0'):
             with self.subTest(unwired=raw):
                 code = self._translate_raw(raw, 0x1000)
                 self.assertNotIn('m68k_insn_meta', code)
@@ -2154,10 +2168,11 @@ int main(void) {
         idx = 0x2001 + 4 + 0x3344   # d8/d16 + sign-extended D0.w (D0 = $11223344)
         # zero: the source word at the odd EA is $0000, so a missed fault would take vector 5 instead.
         def spec(name, raw, a0, offset, a0_fault=None, address=None, rw='r', program=False, user=False,
-                 ccr=0x1F, sccr=None, fault=True, zero=False, checked=True):
+                 ccr=0x1F, sccr=None, fault=True, zero=False, checked=True, usp=0x3000, usp_fault=None):
             return dict(name=name, raw=raw, a0=a0, offset=offset, rw=rw, program=program, user=user, ccr=ccr,
                         a0_fault=a0 if a0_fault is None else a0_fault, address=a0 if address is None else address,
-                        sccr=ccr if sccr is None else sccr, fault=fault, zero=zero, checked=checked)
+                        sccr=ccr if sccr is None else sccr, fault=fault, zero=zero, checked=checked,
+                        usp=usp, usp_fault=usp if usp_fault is None else usp_fault)
         cases = [
             spec('asl (a0)', 'e1d0', 0x2001, 2), spec('asl (a0)+', 'e1d8', 0x2001, 2, 0x2003),
             spec('asl -(a0)', 'e1e0', 0x2003, 4, 0x2001, 0x2001), spec('asl d16', 'e1e80004', 0x2001, 2, address=0x2005),
@@ -2190,12 +2205,35 @@ int main(void) {
             spec('move.w d0,(a0)', '3080', 0x2001, 2, rw='w', sccr=0x10),
             spec('move.l d0,(a0)', '2080', 0x2001, 2, rw='w', sccr=0x10),
             spec('move.w user (a0),d0', '3010', 0x2001, 2, user=True),
+            # Milestone C1: MULU/MULS (all 9 EAs + user), all 7 remaining memory shifts/rotates, LINK/UNLK/PEA.
+            spec('mulu (a0)', 'c0d0', 0x2001, 2), spec('mulu (a0)+', 'c0d8', 0x2001, 2, 0x2003),
+            spec('mulu -(a0)', 'c0e0', 0x2003, 4, 0x2001, 0x2001), spec('mulu d16', 'c0e80004', 0x2001, 2, address=0x2005),
+            spec('mulu idx', 'c0f00004', 0x2001, 2, address=idx), spec('mulu abs.w', 'c0f82001', 0x2000, 4, address=0x2001),
+            spec('mulu abs.l', 'c0f900002001', 0x2000, 6, address=0x2001),
+            spec('mulu d16(pc)', 'c0fa0001', 0x2000, 2, address='pc', program=True),
+            spec('mulu d8(pc,xn)', 'c0fb0001', 0x2000, 2, address='pc+d0', program=True),
+            spec('muls (a0)', 'c1d0', 0x2001, 2), spec('muls (a0)+', 'c1d8', 0x2001, 2, 0x2003),
+            spec('muls -(a0)', 'c1e0', 0x2003, 4, 0x2001, 0x2001), spec('muls abs.l', 'c1f900002001', 0x2000, 6, address=0x2001),
+            spec('muls user d16(pc)', 'c1fa0001', 0x2000, 2, address='pc', program=True, user=True),
+            spec('asr (a0)', 'e0d0', 0x2001, 2), spec('lsr (a0)+', 'e2d8', 0x2001, 2, 0x2003),
+            spec('lsl -(a0)', 'e3e0', 0x2003, 4, 0x2001, 0x2001), spec('roxr d16', 'e4e80004', 0x2001, 2, address=0x2005),
+            spec('roxl idx', 'e5f00004', 0x2001, 2, address=idx), spec('ror abs.w', 'e6f82001', 0x2000, 4, address=0x2001),
+            spec('rol abs.l', 'e7f900002001', 0x2000, 6, address=0x2001),
+            spec('unlk a0 sup', '4e58', 0x2001, 4, address=0x2001),
+            spec('unlk a0 user', '4e58', 0x2001, 4, address=0x2001, user=True),
+            spec('unlk a7 user', '4e5f', 0x2000, 4, address=0x3001, user=True, usp=0x3001, usp_fault=0x3001),
+            spec('link a0 user', '4e50fff8', 0x2000, 0, a0_fault=0x2FFD, address=0x2FFD, rw='w', user=True, usp=0x3001, usp_fault=0x3001),
+            spec('link a7 user', '4e57fff8', 0x2000, 0, address=0x2FFD, rw='w', user=True, usp=0x3001, usp_fault=0x2FFD),
+            spec('pea (a0) user', '4850', 0x2000, 0, address=0x2FFD, rw='w', user=True, usp=0x3001, usp_fault=0x2FFD),
+            spec('pea abs.w user', '48782004', 0x2000, 0, address=0x2FFD, rw='w', user=True, usp=0x3001, usp_fault=0x2FFD),
             # Not wired: no vector 3, the raw odd access happens and the instruction completes.
             spec('control add.w (a0),d0', 'd050', 0x2001, 2, fault=False),
             spec('control move.w (a0)+,d0', '3018', 0x2001, 2, fault=False),
-            spec('control muls.w (a0),d0', 'c1d0', 0x2001, 2, fault=False),
-            # The checked_access opt-out keeps the raw odd DIVU read.
+            # The checked_access opt-out keeps the raw odd reads/writes.
             spec('control divu (a0) unchecked', '82d0', 0x2001, 2, fault=False, checked=False),
+            spec('control mulu (a0) unchecked', 'c0d0', 0x2001, 2, fault=False, checked=False),
+            spec('control lsl (a0) unchecked', 'e3d0', 0x2001, 2, fault=False, checked=False),
+            spec('control unlk a0 unchecked', '4e58', 0x2001, 4, fault=False, checked=False),
         ]
         rows, bodies = [], []
         for i, case in enumerate(cases):
@@ -2211,7 +2249,7 @@ int main(void) {
             rows.append('{' + f'0x{entry:X},0x{case["a0"]:X},0x{case["a0_fault"]:X},{int(case["user"])},'
                         f'{int(case["fault"])},0x{entry + case["offset"]:X},0x{address:X},0x{ssw:04X},'
                         f'0x{int(case["raw"][:4], 16):04X},0x{case["ccr"]:X},0x{case["sccr"]:X},'
-                        f'{int(case["zero"])}' + '}')
+                        f'{int(case["zero"])},0x{case["usp"]:X},0x{case["usp_fault"]:X}' + '}')
         # Generated vector-3 handler: MOVE.L #$900,(10,A7); ADDQ.L #8,A7; RTE (rewrites the stacked PC).
         handler = '\n'.join(self._translate_raw(raw, address) for raw, address in
                             (('2f7c00000900000a', 0x800), ('508f', 0x808), ('4e73', 0x80a)))
@@ -2570,9 +2608,9 @@ int main(void) {
         source (and update an aliased An) in its own statement; MOVEP reads bytes one statement each."""
         emitted = {name: self._translate_raw(raw, 0x200) for name, raw in self.SEQUENCING_CASES}
         self.assertEqual(emitted['unlk_a7'].strip(),
-                         '{ g_m68k.a[7] = g_m68k.a[7]; uint32_t _unlk = bus_read32(g_m68k.a[7]); '
-                         'g_m68k.a[7] += 4; g_m68k.a[7] = _unlk; }')
-        self.assertIn('g_m68k.a[7] += 4; g_m68k.a[6] = _unlk;', emitted['unlk_a6'])
+                         '{ uint32_t _sp = g_m68k.a[7]; m68k_insn_meta_phys(0x000204u, 0x4E5Fu); '
+                         'uint32_t _unlk = m68k_read32(_sp); g_m68k.a[7] = _sp + 4u; g_m68k.a[7] = _unlk; }')
+        self.assertIn('g_m68k.a[7] = _sp + 4u; g_m68k.a[6] = _unlk;', emitted['unlk_a6'])
         self.assertNotIn('+= 1', emitted['nbcd_ind'])
         self.assertNotIn('-= 1', emitted['nbcd_ind'])
         self.assertIn('uint32_t _ea = g_m68k.a[0]; uint8_t _t = bus_read8(_ea); g_m68k.a[0] += 1; M68K_NBCD(_t); '
@@ -2629,6 +2667,8 @@ static uint32_t log_addr[16]; static char log_kind[16]; static unsigned log_coun
 static uint32_t map(uint32_t a) { a &= 0xFFFFFFu; CHECK(a >= 0xFF0000u); return a & 0xFFFFu; }
 static void note(char kind, uint32_t a) { CHECK(log_count < 16); log_kind[log_count] = kind; log_addr[log_count++] = a & 0xFFFFFFu; }
 uint8_t bus_read8(uint32_t a) { note('r', a); return memory[map(a)]; }
+uint32_t func_table_logical_pc(uint32_t p) { return p; }
+_Noreturn void m68k_address_error(uint32_t a, bool r, bool p) { (void)a; (void)r; (void)p; CHECK(0); exit(3); }
 uint16_t bus_read16(uint32_t a) { note('R', a); return (uint16_t)(memory[map(a)] << 8 | memory[map(a + 1)]); }
 uint32_t bus_read32(uint32_t a) {
     note('L', a);

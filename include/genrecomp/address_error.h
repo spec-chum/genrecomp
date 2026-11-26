@@ -125,6 +125,42 @@ static inline uint16_t m68k_read16_predec(unsigned n) {
     return m68k_read16(g_m68k.a[n]);
 }
 
+/* Longword reads and word/long writes with An side effects. SingleStepTests MOVE.l, MOVEA.l and
+ * MOVE.w agree with WinUAE here: a faulting (An)+ access leaves An unchanged (unlike the word
+ * (An)+ read above); on the aligned path An advances after the access. A faulting -(An) access
+ * has already decremented An and reports the decremented address.
+ * m68k_write32_predec writes the high word first at An-4. It matches PEA (WinUAE: A7 is already
+ * A7-4 at the fault), NOT MOVE.L Dn,-(An): there the 68000 writes the low word first, faults at
+ * An-2 and leaves An unchanged (SingleStepTests), nor LINK, which restores A7 (WinUAE). */
+static inline uint32_t m68k_read32_postinc(unsigned n) {
+    uint32_t a = g_m68k.a[n];
+    uint32_t v = m68k_read32(a);
+    g_m68k.a[n] = a + 4u;
+    return v;
+}
+static inline uint32_t m68k_read32_predec(unsigned n) {
+    g_m68k.a[n] -= 4u;
+    return m68k_read32(g_m68k.a[n]);
+}
+static inline void m68k_write16_postinc(unsigned n, uint16_t v) {
+    uint32_t a = g_m68k.a[n];
+    m68k_write16(a, v);
+    g_m68k.a[n] = a + 2u;
+}
+static inline void m68k_write16_predec(unsigned n, uint16_t v) {
+    g_m68k.a[n] -= 2u;
+    m68k_write16(g_m68k.a[n], v);
+}
+static inline void m68k_write32_postinc(unsigned n, uint32_t v) {
+    uint32_t a = g_m68k.a[n];
+    m68k_write32(a, v);
+    g_m68k.a[n] = a + 4u;
+}
+static inline void m68k_write32_predec(unsigned n, uint32_t v) {
+    g_m68k.a[n] -= 4u;
+    m68k_write32(g_m68k.a[n], v);
+}
+
 /* The RTE seam; generated code: { m68k_rte(); return; } */
 void m68k_rte(void);
 

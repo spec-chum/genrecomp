@@ -27,7 +27,7 @@ _Noreturn void recomp_m68k_privilege_violation(uint32_t pc) { fprintf(stderr, "p
 
 typedef void (*fn)(void);
 typedef struct { uint32_t entry, a0, a0_fault; unsigned user, fault; uint32_t stacked_pc, address;
-                 uint16_t ssw, opcode, ccr, sccr; unsigned zero; } Case;
+                 uint16_t ssw, opcode, ccr, sccr; unsigned zero; uint32_t usp, usp_fault; } Case;
 #include "forms_cases.h"   /* case_N() bodies, generated_handler(), functions[], cases[] */
 static void resume(void) { g_m68k.d[5] = 0x7777; }
 /* Vector 5 must never be taken: an odd zero divisor is an address error first. */
@@ -60,7 +60,7 @@ int main(void) {
         func_table_register(0xA00, divide_by_zero);
         memset(&g_m68k, 0, sizeof(g_m68k));
         m68k_set_sr((uint16_t)((c->user ? 0x0000 : 0x2000) | 0x0300 | c->ccr));
-        g_m68k.usp = 0x3000; g_m68k.ssp = 0x7000; g_m68k.a[7] = c->user ? 0x3000 : 0x7000;
+        g_m68k.usp = c->usp; g_m68k.ssp = 0x7000; g_m68k.a[7] = c->user ? c->usp : 0x7000;
         g_m68k.a[0] = c->a0; g_m68k.d[0] = 0x11223344u; g_m68k.d[1] = 0x00010000u;
         for (unsigned n = 2; n < 8; n++) g_m68k.d[n] = 0x01010101u * n;
         g_m68k.d[5] = 0; g_m68k.d[6] = 0;
@@ -80,7 +80,7 @@ int main(void) {
         CHECK(seen.d[0] == 0x11223344u && seen.d[1] == 0x00010000u);     /* destination untouched */
         CHECK(odd_beats == 0 && !memcmp(before, memory + 0x2000, 16));   /* no backend access/write */
         CHECK(g_m68k.d[6] == 0 && g_m68k.d[5] == 0x7777);                /* abandoned; $900 resumed */
-        CHECK(g_m68k.flag_S == !c->user && g_m68k.a[7] == (c->user ? 0x3000u : 0x7000u));
+        CHECK(g_m68k.flag_S == !c->user && g_m68k.a[7] == (c->user ? c->usp_fault : 0x7000u));
         CHECK(!c->user || g_m68k.ssp == 0x7000);
     }
     return 0;

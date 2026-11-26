@@ -84,26 +84,39 @@ class M68KTranslator:
     #
     # Only these forms use checked accessors with per-access metadata; every other
     # instruction/EA keeps raw bus_* accesses and silently accepts odd addresses.
-    #   * ASL.W <ea> (memory, RMW): modes (An) (An)+ -(An) d16(An) d8(An,Xn) abs.w abs.l.
-    #   * DIVS.W and DIVU.W <ea>,Dn: the same plus d16(PC) and d8(PC,Xn) (program-space FC 2/6).
-    #     MULS/MULU, ADD and every other family are NOT wired.
+    #   * ASL/ASR/LSL/LSR/ROL/ROR/ROXL/ROXR.W <ea> (memory, RMW, opcode & $F8C0 == $E0C0):
+    #     modes (An) (An)+ -(An) d16(An) d8(An,Xn) abs.w abs.l.
+    #   * DIVS.W, DIVU.W, MULS.W and MULU.W <ea>,Dn: the same plus d16(PC) and d8(PC,Xn)
+    #     (program-space FC 2/6). ADD and every other ALU family are NOT wired.
     #   * MOVE.W/MOVE.L (An),Dn and Dn,(An) only (no other EA, MOVEA or memory-to-memory).
+    #   * LINK An,#d16 and PEA <ea> (the long push), UNLK An (the long pop); see below.
     # The stacked PC is "instruction address + offset" by EA mode. That table is verified
-    # against local SingleStepTests ASL.w and DIVS ONLY (all 1,261 address errors); DIVU.W
-    # reuses the DIVS row because WinUAE's 68000 DIVU/DIVS handlers have identical fault
-    # prologues for all nine memory EAs and GPGX uses the same operand fetch (no local SST
-    # DIVU file). ADD.w shows mixed offsets and must not reuse it. The MOVE offset (+2) is
-    # observed from GPGX on the fixture, not from SingleStepTests.
+    # against local SingleStepTests ASL.w, DIVS, DIVU, MULU, MULS and LSL.w (all their address
+    # errors). WinUAE's 68000 handlers have identical fault prologues for all nine memory EAs of
+    # DIVU/DIVS/MULU/MULS and for all seven of the eight memory shift/rotate families; GPGX uses
+    # the same operand fetch. ADD.w shows mixed offsets and must not reuse it. The MOVE offset
+    # (+2) is observed from GPGX on the fixture, not from SingleStepTests.
     # Side effects at the fault (SST): (An)+ is already incremented by 2, -(An) already
     # decremented by 2, D registers and CCR unchanged, the write of an RMW never happens.
+    # Stack forms (local SST has no odd-A7 LINK/PEA vector, so those two are WinUAE only):
+    #   * UNLK An: read fault at An, An and A7 unchanged, stacked PC +4 (SST UNLINK, 1,115
+    #     vectors; WinUAE stacks +2). In supervisor mode A7 is still the even SSP, so the
+    #     frame stacks cleanly; UNLK A7 with an odd SSP is the runtime's fail-closed odd-SSP case.
+    #   * LINK An: write fault at A7-4 with An = A7-4 and A7 unchanged (LINK A7: A7 = A7-4),
+    #     stacked PC +0 (WinUAE op_4e50 restores A7 and loads An before exception 3).
+    #   * PEA <ea>: write fault at A7-4 with A7 already A7-4, stacked PC +0 for every EA.
     # ----------------------------------------------------------------
     ADDRESS_ERROR_PC_OFFSET = {
         # (mode, register-if-mode-7): stacked PC minus instruction address
         (2, 0): 2, (3, 0): 2, (4, 0): 4, (5, 0): 2, (6, 0): 2,
         (7, 0): 4, (7, 1): 6,
-        (7, 2): 2, (7, 3): 2,   # PC-relative: DIVS/DIVU only (ASL has no PC-relative form)
+        (7, 2): 2, (7, 3): 2,   # PC-relative: DIVS/DIVU/MULS/MULU only (no memory-shift form)
     }
     ADDRESS_ERROR_PROGRAM_EA = ((7, 2), (7, 3))
+    ADDRESS_ERROR_UNLK_PC_OFFSET = 4
+    ADDRESS_ERROR_STACK_PUSH_PC_OFFSET = 0   # LINK and PEA
+    # Memory shift/rotate: (type bits 10-9, direction bit 8) -> macro family.
+    SHIFT_MEMORY_OPS = (('ASR', 'ASL'), ('LSR', 'LSL'), ('ROXR', 'ROXL'), ('ROR', 'ROL'))
 
     @staticmethod
     def _opcode_ea(raw_bytes):
@@ -229,7 +242,7 @@ class M68KTranslator:
         if base == 'lea':
             return self._gen_lea(ops)
         if base == 'pea':
-            return self._gen_pea(ops)
+            return self._gen_pea(ops, addr, raw_bytes)
         if base == 'exg' or mnemonic == 'exg':
             return self._gen_exg(ops)
         if base == 'ext':
@@ -237,9 +250,9 @@ class M68KTranslator:
         if mnemonic == 'swap':
             return self._gen_swap(ops)
         if base == 'link':
-            return self._gen_link(ops)
+            return self._gen_link(ops, addr, raw_bytes)
         if mnemonic == 'unlk':
-            return self._gen_unlk(ops)
+            return self._gen_unlk(ops, addr, raw_bytes)
 
         # ---- Arithmetic ----
         if base == 'add':
@@ -273,9 +286,9 @@ class M68KTranslator:
         if base == 'negx':
             return self._gen_neg('NEGX', ops, size)
         if base == 'mulu':
-            return self._gen_mul('MULU', ops)
+            return self._gen_mul('MULU', ops, addr, raw_bytes)
         if base == 'muls':
-            return self._gen_mul('MULS', ops)
+            return self._gen_mul('MULS', ops, addr, raw_bytes)
         if base == 'divu':
             return self._gen_div('DIVU', ops, addr, raw_bytes)
         if base == 'divs':
@@ -324,16 +337,17 @@ class M68KTranslator:
             return self._gen_bchg(ops)
 
         # ---- Shifts ----
+        if base in ('lsl', 'lsr', 'asl', 'asr', 'rol', 'ror', 'roxl', 'roxr'):
+            # Memory shifts/rotates are always one-bit word RMW operations ($E0C0-$E7FF).
+            # Decode their effective address from the 68000 instruction rather than depending
+            # on Capstone's interpretation of reserved brief-extension bits.
+            if len(raw_bytes) >= 2 and (int.from_bytes(raw_bytes[:2], 'big') & 0xF8C0) == 0xE0C0:
+                return self._gen_shift_memory(raw_bytes, addr)
         if base == 'lsl':
             return self._gen_shift('LSL', ops, size)
         if base == 'lsr':
             return self._gen_shift('LSR', ops, size)
         if base == 'asl':
-            # Memory ASL is always a one-bit word shift. Decode its effective
-            # address from the 68000 instruction, rather than depending on
-            # Capstone's interpretation of reserved brief-extension bits.
-            if len(raw_bytes) >= 2 and (int.from_bytes(raw_bytes[:2], 'big') & 0xFFC0) == 0xE1C0:
-                return self._gen_asl_memory(raw_bytes, addr)
             return self._gen_shift('ASL', ops, size)
         if base == 'asr':
             return self._gen_shift('ASR', ops, size)
@@ -1007,9 +1021,13 @@ class M68KTranslator:
             return f'{r} = {addr_expr};'
         return None
 
-    def _gen_pea(self, ops):
+    def _gen_pea(self, ops, addr=None, raw_bytes=b''):
         addr_expr = self._ea_addr(ops[0])
         # A7 may be the EA's base or index: evaluate it before pushing.
+        if self.checked_access and addr is not None and len(raw_bytes) >= 2:
+            opcode = int.from_bytes(raw_bytes[:2], 'big')
+            meta = self._address_error_meta(addr, opcode, self.ADDRESS_ERROR_STACK_PUSH_PC_OFFSET)
+            return f'{{ uint32_t _pea_address = {addr_expr}; {meta} m68k_write32_predec(7, _pea_address); }}'
         return f'{{ uint32_t _pea_address = {addr_expr}; g_m68k.a[7] -= 4; bus_write32(g_m68k.a[7], _pea_address); }}'
 
     def _gen_exg(self, ops):
@@ -1142,18 +1160,30 @@ class M68KTranslator:
                 f'if (_v < 0 || _v > _b) {{ g_m68k.flag_N = _v < 0; '
                 f'if (m68k_sync_exception(6, {next_pc}, {next_pc})) {{ return; }} }} }}')
 
-    def _gen_link(self, ops):
+    def _gen_link(self, ops, addr=None, raw_bytes=b''):
         r = self._reg(ops[0])
         imm = self._imm(ops[1])
         if r and imm:
+            if self.checked_access and addr is not None and len(raw_bytes) >= 2:
+                opcode = int.from_bytes(raw_bytes[:2], 'big')
+                meta = self._address_error_meta(addr, opcode, self.ADDRESS_ERROR_STACK_PUSH_PC_OFFSET)
+                return (f'{{ uint32_t _link_sp = g_m68k.a[7] - 4u; '
+                        f'if (_link_sp & 1u) {{ {meta} {r} = _link_sp; m68k_address_error(_link_sp, false, false); }} '
+                        f'g_m68k.a[7] = _link_sp; bus_write32(_link_sp, {r}); {r} = _link_sp; '
+                        f'g_m68k.a[7] += (int16_t)({imm}); }}')
             return f'g_m68k.a[7] -= 4; bus_write32(g_m68k.a[7], {r}); {r} = g_m68k.a[7]; g_m68k.a[7] += (int16_t)({imm});'
         return None
 
-    def _gen_unlk(self, ops):
+    def _gen_unlk(self, ops, addr=None, raw_bytes=b''):
         r = self._reg(ops[0])
         if r:
             # An -> SP, pop (SP)+, then An = popped value. For UNLK A7 the final write
             # overwrites SP, so the popped longword is not advanced by 4.
+            if self.checked_access and addr is not None and len(raw_bytes) >= 2:
+                opcode = int.from_bytes(raw_bytes[:2], 'big')
+                meta = self._address_error_meta(addr, opcode, self.ADDRESS_ERROR_UNLK_PC_OFFSET)
+                return (f'{{ uint32_t _sp = {r}; {meta} uint32_t _unlk = m68k_read32(_sp); '
+                        f'g_m68k.a[7] = _sp + 4u; {r} = _unlk; }}')
             return (f'{{ g_m68k.a[7] = {r}; uint32_t _unlk = bus_read32(g_m68k.a[7]); '
                     f'g_m68k.a[7] += 4; {r} = _unlk; }}')
         return None
@@ -1301,22 +1331,25 @@ class M68KTranslator:
         return (f'{{ {before}uint32_t _ea = {ea_addr}; uint{size}_t _tmp = bus_read{size}(_ea);'
                 f'{after_read} M68K_{op}{size}(_tmp); bus_write{size}(_ea, _tmp); }}')
 
-    def _gen_mul(self, op, ops):
-        src = self._ea_read(ops[0], 16)
+    def _gen_mul(self, op, ops, addr=None, raw_bytes=b''):
         r = self._reg(ops[1])
-        if r:
-            return f'M68K_{op}({r}, {src});'
-        return None
+        if not r:
+            return None
+        checked = self._checked_word_source(ops, addr, raw_bytes, 0xF0C0, 0xC0C0)
+        if checked:
+            meta, src = checked
+            return f'{{ {meta} uint16_t _mul_src = (uint16_t)({src}); M68K_{op}({r}, _mul_src); }}'
+        src = self._ea_read(ops[0], 16)
+        return f'M68K_{op}({r}, {src});'
 
-    def _checked_div_source(self, ops, addr, raw_bytes):
-        """(metadata statement, checked source expression) for supported DIVU.W/DIVS.W EAs."""
+    def _checked_word_source(self, ops, addr, raw_bytes, opcode_mask, opcode_match):
+        """(metadata statement, checked source expression) for word <ea>,Dn ops (DIVU/DIVS/MULU/MULS)."""
         fields = self._opcode_ea(raw_bytes)
         if not self.checked_access or addr is None or fields is None:
             return None
         opcode, mode, register = fields
         key = (mode, register)
-        # 1000 rrr x11 <ea>: DIVU.W (x = 0, $80C0) and DIVS.W (x = 1, $81C0).
-        if (opcode & 0xF0C0) != 0x80C0 or key not in self.ADDRESS_ERROR_PC_OFFSET:
+        if (opcode & opcode_mask) != opcode_match or key not in self.ADDRESS_ERROR_PC_OFFSET:
             return None
         meta = self._address_error_meta(addr, opcode, self.ADDRESS_ERROR_PC_OFFSET[key])
         n = opcode & 7
@@ -1336,7 +1369,7 @@ class M68KTranslator:
         r = self._reg(ops[1])
         if not r:
             return None
-        checked = self._checked_div_source(ops, addr, raw_bytes)
+        checked = self._checked_word_source(ops, addr, raw_bytes, 0xF0C0, 0x80C0)
         meta, src = checked if checked else ('', self._ea_read(ops[0], 16))
         next_pc = self._logical_pc(f'0x{(addr + len(raw_bytes)) & 0xFFFFFFFF:08X}u')
         # Fetch the source exactly once, including any An update or checked-access fault.
@@ -1415,9 +1448,10 @@ class M68KTranslator:
         return (f'{{ {before}uint32_t _ea = {ea_addr}; uint8_t _b = 1u << (({bit}) & 7); uint8_t _v = bus_read8(_ea);'
                 f'{after_read} g_m68k.flag_Z = !(_v & _b); bus_write8(_ea, _v ^ _b); }}')
 
-    def _gen_asl_memory(self, raw_bytes, addr=None):
-        """ASL.W memory RMW, including 68000 address-register side effects."""
+    def _gen_shift_memory(self, raw_bytes, addr=None):
+        """One-bit word memory shift/rotate RMW, including 68000 address-register side effects."""
         opcode = int.from_bytes(raw_bytes[:2], 'big')
+        op = self.SHIFT_MEMORY_OPS[(opcode >> 9) & 3][(opcode >> 8) & 1]
         mode, register = (opcode >> 3) & 7, opcode & 7
         before = after_read = ''
         if mode == 2:  # (An)
@@ -1450,15 +1484,17 @@ class M68KTranslator:
             return None
         meta, read, pre_read = '', 'bus_read16(_ea)', ''
         if self.checked_access and addr is not None:
-            # Every mode accepted above is in the SST-verified ASL.w matrix. Only the read can
-            # fault (the write has the same address and is never reached after a fault).
+            # Every mode accepted above is in the SST-verified shift/rotate matrix. Only the read
+            # can fault (the write has the same address and is never reached after a fault).
             meta = self._address_error_meta(
                 addr, opcode, self.ADDRESS_ERROR_PC_OFFSET[(mode, register if mode == 7 else 0)]) + ' '
             read = 'm68k_read16(_ea)'
             if mode == 3:   # SST: An is already +2 at the fault; aligned path still adds it after the read
                 pre_read = f'if (_ea & 1u) g_m68k.a[{register}] += 2; '
         return (f'{{ {before}uint32_t _ea = {ea}; {meta}{pre_read}uint16_t _tmp = {read};'
-                f'{after_read} M68K_ASL16(_tmp, 1); bus_write16(_ea, _tmp); }}')
+                f'{after_read} M68K_{op}16(_tmp, 1); bus_write16(_ea, _tmp); }}')
+
+    _gen_asl_memory = _gen_shift_memory
 
     def _gen_shift(self, op, ops, size):
         if len(ops) == 2:

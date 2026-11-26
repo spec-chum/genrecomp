@@ -75,7 +75,7 @@ static const struct { const char *name; bool read, program; uint16_t opcode, ssw
 };
 
 typedef struct {
-    uint16_t ssw, opcode, sr; uint32_t addr, pc, a7, usp, ssp, pending_irq;
+    uint16_t ssw, opcode, sr; uint32_t addr, pc, a7, usp, ssp, pending_irq, a2;
     bool S, T; uint8_t mask; unsigned irq_calls, raw_reads, raw_writes, ticks, log_n; int frame_kind;
     BusLog log[8];
 } Seen;
@@ -151,6 +151,7 @@ static void capture(Seen *s) {
     s->ticks = ticks; s->log_n = bus_log_n; s->pending_irq = g_m68k_irq_pending;
     for (unsigned i = 0; i < 8 && i < bus_log_n; i++) s->log[i] = bus_log[i];
     s->frame_kind = func_table_frame_kind();
+    s->a2 = g_m68k.a[2];
 }
 
 static void fn_handler(void) {          /* vector 3, guest handler at $800 */
@@ -491,6 +492,72 @@ static void fn_sync_rte_unresolved(void) { store(g_m68k.a[7] + 2, 4, 0x1FFE); m6
 static void fn_sync_rte_odd(void) { store(g_m68k.a[7] + 2, 4, 0x1901); m68k_rte(); }
 static void fn_sync_rte_via_jsr(void) { func_table_jsr(0x0900, 0x0B06); }
 
+/* (An)+ / -(An) helpers on A2: fault address, An at the fault, and the aligned path.
+ * an_fault is relative to the starting An (SST word (An)+ read: +2; long and write (An)+: 0). */
+enum { H_R16PI, H_R16PD, H_R32PI, H_R32PD, H_W16PI, H_W16PD, H_W32PI, H_W32PD, HELPERS };
+static const struct { bool read; unsigned bytes; int step, an_fault; } helpers[HELPERS] = {
+    { true,  2, +2, +2 }, { true,  2, -2, -2 }, { true,  4, +4, 0 }, { true,  4, -4, -4 },
+    { false, 2, +2, 0 },  { false, 2, -2, -2 }, { false, 4, +4, 0 }, { false, 4, -4, -4 },
+};
+static unsigned helper_kind, helper_done;
+static uint32_t helper_value;
+static void fn_helper(void) {
+    callee_runs++;
+    m68k_insn_meta(0x1104, 0x4E71);
+    bus_log_n = 0; pre_reads = raw_reads; pre_writes = raw_writes; pre_ticks = ticks;
+    switch (helper_kind) {
+    case H_R16PI: helper_value = m68k_read16_postinc(2); break;
+    case H_R16PD: helper_value = m68k_read16_predec(2); break;
+    case H_R32PI: helper_value = m68k_read32_postinc(2); break;
+    case H_R32PD: helper_value = m68k_read32_predec(2); break;
+    case H_W16PI: m68k_write16_postinc(2, 0xA1B2); break;
+    case H_W16PD: m68k_write16_predec(2, 0xA1B2); break;
+    case H_W32PI: m68k_write32_postinc(2, 0xA1B2C3D4u); break;
+    default:      m68k_write32_predec(2, 0xA1B2C3D4u); break;
+    }
+    helper_done++;
+}
+static void check_an_side_effect_helpers(void) {
+    for (unsigned kind = 0; kind < HELPERS; kind++)
+    for (unsigned user = 0; user < 2; user++) {
+        const int step = helpers[kind].step;
+        const uint32_t access = 0xAB002001u, start = step > 0 ? access : access - (uint32_t)step;
+        /* Odd: vector 3 with the documented An, no backend access, nothing after the access runs. */
+        reset_world(); enter_mode(user, 0x15);
+        func_table_register(0x1100, fn_helper);
+        helper_kind = kind; helper_done = 0; handler_resume_pc = 0x1140;
+        g_m68k.a[2] = start;
+        memset(memory + 0x2000, 0x77, 0x10);
+        func_table_call(0x1000);
+        const Seen *s = &seen[0];
+        CHECK(handler_entries == 1 && helper_done == 0 && resume_runs == 1 && caller_after == 1);
+        CHECK(s->addr == access && s->pc == 0x1104 && s->opcode == 0x4E71);
+        CHECK(s->ssw == (0x4E60u | (helpers[kind].read ? 0x10u : 0u) | (user ? 1u : 5u)));
+        CHECK(s->a2 == start + (uint32_t)helpers[kind].an_fault);
+        CHECK(g_m68k.a[2] == s->a2);                      /* nothing rewinds it after the handler */
+        CHECK(s->log_n == 6 && s->raw_reads == pre_reads + 1 && s->raw_writes == pre_writes + 5);
+        for (unsigned i = 0; i < 0x10; i++) CHECK(memory[0x2000 + i] == 0x77);
+
+        /* Aligned: one backend access at the right address, An updated once, after the access. */
+        reset_world(); enter_mode(user, 0x15);
+        const uint32_t even = access - 1u, even_start = step > 0 ? even : even - (uint32_t)step;
+        store(0x2000, 4, 0x11223344u);
+        g_m68k.a[2] = even_start; helper_kind = kind; helper_done = 0; helper_value = 0;
+        bus_log_n = 0;
+        func_table_register(0x1100, fn_helper);
+        func_table_call(0x1100);
+        CHECK(handler_entries == 0 && helper_done == 1);
+        CHECK(g_m68k.a[2] == even_start + (uint32_t)step);
+        CHECK(bus_log_n == 1 && bus_log[0].addr == even);
+        if (helpers[kind].read)
+            CHECK(bus_log[0].kind == (helpers[kind].bytes == 4 ? 'R' : 'r') &&
+                  helper_value == (helpers[kind].bytes == 4 ? 0x11223344u : 0x1122u));
+        else
+            CHECK(bus_log[0].kind == (helpers[kind].bytes == 4 ? 'W' : 'w') &&
+                  load(0x2000, 4) == (helpers[kind].bytes == 4 ? 0xA1B2C3D4u : 0xA1B23344u));
+    }
+}
+
 static int run_failure_case(const char *name) {
     atexit(report_at_exit);
     reset_world(); enter_mode(false, 0);
@@ -589,6 +656,7 @@ int main(int argc, char **argv) {
     check_wrapped_aliased_and_switched_stacks();
     check_single_rte_seam();
     check_synchronous_rte();
+    check_an_side_effect_helpers();
     printf("test_address_error: %u checks passed\n", checks);
     return 0;
 }
