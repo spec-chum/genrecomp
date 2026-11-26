@@ -139,9 +139,10 @@ the runtime library alone is insufficient.
 
 The synchronous exception adapter saves SR before clearing T/selecting SSP. It
 pops the entire supervisor frame before restoring SR, so a return to user mode
-does not overwrite saved SSP with USP. Generated RTE still returns to that C
-adapter; arbitrary guest exception returns, precise fault PCs, trace delivery
-and instruction-boundary exception timing remain incomplete.
+does not overwrite saved SSP with USP. An RTE that returns from the handler goes
+back to that C adapter; one that does not is a guest transfer (see "Returns from
+activations without a frame" below). Precise fault PCs, trace delivery and
+instruction-boundary exception timing remain incomplete.
 
 ## 24-bit selection, 32-bit register values
 
@@ -171,7 +172,8 @@ unmasked 32-bit physical sum until the bias is added. Entry, tail, interrupt/exc
 calls and switch cases derive it from the raw target. Dispatch keys, labels and
 shadow-stack entries stay canonical 24-bit. Not covered: odd-word faults,
 exact prefetch/exception PCs (`g_m68k.pc` is still not maintained per
-instruction), executable banking, timing, and RTE (which returns by C unwinding).
+instruction), executable banking, timing, and an RTE that returns to a C adapter
+(the adapter, not the dispatcher, applies the popped PC and its bias).
 
 ## Tail jumps (`src/func_table.c`, `func_table_tail`)
 
@@ -181,9 +183,9 @@ and a loop through two routines grows the native stack every iteration until the
 depth guard aborts (depth 501 after ~10 seconds of Pigskin gameplay). Generated
 code should emit `{ func_table_tail(x); return; }`: the dispatcher runs the
 target after the current function returns, in the same C frame. Anything a game
-calls directly rather than through `func_table_call` (its entry point, its
-VBlank handler) must go through the dispatcher too, or a pending tail jump is
-never taken.
+calls directly (its entry point, its VBlank handler) must go through the
+dispatcher too, or a pending tail jump is never taken: `func_table_enter` for the
+reset entry, `func_table_call` for routines that return to the host.
 
 ## Calls and returns follow the 68K stack (`func_table_jsr`, `func_table_rts`)
 
@@ -198,8 +200,9 @@ exactly as the hardware does. Two kinds of code depend on this:
   pushes a return address and jumps through a register. `func_table_jsr`
   records the address it pushed; `func_table_rts` compares what it pops. If
   they differ it continues at the popped address, as a tail jump in the same
-  C frame, rather than returning to the C caller. If the popped address
-  isn't an entry point (a task switcher returning into another task's
+  C frame, rather than returning to the C caller. Activations without a
+  JSR/BSR frame follow the same principle through their anchor (see below).
+  If the popped address isn't an entry point (a task switcher returning into another task's
   saved PC, as Pigskin does), the local runtime now stops with
   `unresolved RTS continuation` instead of inventing a plain C return. Such a
   title needs an explicit translated continuation before it can run correctly.
@@ -211,17 +214,71 @@ exactly as the hardware does. Two kinds of code depend on this:
   frame, which returns to its caller once; the skipped callers never resume and
   dispatch depth drops back. A word pushed in a different slot, a rewritten or aliased
   word in the frame's own slot, and PEA/RTS continuations are not matched and keep
-  the paths above. An unwind that would cross a native barrier (bus clock or interrupt
-  delivery code) or a pending vector-3 frame is refused with a fatal diagnostic even if
-  the address is also a registered entry. A timed RTS drains its boundary first.
+  the paths above. An unwind that would cross a native barrier (host, adapter, bus
+  clock or interrupt delivery code) or a pending vector-3 frame is refused with a
+  fatal diagnostic even if the address is also a registered entry. A timed RTS drains
+  its boundary first.
 
   An RTS to `$000000` means the return address was overwritten: find the
   writer with `GENRECOMP_WATCH=<address>` (see the recompiler doc).
 
+### Returns from activations without a frame
+
+Host calls, the reset entry, interrupt handlers and synchronous exception handlers
+have no pushed return word. Each activation instead has at most one **anchor**: a
+stack slot compared as the bus sees it (24 bits, so `$FFFF8000` and `$00FF8000`
+are the same slot) together with the stack bank (S). A JSR/BSR activation's anchor
+is its return word's slot. Only a pop that consumes an anchor returns an activation
+to C code. The dispatcher does not guess from address ranges, so code may move its
+stack above, below or onto the other bank.
+
+| Activation | Entry point | RTS / RTR | RTE |
+|---|---|---|---|
+| Host call | `func_table_call` | PC slot = anchor: return (A7 + 4, word discarded). Overlapping it: fatal. Otherwise follow the word | A7 = anchor: return, A7 and SR untouched. Overlapping it: fatal. Otherwise pop |
+| Reset / top level | `func_table_enter` (never returns) | always follow | always pop |
+| Legacy interrupt adapters | `recomp_m68k_interrupt`, `recomp_m68k_exception` | at, above or overlapping the entry A7: fatal. Below it, or on the other bank: follow | A7 = entry A7: return to the adapter. Overlapping it: fatal. Otherwise pop |
+| Synchronous exception | `m68k_sync_exception` | at, above or overlapping the frame: fatal. Below it, or on the other bank: follow | A7 at or above the frame: return, and the adapter pops at the current A7. Overlapping from below: fatal. Otherwise pop |
+
+"Follow" continues at the popped PC as a tail jump in the same activation. "Pop"
+is the architectural RTE: read SR and PC (under the vector-3 critical section),
+save SSP, apply SR (which may select USP) and continue at PC. Either way the PC
+needs a registered entry, or the runtime stops with `unresolved RTS continuation`
+or `unresolved RTE continuation`. "Overlapping" means the popped bytes (4 for RTS,
+6 for RTE) start within one pop length of the anchor but not on it.
+
+A pop in a younger activation can consume an older one's anchor:
+
+- A subroutine anchor needs the matching value, as before. RTE matches it through
+  the frame's PC slot (A7 + 2), so `move.w #sr,-(sp) ; rte` returns from a
+  subroutine with a new SR. As with RTS, the running subroutine also returns when
+  the popped PC equals its expected return, unless the slot belongs to an older
+  frame.
+- A host-call anchor matches on slot and bank, so a nested subroutine can
+  `addq.l #4,sp ; rts` back to the host.
+- RTE can unwind to an interrupt or exception handler's anchor, which covers a
+  handler that leaves through a BSR'd shared exit. An RTS that consumes such an
+  anchor is fatal.
+
+Every activation other than a subroutine is an unwind barrier: younger frames may
+unwind to it, never past it.
+
+A pending vector-3 frame can be returned only by the activation that owns it;
+another activation's RTE at that A7 is fatal, unless A7 is that activation's own
+entry anchor (an interrupt taken after the handler skipped the extra 8 bytes).
+
+Known limits: an interrupt handler that never returns (a soft reset by `jmp`) is
+not detected and keeps clock-driven delivery blocked. A handler that moves its
+stack **above** its entry A7 can pop there with RTE, but not with RTS. A
+synchronous exception handler that relocates its frame to a lower or other-bank
+stack and RTEs there is treated as a guest transfer, so it cannot resume inline
+after the trapping instruction. Task switching works only when the resumed PC is a
+registered entry, and the interrupted C frames never resume.
+
 ## Fail-fast dispatch diagnostics
 
 Missing direct/nested/tail targets, null registrations, a full 4096-entry table,
-unresolved rewritten RTS continuations, refused older-frame unwinds and the 512-frame call-depth limit print
+unresolved RTS or RTE continuations, refused older-frame unwinds, pops that overlap or consume a protected
+anchor, a `func_table_enter` activation that returns and the 512-frame call-depth limit print
 an error and terminate with `EXIT_FAILURE`. The diagnostic includes the target,
 context PC, SP, SR, D0-D7/A0-A7 and shadow call stack. The context PC is not an
 exact faulting-instruction PC: generated code does not maintain it per instruction.
@@ -241,7 +298,10 @@ it does not build a hardware interrupt frame or support task switching. Handler
 entry selects SSP, clears T and raises the interrupt mask; restoration reinstates
 the original mode and stack-bank state along with the rest of the context. It also
 honours the SR mask: a masked level is held pending, and the bus clock takes
-it as soon as the mask drops. `genrecomp_vblank_irq()` raises level 6 only if
+it as soon as the mask drops. Because no frame is pushed, the handler must leave
+with an RTE at its entry A7 (directly or through a shared exit); a bare RTS or a
+skewed RTE is fatal. `recomp_m68k_exception` does push a frame but follows the same
+rule, and pops that frame itself. `genrecomp_vblank_irq()` raises level 6 only if
 VDP register 1's IE0 bit is set. Titles call it from their VBlank callback
 instead of calling the handler directly.
 
@@ -272,6 +332,7 @@ model is approximate), so align by content, not by frame number.
 callback it shows where the game's main thread is blocked.
 
 `tests/test_runtime.c` checks the macro-width and tail-jump behaviour.
-`tests/test_dispatch.c` checks isolated dispatch/RTS success paths; separate
+`tests/test_dispatch.c` checks isolated dispatch/RTS success paths and
+`tests/test_return_ownership.c` the anchor, transfer, unwind and RTE rules; separate
 subprocess tests require exit status 1 and the expected fatal diagnostics
 (`ctest -C Release` from the build directory).

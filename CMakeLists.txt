@@ -269,12 +269,13 @@ add_address_error_failure(odd_ssp_user "double fault: odd SSP" "raw_writes=0 raw
 add_address_error_failure(odd_vector "double fault: odd vector-3" "raw_writes=5 raw_reads=1 handler_entries=0")
 add_address_error_failure(odd_ssp_in_handler "double fault: odd SSP" "raw_writes=5 raw_reads=1 handler_entries=1")
 add_address_error_failure(rte_outside "RTE outside dispatch" "raw_writes=0")
-add_address_error_failure(rte_sub "RTE in a JSR/BSR subroutine activation" "raw_writes=1")
+add_address_error_failure(rte_sub "unresolved RTE continuation" "raw_writes=1 raw_reads=2" "genrecomp: fatal dispatch error:")
 add_address_error_failure(too_many "too many pending vector-3 frames" "handler_entries=32")
 add_address_error_failure(abandon_return "vector-3 handler activation returned without RTE" "raw_writes=5" "genrecomp: fatal dispatch error:")
 add_address_error_failure(rte_unskipped "RTE stack does not match" "raw_writes=5")
 add_address_error_failure(rte_unresolved "no registered entry" "raw_writes=5")
-add_address_error_failure(rte_wrong_frame "RTE in a JSR/BSR subroutine activation" "raw_writes=6")
+add_address_error_failure(rte_wrong_frame "unresolved RTE continuation" "raw_writes=6 raw_reads=3" "genrecomp: fatal dispatch error:")
+add_address_error_failure(rte_v3_from_sub "vector-3 RTE outside the activation that owns the frame" "raw_writes=6 raw_reads=1")
 
 # Fail-closed synchronous-exception scenarios (m68k_sync_exception and its RTE contract).
 function(add_sync_exception_failure name prefix expected report)
@@ -292,7 +293,43 @@ add_sync_exception_failure(unregistered_vector "${DISP_P}" "no function" "raw_wr
 add_sync_exception_failure(no_rte "${DISP_P}" "synchronous exception handler returned without RTE" "raw_writes=2 raw_reads=1")
 add_sync_exception_failure(rte_unresolved "${DISP_P}" "unresolved synchronous RTE continuation" "raw_writes=2 raw_reads=3")
 add_sync_exception_failure(rte_odd "${SYNC_P}" "odd RTE continuation" "raw_writes=2 raw_reads=3")
-add_sync_exception_failure(rte_in_subroutine "genrecomp: fatal address error:" "RTE in a JSR/BSR subroutine activation" "raw_writes=3 raw_reads=1")
+add_sync_exception_failure(rte_in_subroutine "${DISP_P}" "unresolved RTE continuation" "raw_writes=3 raw_reads=3")
+
+# Return ownership: activation anchors, guest transfers, older-frame unwinds and RTE (runtime only, flat stub bus).
+add_executable(genrecomp_test_return_ownership tests/test_return_ownership.c
+    src/m68k.c src/func_table.c src/address_error.c)
+target_include_directories(genrecomp_test_return_ownership PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+add_test(NAME return_ownership COMMAND genrecomp_test_return_ownership)
+function(add_return_ownership_failure name expected)
+    add_test(NAME return_ownership_${name} COMMAND ${CMAKE_COMMAND}
+        "-DPROGRAM=$<TARGET_FILE:genrecomp_test_return_ownership>" "-DCASE=${name}"
+        "-DEXPECTED=${expected}" -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_dispatch_failure.cmake)
+endfunction()
+add_return_ownership_failure(enter_returns "top-level activation returned to the host")
+add_return_ownership_failure(enter_bare_rts "unresolved RTS continuation")
+add_return_ownership_failure(host_push_unregistered "unresolved RTS continuation")
+add_return_ownership_failure(host_straddle_rts "RTS return word straddles the host call's entry stack")
+add_return_ownership_failure(host_straddle_rte "RTE frame straddles the host call's entry stack")
+add_return_ownership_failure(irq_bare_rts "RTS popped the interrupt/exception entry stack")
+add_return_ownership_failure(exception_bare_rts "RTS popped the interrupt/exception entry stack")
+add_return_ownership_failure(irq_nested_rts "RTS popped an interrupt/exception entry stack")
+add_return_ownership_failure(irq_rte_skewed "RTE does not match the interrupt entry stack")
+add_return_ownership_failure(irq_rte_unregistered "unresolved RTE continuation")
+add_return_ownership_failure(exception_straddle_rte "RTE frame straddles the exception entry stack")
+add_return_ownership_failure(host_call_unwind_across "RTS would unwind across a native barrier")
+add_return_ownership_failure(rte_unwind_across_barrier "RTE would unwind across a native barrier")
+add_return_ownership_failure(rte_unwind_across_vector3 "RTE would unwind across a pending vector-3 frame")
+# Refusals raised by the RTE seam itself use the address-error diagnostic.
+function(add_return_ownership_rte_failure name expected)
+    add_test(NAME return_ownership_${name} COMMAND ${CMAKE_COMMAND}
+        "-DPROGRAM=$<TARGET_FILE:genrecomp_test_return_ownership>" "-DCASE=${name}"
+        "-DEXPECTED=${expected}" "-DREPORT=" "-DPREFIX=genrecomp: fatal address error:"
+        -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_address_error_failure.cmake)
+endfunction()
+add_return_ownership_rte_failure(vector3_rte_from_irq "vector-3 RTE outside the activation that owns the frame")
+add_return_ownership_rte_failure(rte_user_mode "RTE executed in user mode")
+add_return_ownership_rte_failure(rte_odd_stack "odd RTE stack")
+add_return_ownership_rte_failure(rte_odd_continuation "odd RTE continuation")
 
 # VBlank callback vs vector-3 frame build / RTE pops through the production bus clock.
 add_executable(genrecomp_test_address_error_bus tests/test_address_error_bus.c)

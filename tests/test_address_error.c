@@ -480,6 +480,9 @@ static void fn_rte_subcall(void) { g_m68k.a[7] += 8; func_table_jsr(0x0900, 0x08
 static void fn_abandon(void) { g_m68k.a[7] += 14; }   /* returns to its caller without RTE */
 static void fn_body_fault_loop(void) { handler_entries++; m68k_insn_meta(0x850, 0x4E71); (void)m68k_read16(0x3001); }
 static void fn_rte_via_jsr(void) { func_table_jsr(0x0900, 0x1906); }
+/* Vector-3 handler leaving through a BSR'd shared exit: that RTE runs outside the activation owning the frame. */
+static void fn_v3_bsr_exit(void) { g_m68k.a[7] += 8; func_table_jsr(0x0910, 0x0806); }
+static void fn_shared_exit(void) { g_m68k.a[7] += 4; m68k_rte(); }
 
 /* Synchronous-exception fail-closed stand-ins. */
 static void fn_sync_source32(void) { uint32_t n = func_table_logical_pc(0x1902); (void)m68k_sync_exception(32, n, n); }
@@ -523,6 +526,10 @@ static int run_failure_case(const char *name) {
     else if (!strcmp(name, "rte_unskipped")) { func_table_register(0x0800, fn_rte_plain); func_table_call(0x1600); }
     else if (!strcmp(name, "rte_unresolved")) { func_table_register(0x0800, fn_rte_unresolved); func_table_call(0x1600); }
     else if (!strcmp(name, "rte_wrong_frame")) { func_table_register(0x0800, fn_rte_subcall); func_table_call(0x1600); }
+    else if (!strcmp(name, "rte_v3_from_sub")) {
+        func_table_register(0x0800, fn_v3_bsr_exit); func_table_register(0x0910, fn_shared_exit);
+        func_table_call(0x1600);
+    }
     else return 3;
     return 4; /* a failure case must not return */
 }

@@ -30,6 +30,9 @@ uint32_t bus_read32(uint32_t address) { reads++; CHECK(g_m68k.flag_S); return lo
 void bus_write16(uint32_t address, uint16_t value) { writes++; CHECK(g_m68k.flag_S); store(address, 2, value); }
 void bus_write32(uint32_t address, uint32_t value) { writes++; CHECK(g_m68k.flag_S); store(address, 4, value); }
 
+bool func_table_call(uint32_t address);
+/* m68k.c's adapters enter handlers through the interrupt activation; same stub handler. */
+void func_table_call_interrupt(uint32_t address) { (void)func_table_call(address); }
 bool func_table_call(uint32_t address) {
     calls++;
     CHECK(address == handler_address);

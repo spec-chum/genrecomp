@@ -45,7 +45,7 @@ void recomp_m68k_exception(uint8_t vector) {
      * 1. Switch to supervisor mode
      * 2. Push PC and SR on supervisor stack
      * 3. Load new PC from vector table
-     * 4. Dispatch to handler via func_table_call
+     * 4. Dispatch to handler via func_table_call_interrupt
      *
      * For TRAP instructions (vectors 32-47), the handler is called
      * directly. The handler saves/restores registers and ends with RTE,
@@ -70,12 +70,10 @@ void recomp_m68k_exception(uint8_t vector) {
     /* Update SSP */
     g_m68k.ssp = g_m68k.a[7];
 
-    /* Dispatch to the handler function.
-     * The recompiled handler ends with "return; // RTE" which just returns
-     * here. The original RTE would pop SR and PC from the supervisor stack,
-     * but since we called via C function call, we need to clean up the
-     * exception frame we pushed above. */
-    func_table_call(handler_addr);
+    /* Dispatch to the handler function. Its RTE at this A7 returns here without
+     * popping (see func_table_call_interrupt), so we clean up the exception
+     * frame we pushed above. */
+    func_table_call_interrupt(handler_addr);
 
     /* Pop the exception frame: SR (word) then PC (long) */
     uint16_t restored_sr = bus_read16(g_m68k.a[7]);
@@ -119,6 +117,6 @@ void recomp_m68k_interrupt(uint8_t level) {
     m68k_set_supervisor(true);
     g_m68k.flag_T = false;
     g_m68k.int_mask = level;
-    func_table_call(bus_read32((uint32_t)(24 + level) * 4));
+    func_table_call_interrupt(bus_read32((uint32_t)(24 + level) * 4));
     g_m68k = saved;
 }

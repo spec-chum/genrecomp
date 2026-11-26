@@ -30,7 +30,6 @@ static FuncEntry s_table[FUNC_TABLE_SIZE];
 static int s_call_depth;
 static uint32_t s_stack[CALL_STACK_SIZE];
 static uint32_t s_expect[CALL_STACK_SIZE];
-static bool s_has_return[CALL_STACK_SIZE];
 static uint8_t s_exception_rte[CALL_STACK_SIZE]; /* 0 ordinary, 1 awaiting RTE, 2 consumed */
 static uint32_t s_expect_raw[CALL_STACK_SIZE];   /* Raw return word the caller pushed. */
 static uint32_t s_caller_bias[CALL_STACK_SIZE];  /* Caller's bias when it called. */
@@ -46,10 +45,20 @@ static uint32_t s_tail;      /* Raw (uncanonicalised) tail target. */
  * (raw - canon(raw)); PC-relative constants add it with 32-bit wraparound. */
 static uint32_t s_pc_bias;
 static bool s_tail_pending;  /* Address zero is a target, not a sentinel. */
-/* Guest stack slot holding each JSR/BSR frame's pushed return word: the canonical A7 at callee entry, right after
- * the push. A word popped from this slot is that frame's return, whatever else happens to equal its value. */
-static uint32_t s_ret_sp[CALL_STACK_SIZE];
-/* Frame whose dispatch_call must return to its caller now: a guest RTS popped that frame's own return word while
+/* Activation kind and return anchor: the one stack slot (canonical A7, bank S) whose consumption returns the
+ * activation to its C caller.
+ *   SUB         func_table_jsr / call_expecting: A7 right after the push, i.e. the return word's slot.
+ * Every other kind has no pushed word; its anchor is A7 at entry:
+ *   HOST_CALL   func_table_call: RTS/RTR whose PC slot is the anchor, or RTE at the anchor, returns to the host.
+ *   HOST_ENTRY  func_table_enter: no anchor, never returns; every pop is a guest transfer.
+ *   INTERRUPT   legacy adapters: only RTE exactly at the anchor returns.
+ *   EXCEPTION   m68k_sync_exception (hardware frame at the anchor): RTE at or above the anchor returns.
+ * Every activation other than SUB is also an unwind barrier. */
+enum { KIND_SUB, KIND_HOST_CALL, KIND_HOST_ENTRY, KIND_INTERRUPT, KIND_EXCEPTION };
+static uint8_t s_kind[CALL_STACK_SIZE];
+static uint32_t s_anchor[CALL_STACK_SIZE];
+static bool s_anchor_s[CALL_STACK_SIZE];
+/* Frame whose dispatch_call must return to its caller now: a guest RTS/RTE consumed that frame's anchor while
  * younger frames were still running (LEA 4(A7),A7 ; RTS). -1 when none. */
 static int s_unwind_to = -1;
 
@@ -90,12 +99,13 @@ void func_table_init(void) {
     memset(s_table, 0, sizeof(s_table));
     memset(s_stack, 0, sizeof(s_stack));
     memset(s_expect, 0, sizeof(s_expect));
-    memset(s_has_return, 0, sizeof(s_has_return));
     memset(s_expect_raw, 0, sizeof(s_expect_raw));
     memset(s_caller_bias, 0, sizeof(s_caller_bias));
     memset(s_return_bias, 0, sizeof(s_return_bias));
     memset(s_return_bias_set, 0, sizeof(s_return_bias_set));
-    memset(s_ret_sp, 0, sizeof(s_ret_sp));
+    memset(s_kind, 0, sizeof(s_kind));
+    memset(s_anchor, 0, sizeof(s_anchor));
+    memset(s_anchor_s, 0, sizeof(s_anchor_s));
     s_unwind_to = -1;
     s_call_depth = 0;
     s_tail = 0;
@@ -114,7 +124,7 @@ int func_table_frame_kind(void) {
     int d = s_call_depth - 1;
     if (d < 0) return FUNC_TABLE_FRAME_NONE;
     if (s_owner[d]) return FUNC_TABLE_FRAME_OWNER;
-    return s_has_return[d] ? FUNC_TABLE_FRAME_SUBROUTINE : FUNC_TABLE_FRAME_ENTRY;
+    return s_kind[d] == KIND_SUB ? FUNC_TABLE_FRAME_SUBROUTINE : FUNC_TABLE_FRAME_ENTRY;
 }
 
 bool func_table_release_owner(void) {
@@ -193,6 +203,47 @@ void func_table_tail(uint32_t m68k_addr) {
     s_tail_pending = true;
 }
 
+/* a - b on the 24-bit bus as a signed offset, so A7 aliases and the $000000/$FFFFFF wrap compare as the bus sees
+ * them. */
+static int32_t sdist24(uint32_t a, uint32_t b) {
+    return (int32_t)(((a - b) & ADDR_MASK) ^ 0x800000u) - 0x800000;
+}
+#define OTHER_BANK INT32_MIN
+/* Offset of a pop starting at canonical `base` from frame d's anchor, or OTHER_BANK. */
+static int32_t anchor_offset(int d, uint32_t base) {
+    return s_anchor_s[d] == g_m68k.flag_S ? sdist24(base, s_anchor[d]) : OTHER_BANK;
+}
+/* Youngest activation whose anchor a pop on stack bank `bank` consumes, or -1. A SUB anchor is consumed through the
+ * popped PC's slot, a frameless one through the frame base (the same slot for RTS/RTR). A slot has one owner:
+ * anything older with the same slot is shadowed. */
+static int anchor_owner(uint32_t pc_slot, uint32_t base, bool bank) {
+    for (int k = s_call_depth - 1; k >= 0; k--) {
+        if (s_kind[k] == KIND_HOST_ENTRY || s_anchor_s[k] != bank) continue;
+        if (s_anchor[k] == (s_kind[k] == KIND_SUB ? pc_slot : base)) return k;
+    }
+    return -1;
+}
+/* A recognised unwind must be performed or refused, never replaced by a tail redirect: that would silently run a
+ * registered entry for the same address while the skipped frames stay live. */
+static void check_unwind(int k, int d, bool rte, uint32_t target) {
+    if (k < s_barrier_floor)
+        dispatch_fail(rte ? "RTE would unwind across a native barrier"
+                          : "RTS would unwind across a native barrier", target);
+    for (int f = k; f <= d; f++)
+        if (s_owner[f])
+            dispatch_fail(rte ? "RTE would unwind across a pending vector-3 frame"
+                              : "RTS would unwind across a pending vector-3 frame", target);
+}
+/* Frame k returns to ITS caller exactly once; the younger frames and the running generated function are discarded
+ * by longjmp, so the skipped callers never resume and dispatch depth drops back. */
+static _Noreturn void unwind_to_frame(int k) {
+    for (int f = k + 1; f < s_call_depth; f++) s_jb[f] = NULL;
+    s_call_depth = k + 1;
+    s_tail_pending = false;
+    s_unwind_to = k;
+    longjmp(*s_jb[k], 1);
+}
+
 bool func_table_jsr(uint32_t m68k_addr, uint32_t ret) {
     g_m68k.a[7] -= 4;
     bus_write32(g_m68k.a[7], ret);
@@ -217,36 +268,56 @@ static void rts_pop(bool timed, uint32_t insn_pc, unsigned extra) {
      * return when the requested continuation has no translated entry. */
     if (timed) bus_insn_begin(insn_pc);
     uint32_t popped_slot = canon(g_m68k.a[7]);
+    bool bank = g_m68k.flag_S;
     uint32_t raw = bus_read32(g_m68k.a[7]);
     uint32_t r = canon(raw);
     g_m68k.a[7] += 4;
     int d = s_call_depth - 1;
-    bool has_frame = d >= 0 && s_has_return[d];
-    bool redirect = has_frame && r != s_expect[d];
+    bool has_frame = d >= 0 && s_kind[d] == KIND_SUB;
+    /* A subroutine returns on its expected value. Without a JSR/BSR frame the popped word is a guest transfer
+     * unless it consumes an anchor. */
+    bool redirect = d >= 0 && (!has_frame || r != s_expect[d]);
+
+    if (d >= 0 && !has_frame) {
+        int32_t off = anchor_offset(d, popped_slot);
+        switch (s_kind[d]) {
+        case KIND_HOST_CALL:
+            if (off == 0) redirect = false;   /* host return: the generated `return;` ends the activation */
+            else if (off != OTHER_BANK && off > -4 && off < 4)
+                dispatch_fail("RTS return word straddles the host call's entry stack", r);
+            break;
+        case KIND_INTERRUPT:
+        case KIND_EXCEPTION:
+            /* The anchor and everything above it is the exception frame or the interrupted context. */
+            if (off != OTHER_BANK && off > -4)
+                dispatch_fail("RTS popped the interrupt/exception entry stack", r);
+            break;
+        default:
+            break;
+        }
+    }
 
     /* RTS to an OLDER frame. The guest dropped younger frames' return words (LEA 4(A7),A7 ; RTS), so the word it
-     * pops is the return word of a frame k below the one whose C code is running. That frame, not the running one,
-     * must return to its caller, and nothing between may resume. It is recognised by slot AND value: the popped
-     * slot is k's recorded return slot and the word is k's expected return. A pushed continuation (PEA/RTS) sits in
-     * a new slot, a rewritten or aliased word of the running frame sits in its own slot, and a same-valued word in
-     * another slot is never k's: none of those match, so they keep the redirect/inline paths below. Only searched
-     * when the word did not come from the running frame's own slot, so an ordinary return costs one comparison. */
+     * pops consumes the anchor of a frame k below the one whose C code is running. That frame, not the running one,
+     * must return to its caller, and nothing between may resume. A SUB anchor is matched by slot, bank AND value
+     * (a rewritten word is an ordinary redirect); a HOST_CALL anchor has no pushed value, so by slot and bank. A
+     * pushed continuation (PEA/RTS) sits in a slot nobody owns. Only searched when the word did not come from the
+     * running frame's own slot, so an ordinary return stays cheap. */
     int unwind_to = -1;
-    if (d >= 0 && (!has_frame || popped_slot != s_ret_sp[d])) {
-        int natural = d;                     /* the frame an ordinary C return would resume */
-        while (natural >= 0 && !s_has_return[natural]) natural--;
-        for (int k = d; k >= 0; k--) {
-            if (!s_has_return[k] || s_ret_sp[k] != popped_slot) continue;
-            if (r == s_expect[k] && k < natural) unwind_to = k;
-            break;                           /* a slot has one owner; a value mismatch is an ordinary redirect */
+    if (d >= 0 && (!has_frame || popped_slot != s_anchor[d] || bank != s_anchor_s[d])) {
+        int k = anchor_owner(popped_slot, popped_slot, bank);
+        if (k >= 0 && k < d) {     /* k == d is the running activation's own anchor, decided above and below */
+            if (s_kind[k] == KIND_SUB) {
+                if (r == s_expect[k]) unwind_to = k;
+            } else if (s_kind[k] == KIND_HOST_CALL) {
+                unwind_to = k;
+            } else {
+                dispatch_fail("RTS popped an interrupt/exception entry stack", r);
+            }
         }
     }
     if (unwind_to >= 0) {
-        /* Found, so it must be performed or refused: never fall back to a tail redirect, which would silently run
-         * a registered entry for the same address while the skipped frames stay live. */
-        if (unwind_to < s_barrier_floor) dispatch_fail("RTS would unwind across a native barrier", r);
-        for (int f = unwind_to; f <= d; f++)
-            if (s_owner[f]) dispatch_fail("RTS would unwind across a pending vector-3 frame", r);
+        check_unwind(unwind_to, d, false, r);
     } else if (redirect && !func_table_lookup(r)) {
         dispatch_fail("unresolved RTS continuation", r);
     }
@@ -257,16 +328,13 @@ static void rts_pop(bool timed, uint32_t insn_pc, unsigned extra) {
     if (timed) bus_insn_end(raw, extra);
     if (unwind_to >= 0) {
         /* Applied only now, after any timed boundary has drained its queued work (which may run nested guest
-         * code and rewrite s_tail). Frame `unwind_to` returns to ITS caller exactly once, at the inline continuation,
-         * with the caller's bias shifted for an alias; the younger frames and its own generated function are
-         * discarded by longjmp, so the skipped callers never resume and dispatch depth drops back. */
-        s_return_bias[unwind_to] = s_caller_bias[unwind_to] + (raw - s_expect_raw[unwind_to]);
-        s_return_bias_set[unwind_to] = true;
-        for (int f = unwind_to + 1; f <= d; f++) s_jb[f] = NULL;
-        s_call_depth = unwind_to + 1;
-        s_tail_pending = false;
-        s_unwind_to = unwind_to;
-        longjmp(*s_jb[unwind_to], 1);
+         * code and rewrite s_tail). A subroutine resumes its caller at the inline continuation, with the
+         * caller's bias shifted for an alias. */
+        if (s_kind[unwind_to] == KIND_SUB) {
+            s_return_bias[unwind_to] = s_caller_bias[unwind_to] + (raw - s_expect_raw[unwind_to]);
+            s_return_bias_set[unwind_to] = true;
+        }
+        unwind_to_frame(unwind_to);
     }
     if (redirect) {
         func_table_tail(raw); /* The popped word is the new logical PC. */
@@ -280,17 +348,98 @@ static void rts_pop(bool timed, uint32_t insn_pc, unsigned extra) {
 void func_table_rts(void) { rts_pop(false, 0, 0); }
 void func_table_rts_timed(uint32_t insn_pc, unsigned extra) { rts_pop(true, insn_pc, extra); }
 
-static bool dispatch_call(uint32_t raw_addr, uint32_t ret, bool has_return, bool exception) {
+/* RTE for activations that do not own a pending vector-3 frame. Split so this file stays free of frame reads, SR
+ * changes and the critical section (m68k_rte in address_error.c does those). In order:
+ *   1. rte_begin(): the running frameless activation's anchor, by A7 alone. ADAPTER: it returns to its adapter or
+ *      host and nothing is read. POP: read the frame.
+ *   2. rte_resolve(), before A7/SR change: whose anchor the frame consumes (-1: nobody's, a guest transfer in this
+ *      activation), and whether the RTE itself pops SR/PC (transfer or subroutine return).
+ *   3. rte_apply(), after the pop: tail, inline return or unwind. */
+int func_table_rte_begin(void) {
+    int d = s_call_depth - 1;
+    if (d < 0) dispatch_fail("RTE outside dispatch", g_m68k.a[7]);
+    if (s_kind[d] == KIND_SUB) return FUNC_TABLE_RTE_POP;
+    uint32_t base = canon(g_m68k.a[7]);
+    int32_t off = anchor_offset(d, base);
+    bool same_bank = off != OTHER_BANK;
+    switch (s_kind[d]) {
+    case KIND_HOST_CALL:
+        if (off == 0) return FUNC_TABLE_RTE_ADAPTER;
+        if (same_bank && off > -6 && off < 6)
+            dispatch_fail("RTE frame straddles the host call's entry stack", base);
+        break;
+    case KIND_INTERRUPT:
+        if (off == 0) return FUNC_TABLE_RTE_ADAPTER;
+        if (same_bank && off > -6 && off < 6)
+            dispatch_fail("RTE does not match the interrupt entry stack", base);
+        break;
+    case KIND_EXCEPTION:
+        if (same_bank && off >= 0) {   /* the adapter pops the frame at the current A7 */
+            s_exception_rte[d] = 2;
+            return FUNC_TABLE_RTE_ADAPTER;
+        }
+        if (same_bank && off > -6) dispatch_fail("RTE frame straddles the exception entry stack", base);
+        break;
+    default:
+        break;
+    }
+    return FUNC_TABLE_RTE_POP;
+}
+
+bool func_table_rte_anchor_claimed(void) {
+    int k = anchor_owner(canon(g_m68k.a[7] + 2u), canon(g_m68k.a[7]), g_m68k.flag_S);
+    if (k < 0 || s_kind[k] == KIND_SUB) return false;
+    for (int f = k; f < s_call_depth; f++)
+        if (s_owner[f]) return false;   /* the vector-3 frame is the younger claim on this stack */
+    return true;
+}
+
+int func_table_rte_resolve(uint32_t sp, uint32_t raw_pc, bool *pop) {
+    int d = s_call_depth - 1;
+    uint32_t r = canon(raw_pc);
+    /* Same precedence as RTS: consuming an older activation's anchor wins over the running subroutine's expected
+     * value. A subroutine anchor needs its value too; the running frameless anchor was classified by rte_begin(). */
+    int k = anchor_owner(canon(sp + 2u), canon(sp), g_m68k.flag_S);
+    int target = -1;
+    if (k >= 0 && (s_kind[k] == KIND_SUB ? r == s_expect[k] : k < d)) target = k;
+    /* Otherwise the running subroutine returns on value alone, exactly as its RTS does. */
+    if (target < 0 && s_kind[d] == KIND_SUB && r == s_expect[d]) target = d;
+    if (target >= 0 && target < d) check_unwind(target, d, true, r);
+    if (target < 0 && !func_table_lookup(r)) dispatch_fail("unresolved RTE continuation", r);
+    *pop = target < 0 || s_kind[target] == KIND_SUB;
+    return target;
+}
+
+void func_table_rte_apply(int target, uint32_t raw_pc) {
+    if (target < 0) {              /* continue at the popped PC in this activation */
+        func_table_tail(raw_pc);
+        return;
+    }
+    if (s_kind[target] == KIND_SUB) {
+        /* Return to the subroutine's caller, with the popped SR already in place. */
+        s_return_bias[target] = s_caller_bias[target] + (raw_pc - s_expect_raw[target]);
+        s_return_bias_set[target] = true;
+    } else if (s_kind[target] == KIND_EXCEPTION) {
+        s_exception_rte[target] = 2;
+    }
+    if (target < s_call_depth - 1) unwind_to_frame(target);
+}
+
+static bool dispatch_call(uint32_t raw_addr, uint32_t ret, uint8_t kind) {
     uint32_t caller_bias = s_pc_bias;
     if (s_call_depth >= CALL_STACK_SIZE) dispatch_fail("call depth limit exceeded", canon(raw_addr));
+    /* Host or adapter C code sits under every frameless activation: no return may unwind across it. The new frame
+     * is at the floor, so younger frames can still unwind TO it. */
+    volatile int previous_floor = kind == KIND_SUB ? 0 : func_table_barrier_enter(); /* volatile: -Wclobbered */
     int frame = s_call_depth++;
     s_stack[frame] = canon(raw_addr);
     s_expect[frame] = canon(ret);
     s_expect_raw[frame] = ret;
     s_caller_bias[frame] = caller_bias;
-    s_has_return[frame] = has_return;
-    s_exception_rte[frame] = exception ? 1 : 0;
-    s_ret_sp[frame] = has_return ? canon(g_m68k.a[7]) : 0;
+    s_exception_rte[frame] = kind == KIND_EXCEPTION ? 1 : 0;
+    s_kind[frame] = kind;
+    s_anchor[frame] = canon(g_m68k.a[7]);
+    s_anchor_s[frame] = g_m68k.flag_S;
     s_return_bias_set[frame] = false;
     s_owner[frame] = 0;
 
@@ -302,7 +451,7 @@ static bool dispatch_call(uint32_t raw_addr, uint32_t ret, bool has_return, bool
     s_jb[frame] = &jb;
     if (setjmp(jb)) {
         if (s_unwind_to == frame) {
-            /* A guest RTS returned from this frame to its caller from inside a younger frame. */
+            /* A guest RTS/RTE returned from this frame to its caller from inside a younger frame. */
             s_unwind_to = -1;
             unwound = true;
         } else {
@@ -334,21 +483,29 @@ static bool dispatch_call(uint32_t raw_addr, uint32_t ret, bool has_return, bool
      * caller's own context (RTE, falling off a function, func_table_call). */
     s_pc_bias = s_return_bias_set[frame] ? s_return_bias[frame] : s_caller_bias[frame];
     s_call_depth--;
+    if (kind != KIND_SUB) func_table_barrier_leave(previous_floor);
     return true;
 }
 
 bool func_table_call(uint32_t m68k_addr) {
-    return dispatch_call(m68k_addr, 0, false, false);
+    return dispatch_call(m68k_addr, 0, KIND_HOST_CALL);
+}
+
+_Noreturn void func_table_enter(uint32_t m68k_addr) {
+    dispatch_call(m68k_addr, 0, KIND_HOST_ENTRY);
+    dispatch_fail("top-level activation returned to the host", m68k_addr);
+}
+
+void func_table_call_interrupt(uint32_t m68k_addr) {
+    dispatch_call(m68k_addr, 0, KIND_INTERRUPT);
 }
 
 bool func_table_call_expecting(uint32_t m68k_addr, uint32_t ret) {
-    return dispatch_call(m68k_addr, ret, true, false);
+    return dispatch_call(m68k_addr, ret, KIND_SUB);
 }
 
 void func_table_call_exception(uint32_t target) {
-    int previous = func_table_barrier_enter();
-    dispatch_call(target, 0, false, true);
-    func_table_barrier_leave(previous);
+    dispatch_call(target, 0, KIND_EXCEPTION);
 }
 
 void func_table_note_exception_rte(void) {

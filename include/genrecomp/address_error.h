@@ -33,10 +33,18 @@
  *    A7 == frame base + 8), pops SR+PC, sets the SSP/USP banks and resumes the SAME
  *    dispatch frame at the raw popped PC, which needs a registered entry (its upper
  *    byte becomes the logical PC bias); the frame's expected guest return is untouched;
- *  - in an activation entered by func_table_call that owns nothing (the separate
- *    IRQ/TRAP handler activations of the legacy adapters) it does nothing, exactly
- *    like today's `return;`: the adapter pops its own frame;
- *  - in a JSR/BSR subroutine activation, or outside dispatch, it is fatal.
+ *  - otherwise it follows the activation anchors of func_table.h. Consuming the running
+ *    activation's own anchor returns to its C caller without reading memory: func_table_call
+ *    and the legacy interrupt adapters at exactly the entry A7, a synchronous exception
+ *    handler at or above its frame (the adapter pops at the current A7);
+ *  - every other RTE reads SR and PC from the stack. If it consumes an older activation's
+ *    anchor it unwinds to it; if the PC is the running JSR/BSR activation's expected return
+ *    it returns to that caller with the popped SR; otherwise it pops SR+PC, saves SSP before
+ *    SR can select USP, and continues at the PC in the same activation;
+ *  - fatal: outside dispatch; in user mode or with an odd stack on a path that pops; an
+ *    unregistered or odd continuation; a frame overlapping a frameless anchor; an unwind across
+ *    host/adapter C code or a pending vector-3 frame; and a pending vector-3 frame returned by
+ *    any activation but its owner.
  *
  * Lifecycle: the unwind marks the innermost dispatch activation as owning the
  * frame until its RTE. That activation returning to its caller first (handler

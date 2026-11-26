@@ -149,17 +149,48 @@ bool m68k_sync_exception(uint8_t vector, uint32_t stacked_pc, uint32_t inline_pc
     return pc != inline_pc;
 }
 
+/* RTE in an activation that owns no vector-3 frame. The dispatcher decides who the frame belongs to; all frame
+ * reads and the SR/A7 pop happen here. */
+static void rte_dispatch(void) {
+    uint32_t sp = g_m68k.a[7];
+    /* A pending vector-3 frame is returned only by its owner activation (rte_vector3). A younger activation entered
+     * with exactly this A7 (an IRQ taken after the handler skipped the 8 bytes) consumes its own anchor instead. */
+    if (s_pending_count
+        && ((sp - (s_pending_base[s_pending_count - 1] + 8u)) & 0xFFFFFFu) == 0
+        && !func_table_rte_anchor_claimed())
+        fatal("vector-3 RTE outside the activation that owns the frame", sp);
+    if (func_table_rte_begin() == FUNC_TABLE_RTE_ADAPTER) return;   /* the adapter/host takes it from here */
+    /* Generated code checks privilege first. Never pop a user stack into SSP if a caller did not. */
+    if (!g_m68k.flag_S) fatal("RTE executed in user mode", sp);
+    if (sp & 1u) fatal("odd RTE stack", sp);
+
+    g_m68k_bus_critical++;         /* ends right before apply: no bus access after it */
+    uint8_t saved_mask = g_m68k.int_mask;
+    g_m68k.int_mask = 7;
+    uint16_t sr = bus_read16(sp);
+    uint32_t pc = bus_read32(sp + 2u);
+    g_m68k.int_mask = saved_mask;
+    bool pop;
+    int target = func_table_rte_resolve(sp, pc, &pop);
+    if (pop) {
+        if (pc & 1u) fatal("odd RTE continuation", pc);
+        g_m68k.a[7] = g_m68k.ssp = sp + 6u;   /* save the popped SSP before SR can select USP */
+        m68k_set_sr(sr);
+        g_m68k.pc = pc;
+    }
+    g_m68k_bus_critical--;
+    func_table_rte_apply(target, pc);
+}
+
 void m68k_rte(void) {
     switch (func_table_frame_kind()) {
     case FUNC_TABLE_FRAME_OWNER:
         rte_vector3();
         return;
     case FUNC_TABLE_FRAME_ENTRY:
-        /* The caller pops a normal six-byte frame, or restores legacy IRQ state. */
-        func_table_note_exception_rte();
-        return;
     case FUNC_TABLE_FRAME_SUBROUTINE:
-        fatal("RTE in a JSR/BSR subroutine activation", g_m68k.a[7]);
+        rte_dispatch();
+        return;
     default:
         fatal("RTE outside dispatch", g_m68k.a[7]);
     }
