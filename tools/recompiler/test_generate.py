@@ -2478,6 +2478,190 @@ int main(void) {
                 self.assertEqual(analyzer.instructions[0x200][:3], (mnemonic, operands, 4))
                 self.assertEqual(analyzer.instructions[0x204][0], 'rts')
 
+    # (name, raw opcode) for the UNLK / NBCD / ADDA / SUBA / MOVEP sequencing regressions.
+    SEQUENCING_CASES = (
+        ('unlk_a6', '4e5e'), ('unlk_a7', '4e5f'),
+        ('nbcd_ind', '4810'), ('nbcd_pi', '4818'), ('nbcd_pd', '4820'),
+        ('nbcd_pi7', '481f'), ('nbcd_pd7', '4827'),
+        ('adda_w_pi', 'd0d8'), ('adda_w_pd', 'd0e0'), ('adda_l_pi', 'd1d8'), ('adda_l_pd', 'd1e0'),
+        ('suba_w_pi', '90d8'), ('suba_w_pd', '90e0'), ('suba_l_pi', '91d8'), ('suba_l_pd', '91e0'),
+        ('adda_w_pi_a1', 'd0d9'), ('adda_l_pd_a1', 'd1e1'), ('suba_w_pd_a1', '90e1'), ('suba_l_pi_a1', '91d9'),
+        ('movep_w', '01080004'), ('movep_l', '01480004'),
+    )
+
+    def test_unlk_nbcd_adda_suba_movep_emit_sequenced_c(self):
+        """UNLK A7 writes the popped value last; NBCD (An)+/-(An) update An once; ADDA/SUBA read the
+        source (and update an aliased An) in its own statement; MOVEP reads bytes one statement each."""
+        emitted = {name: self._translate_raw(raw, 0x200) for name, raw in self.SEQUENCING_CASES}
+        self.assertEqual(emitted['unlk_a7'].strip(),
+                         '{ g_m68k.a[7] = g_m68k.a[7]; uint32_t _unlk = bus_read32(g_m68k.a[7]); '
+                         'g_m68k.a[7] += 4; g_m68k.a[7] = _unlk; }')
+        self.assertIn('g_m68k.a[7] += 4; g_m68k.a[6] = _unlk;', emitted['unlk_a6'])
+        self.assertNotIn('+= 1', emitted['nbcd_ind'])
+        self.assertNotIn('-= 1', emitted['nbcd_ind'])
+        self.assertIn('uint32_t _ea = g_m68k.a[0]; uint8_t _t = bus_read8(_ea); g_m68k.a[0] += 1; M68K_NBCD(_t); '
+                      'bus_write8(_ea, _t);', emitted['nbcd_pi'])
+        self.assertIn('g_m68k.a[0] -= 1; uint32_t _ea = g_m68k.a[0]; uint8_t _t = bus_read8(_ea);', emitted['nbcd_pd'])
+        self.assertIn('bus_read8(_ea); g_m68k.a[7] += 2;', emitted['nbcd_pi7'])
+        self.assertIn('g_m68k.a[7] -= 2; uint32_t _ea = g_m68k.a[7];', emitted['nbcd_pd7'])
+        for name, text in emitted.items():
+            if not name.startswith(('adda', 'suba')):
+                continue
+            with self.subTest(name):
+                op = name[:4]
+                symbol = '+=' if op == 'adda' else '-='
+                helper = ('_postinc' if '_pi' in name else '_predec') + ('16' if '_w_' in name else '32')
+                source = re.search(rf'uint32_t _{op}_source = ([^;]*);', text)
+                self.assertIsNotNone(source, text)
+                self.assertIn(helper + '(', source.group(1))
+                # The destination update names only the temporary, never the side-effecting helper.
+                update = re.search(rf'g_m68k\.a\[0\] {re.escape(symbol)} ([^;]*);', text)
+                self.assertIsNotNone(update, text)
+                self.assertEqual(update.group(1), f'_{op}_source')
+                self.assertLess(source.start(), update.start())
+                if '_w_' in name:
+                    self.assertIn('(int16_t)(uint16_t)', source.group(1))
+        for name, count in (('movep_w', 2), ('movep_l', 4)):
+            with self.subTest(name):
+                text = emitted[name]
+                reads = re.findall(r'uint32_t _b(\d) = bus_read8\(_ea \+ (\d)\);', text)
+                self.assertEqual(reads, [(str(i), str(2 * i)) for i in range(count)])
+                self.assertEqual(text.count('bus_read8('), count)
+                combine = text[text.rindex('g_m68k.d[0] ='):]
+                self.assertNotIn('bus_read8', combine)
+        self.assertIn('g_m68k.d[0] = (g_m68k.d[0] & 0xFFFF0000u) | (_b0 << 8) | (_b1 << 0);', emitted['movep_w'])
+
+    def test_unlk_nbcd_adda_suba_movep_execute_like_the_68000(self):
+        """Compiled (C17, -O2, UBSan) checks of the emitted C against 68000 / GPGX results."""
+        compiler = shutil.which('gcc') or shutil.which('clang')
+        if not compiler:
+            self.skipTest('compiled emitted-C check requires GCC or Clang')
+        functions = '\n'.join(f'static void {name}(void) {{ {self._translate_raw(raw, 0x200).strip()} }}'
+                              for name, raw in self.SEQUENCING_CASES)
+        generator = self.generator({})
+        generator._generate_registration([])
+        (self.root / 'recomp_funcs.h').write_text(generator.sources['recomp_funcs.h'], encoding='utf-8')
+        source = r'''#include "recomp_funcs.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#define CHECK(c) do { if (!(c)) { fprintf(stderr, "case=%s line=%d: %s\n", current, __LINE__, #c); exit(2); } } while (0)
+M68kContext g_m68k;
+static const char *current = "";
+static uint8_t memory[0x10000];
+static uint32_t log_addr[16]; static char log_kind[16]; static unsigned log_count;
+static uint32_t map(uint32_t a) { a &= 0xFFFFFFu; CHECK(a >= 0xFF0000u); return a & 0xFFFFu; }
+static void note(char kind, uint32_t a) { CHECK(log_count < 16); log_kind[log_count] = kind; log_addr[log_count++] = a & 0xFFFFFFu; }
+uint8_t bus_read8(uint32_t a) { note('r', a); return memory[map(a)]; }
+uint16_t bus_read16(uint32_t a) { note('R', a); return (uint16_t)(memory[map(a)] << 8 | memory[map(a + 1)]); }
+uint32_t bus_read32(uint32_t a) {
+    note('L', a);
+    return (uint32_t)memory[map(a)] << 24 | (uint32_t)memory[map(a + 1)] << 16 | (uint32_t)memory[map(a + 2)] << 8 | memory[map(a + 3)];
+}
+void bus_write8(uint32_t a, uint8_t v) { note('w', a); memory[map(a)] = v; }
+void bus_write16(uint32_t a, uint16_t v) { (void)a; (void)v; CHECK(0); }
+void bus_write32(uint32_t a, uint32_t v) { (void)a; (void)v; CHECK(0); }
+static void put16(uint32_t a, uint16_t v) { memory[map(a)] = (uint8_t)(v >> 8); memory[map(a + 1)] = (uint8_t)v; }
+static void put32(uint32_t a, uint32_t v) { put16(a, (uint16_t)(v >> 16)); put16(a + 2, (uint16_t)v); }
+static void reset(const char *name) {
+    current = name; memset(&g_m68k, 0, sizeof g_m68k); memset(memory, 0xEE, sizeof memory); log_count = 0;
+}
+''' + functions + r'''
+static void unlk_a7_case(const char *name, bool supervisor, uint32_t sp, uint32_t popped) {
+    reset(name);
+    g_m68k.flag_S = supervisor; g_m68k.usp = 0x11111111u; g_m68k.ssp = 0x22222222u;
+    g_m68k.a[7] = sp; put32(sp, popped);
+    unlk_a7();
+    CHECK(g_m68k.a[7] == popped);   /* not popped + 4 */
+    CHECK(g_m68k.flag_S == supervisor && g_m68k.usp == 0x11111111u && g_m68k.ssp == 0x22222222u);
+    CHECK(log_count == 1 && log_kind[0] == 'L' && log_addr[0] == (sp & 0xFFFFFFu));
+}
+static void nbcd_case(const char *name, void (*fn)(void), unsigned reg, uint32_t before, uint32_t after,
+                      uint32_t ea, uint8_t value, bool x, uint8_t result, bool carry, bool zero) {
+    reset(name);
+    g_m68k.a[reg] = before; g_m68k.flag_X = x; g_m68k.flag_Z = true; memory[map(ea)] = value;
+    fn();
+    CHECK(g_m68k.a[reg] == after);
+    CHECK(memory[map(ea)] == result && memory[map(ea - 1)] == 0xEE && memory[map(ea + 1)] == 0xEE);
+    CHECK(g_m68k.flag_C == carry && g_m68k.flag_X == carry && g_m68k.flag_Z == zero);
+    CHECK(log_count == 2 && log_kind[0] == 'r' && log_kind[1] == 'w' && log_addr[0] == ea && log_addr[1] == ea);
+}
+static void nbcd_form(const char *name, void (*fn)(void), unsigned reg, uint32_t before, uint32_t after, uint32_t ea) {
+    nbcd_case(name, fn, reg, before, after, ea, 0x25, false, 0x75, true, false);
+    nbcd_case(name, fn, reg, before, after, ea, 0x00, false, 0x00, false, true);   /* Z is kept */
+    nbcd_case(name, fn, reg, before, after, ea, 0x00, true, 0x99, true, false);
+}
+static void address_case(const char *name, void (*fn)(void), unsigned src_reg, uint32_t read_at,
+                         unsigned size, uint32_t value, uint32_t expected_src, uint32_t expected_a0) {
+    reset(name);
+    g_m68k.a[0] = 0x00FF8020u; g_m68k.a[1] = 0x00FF8060u;
+    if (size == 2) put16(read_at, (uint16_t)value); else put32(read_at, value);
+    fn();
+    CHECK(g_m68k.a[0] == expected_a0);
+    if (src_reg != 0) CHECK(g_m68k.a[src_reg] == expected_src);
+    CHECK(log_count == 1 && log_kind[0] == (size == 2 ? 'R' : 'L') && log_addr[0] == read_at);
+}
+int main(void) {
+    reset("unlk_a6");
+    g_m68k.a[6] = 0x00FF8100u; g_m68k.a[7] = 0x00FF9000u; put32(0xFF8100u, 0x00FF8200u);
+    unlk_a6();
+    CHECK(g_m68k.a[6] == 0x00FF8200u && g_m68k.a[7] == 0x00FF8104u);
+    unlk_a7_case("unlk_a7 supervisor", true, 0x00FF8100u, 0x00FF8200u);
+    unlk_a7_case("unlk_a7 user", false, 0x00FF4100u, 0x00FF4200u);
+    unlk_a7_case("unlk_a7 24-bit alias", true, 0xABFF8100u, 0xCDFF8200u);
+    unlk_a7_case("unlk_a7 odd value", true, 0x00FF8100u, 0x00FF8201u);
+
+    nbcd_form("nbcd (a0)", nbcd_ind, 0, 0x00FF8010u, 0x00FF8010u, 0xFF8010u);
+    nbcd_form("nbcd (a0)+", nbcd_pi, 0, 0x00FF8010u, 0x00FF8011u, 0xFF8010u);
+    nbcd_form("nbcd -(a0)", nbcd_pd, 0, 0x00FF8011u, 0x00FF8010u, 0xFF8010u);
+    nbcd_form("nbcd (a7)+", nbcd_pi7, 7, 0x00FF8010u, 0x00FF8012u, 0xFF8010u);
+    nbcd_form("nbcd -(a7)", nbcd_pd7, 7, 0x00FF8012u, 0x00FF8010u, 0xFF8010u);
+
+    /* Aliased: A0 is updated by the source EA first, then A0 +/- source. A0 = $00FF8020. */
+    address_case("adda.w (a0)+,a0", adda_w_pi, 0, 0xFF8020u, 2, 0x8002u, 0, 0x00FF8022u - 0x7FFEu);
+    address_case("adda.w -(a0),a0", adda_w_pd, 0, 0xFF801Eu, 2, 0x0102u, 0, 0x00FF801Eu + 0x0102u);
+    address_case("adda.l (a0)+,a0", adda_l_pi, 0, 0xFF8020u, 4, 0x80000010u, 0, 0x00FF8024u + 0x80000010u);
+    address_case("adda.l -(a0),a0", adda_l_pd, 0, 0xFF801Cu, 4, 0x00000100u, 0, 0x00FF801Cu + 0x00000100u);
+    address_case("suba.w (a0)+,a0", suba_w_pi, 0, 0xFF8020u, 2, 0x8002u, 0, 0x00FF8022u + 0x7FFEu);
+    address_case("suba.w -(a0),a0", suba_w_pd, 0, 0xFF801Eu, 2, 0x0102u, 0, 0x00FF801Eu - 0x0102u);
+    address_case("suba.l (a0)+,a0", suba_l_pi, 0, 0xFF8020u, 4, 0x00000100u, 0, 0x00FF8024u - 0x00000100u);
+    address_case("suba.l -(a0),a0", suba_l_pd, 0, 0xFF801Cu, 4, 0x80000010u, 0, 0x00FF801Cu - 0x80000010u);
+    /* Non-aliased controls: A1 is the source register, A1 = $00FF8060. */
+    address_case("adda.w (a1)+,a0", adda_w_pi_a1, 1, 0xFF8060u, 2, 0xFFFEu, 0x00FF8062u, 0x00FF8020u - 2u);
+    address_case("adda.l -(a1),a0", adda_l_pd_a1, 1, 0xFF805Cu, 4, 0x00000100u, 0x00FF805Cu, 0x00FF8120u);
+    address_case("suba.w -(a1),a0", suba_w_pd_a1, 1, 0xFF805Eu, 2, 0x8000u, 0x00FF805Eu, 0x00FF8020u + 0x8000u);
+    address_case("suba.l (a1)+,a0", suba_l_pi_a1, 1, 0xFF8060u, 4, 0x00000020u, 0x00FF8064u, 0x00FF8000u);
+
+    reset("movep.w");
+    g_m68k.a[0] = 0x00FF8040u; g_m68k.d[0] = 0xCAFEBABEu;
+    memory[0x8044] = 0x12; memory[0x8046] = 0x34;
+    movep_w();
+    CHECK(g_m68k.d[0] == 0xCAFE1234u && g_m68k.a[0] == 0x00FF8040u);
+    CHECK(log_count == 2);
+    for (unsigned i = 0; i < 2; i++) CHECK(log_kind[i] == 'r' && log_addr[i] == 0xFF8044u + 2 * i);
+
+    reset("movep.l");
+    g_m68k.a[0] = 0x00FF8040u; g_m68k.d[0] = 0xCAFEBABEu;
+    memory[0x8044] = 0x12; memory[0x8046] = 0x34; memory[0x8048] = 0x56; memory[0x804A] = 0x78;
+    movep_l();
+    CHECK(g_m68k.d[0] == 0x12345678u && g_m68k.a[0] == 0x00FF8040u);
+    CHECK(log_count == 4);
+    for (unsigned i = 0; i < 4; i++) CHECK(log_kind[i] == 'r' && log_addr[i] == 0xFF8044u + 2 * i);
+    return 0;
+}
+'''
+        c_file = self.root / 'sequencing.c'
+        exe = self.root / ('sequencing.exe' if sys.platform == 'win32' else 'sequencing')
+        c_file.write_text(source, encoding='utf-8')
+        repo = Path(__file__).resolve().parents[2]
+        build = subprocess.run([compiler, '-std=c17', '-O2', '-Wall', '-Wextra', '-fsanitize=undefined',
+                                '-fsanitize-undefined-trap-on-error', '-I', str(repo / 'include'), '-I', str(self.root),
+                                str(c_file), '-o', str(exe)],
+                               capture_output=True, text=True, timeout=60)
+        self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
+        run = subprocess.run([str(exe)], capture_output=True, text=True, timeout=15)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+
     def test_timing_pilot_brackets_only_approved_instruction_forms(self):
         """--instrument-timing restricts brackets to the narrow pilot forms: DBRA
         (not conditional DBcc, with its third, condition-true path) and

@@ -1084,8 +1084,11 @@ class M68KTranslator:
         r = self._reg(ops[0])
         if r:
             return f'M68K_NBCD({r});'
-        ea_addr = self._ea_addr(ops[0])
-        return f'{{ uint32_t _ea = {ea_addr}; uint8_t _t = bus_read8(_ea); M68K_NBCD(_t); bus_write8(_ea, _t); }}'
+        # Same read-modify-write sequencing as NEG/NOT: -(An) decrements before the EA is captured,
+        # (An)+ increments after the read and the write uses the saved EA. Byte steps on A7 are 2.
+        before, ea_addr, after_read = self._rmw_memory_address(ops[0], 8)
+        return (f'{{ {before}uint32_t _ea = {ea_addr}; uint8_t _t = bus_read8(_ea);'
+                f'{after_read} M68K_NBCD(_t); bus_write8(_ea, _t); }}')
 
     def _gen_cmpm(self, ops, size):
         """CMPM (Ay)+,(Ax)+: compare (Ax) - (Ay), both post-incremented."""
@@ -1111,10 +1114,13 @@ class M68KTranslator:
                 f'bus_write8(_ea + {2 * i}, (uint8_t)({src_r} >> {8 * (n - 1 - i)}));' for i in range(n)) + ' }'
         if dst_r and not src_r:          # d16(An) -> Dn
             ea = self._ea_addr(ops[0])
-            val = ' | '.join(f'((uint32_t)bus_read8(_ea + {2 * i}) << {8 * (n - 1 - i)})' for i in range(n))
+            # One statement per bus read so the bytes are fetched in ascending address order;
+            # operands of a single `|` expression may be evaluated in any order.
+            reads = ' '.join(f'uint32_t _b{i} = bus_read8(_ea + {2 * i});' for i in range(n))
+            val = ' | '.join(f'(_b{i} << {8 * (n - 1 - i)})' for i in range(n))
             if size == 16:
-                return f'{{ uint32_t _ea = {ea}; {dst_r} = ({dst_r} & 0xFFFF0000u) | (uint16_t)({val}); }}'
-            return f'{{ uint32_t _ea = {ea}; {dst_r} = {val}; }}'
+                return f'{{ uint32_t _ea = {ea}; {reads} {dst_r} = ({dst_r} & 0xFFFF0000u) | {val}; }}'
+            return f'{{ uint32_t _ea = {ea}; {reads} {dst_r} = {val}; }}'
         return None
 
     def _gen_chk(self, ops, addr, raw_bytes):
@@ -1144,7 +1150,10 @@ class M68KTranslator:
     def _gen_unlk(self, ops):
         r = self._reg(ops[0])
         if r:
-            return f'g_m68k.a[7] = {r}; {r} = bus_read32(g_m68k.a[7]); g_m68k.a[7] += 4;'
+            # An -> SP, pop (SP)+, then An = popped value. For UNLK A7 the final write
+            # overwrites SP, so the popped longword is not advanced by 4.
+            return (f'{{ g_m68k.a[7] = {r}; uint32_t _unlk = bus_read32(g_m68k.a[7]); '
+                    f'g_m68k.a[7] += 4; {r} = _unlk; }}')
         return None
 
     def _gen_arith(self, op, ops, size):
@@ -1180,18 +1189,22 @@ class M68KTranslator:
         src = self._ea_read(ops[0], size)
         r = self._reg(ops[1])
         if r:
+            # Read the source (and apply any (An)+ / -(An) update) in its own statement
+            # before {r} is read, so an aliased An is sequenced as on the 68000.
             if size == 16:
-                return f'{r} += (int16_t)(uint16_t)({src});'
-            return f'{r} += {src};'
+                return f'{{ uint32_t _adda_source = (uint32_t)(int32_t)(int16_t)(uint16_t)({src}); {r} += _adda_source; }}'
+            return f'{{ uint32_t _adda_source = {src}; {r} += _adda_source; }}'
         return None
 
     def _gen_suba(self, ops, size):
         src = self._ea_read(ops[0], size)
         r = self._reg(ops[1])
         if r:
+            # Read the source (and apply any (An)+ / -(An) update) in its own statement
+            # before {r} is read, so an aliased An is sequenced as on the 68000.
             if size == 16:
-                return f'{r} -= (int16_t)(uint16_t)({src});'
-            return f'{r} -= {src};'
+                return f'{{ uint32_t _suba_source = (uint32_t)(int32_t)(int16_t)(uint16_t)({src}); {r} -= _suba_source; }}'
+            return f'{{ uint32_t _suba_source = {src}; {r} -= _suba_source; }}'
         return None
 
     def _gen_addq(self, ops, size):
