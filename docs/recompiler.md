@@ -260,11 +260,12 @@ silently accepts odd addresses. `M68KTranslator.checked_access = False` restores
 |---|---|---|---|
 | `ASL.W <ea>` (memory) | `(An)` `(An)+` `d16(An)` `d8(An,Xn)` +2; `-(An)` abs.w +4; abs.l +6 | by EA mode | local SingleStepTests `ASL.w` (279 faults) |
 | `DIVS.W <ea>,Dn` | the same, plus `d16(PC)` `d8(PC,Xn)` +2 (program FC 2/6) | by EA mode | local SingleStepTests `DIVS` (982 faults) |
+| `DIVU.W <ea>,Dn` | same nine EAs and offsets as `DIVS.W` | by EA mode | WinUAE 68000 `DIVU`/`DIVS` fault prologues identical per EA; GPGX same operand fetch (no local SST `DIVU` file) |
 | `MOVE.W/L (An),Dn`, `MOVE.W/L Dn,(An)` | only these two forms | +2 | GPGX fixture only |
 
-Not wired: DIVU, MULS/MULU, ADD (its offsets are mixed per direction), LSL/ASR/... memory,
+Not wired: MULS/MULU, ADD (its offsets are mixed per direction), LSL/ASR/... memory,
 MOVE with any other EA, byte accesses, odd instruction targets/fetches. Do not reuse the offset
-table outside ASL/DIVS. SST shows `(An)+` already `+2` and `-(An)` already `-2` when the fault is
+table outside ASL/DIVS/DIVU. SST shows `(An)+` already `+2` and `-(An)` already `-2` when the fault is
 taken, D registers and CCR unchanged, and no RMW write. For `(An)+` the aligned path still adds
 after the read. A faulting MOVE write stacks the CCR already updated from the source
 (GPGX-observed); a faulting read leaves registers and flags untouched.
@@ -305,7 +306,7 @@ Supported (emitted through `m68k_sync_exception(vector, stacked_pc, inline_pc)` 
 |---|---|---|---|
 | `TRAP #n` | 32 + n | next instruction | |
 | `ILLEGAL` (`$4AFC` only) | 4 | the `ILLEGAL` instruction itself | resuming it inline would loop, so a handler must redirect |
-| `DIVU.W` / `DIVS.W` by zero | 5 | next instruction | source read once; C cleared (see below) |
+| `DIVU.W` / `DIVS.W` by zero | 5 | next instruction | source read once (checked: an odd EA is vector 3 instead); C cleared (see below) |
 | privileged op in user mode (`MOVE <ea>,SR`, `ANDI/ORI/EORI #,SR`, `MOVE USP`, `RTE`) | 8 | the privileged instruction | the instruction is skipped |
 | `CHK.W <ea>,Dn` | 6 | next instruction | see "CHK" below |
 
@@ -334,9 +335,9 @@ Not supported:
 - Line F (`$Fxxx`): rejected at generation (decoded as `dc.w`).
 - Trace (T bit): the flag is cleared on entry and preserved in the stacked SR, but no trace
   exception is ever raised.
-- Address errors outside the narrow matrix above, bus errors, and `DIVU` odd effective addresses:
-  `DIVU` still reads its source unchecked (only `DIVS` has a checked path), so an odd `DIVU` EA is
-  not an address error. Pre-existing.
+- Address errors outside the narrow matrix above, and bus errors. `DIVU.W` and `DIVS.W` share the
+  checked source read, so an odd memory source raises vector 3 before the zero-divisor test (no
+  vector 5) for every wired EA. `MULU`/`MULS` memory sources remain unchecked.
 - Exception entry/exit cycle costs and IRQ timing relative to the instruction stream are not
   modelled. The only IRQ rule covered here is the critical-section deferral described below.
 

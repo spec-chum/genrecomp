@@ -2093,7 +2093,7 @@ int main(void) {
                                                           address, address + size))
 
     def test_address_error_support_matrix_emission(self):
-        # (raw, stacked-PC offset, accessor) for every wired form; PC-relative DIVS is program space.
+        # (raw, stacked-PC offset, accessor) for every wired form; PC-relative DIVS/DIVU is program space.
         wired = [
             ('e1d0', 2, 'm68k_read16('), ('e1d8', 2, 'm68k_read16('), ('e1e0', 4, 'm68k_read16('),
             ('e1e80004', 2, 'm68k_read16('), ('e1f00004', 2, 'm68k_read16('),
@@ -2102,6 +2102,10 @@ int main(void) {
             ('83e80004', 2, 'm68k_read16('), ('83f00004', 2, 'm68k_read16('),
             ('83f82001', 4, 'm68k_read16('), ('83f900002001', 6, 'm68k_read16('),
             ('83fa0001', 2, 'm68k_read16_program('), ('83fb0001', 2, 'm68k_read16_program('),
+            ('82d0', 2, 'm68k_read16('), ('82d8', 2, 'm68k_read16_postinc('), ('82e0', 4, 'm68k_read16_predec('),
+            ('82e80004', 2, 'm68k_read16('), ('82f00004', 2, 'm68k_read16('),
+            ('82f82001', 4, 'm68k_read16('), ('82f900002001', 6, 'm68k_read16('),
+            ('82fa0001', 2, 'm68k_read16_program('), ('82fb0001', 2, 'm68k_read16_program('),
             ('3010', 2, 'm68k_read16('), ('2010', 2, 'm68k_read32('),
             ('3080', 2, 'm68k_write16('), ('2080', 2, 'm68k_write32('),
         ]
@@ -2117,8 +2121,8 @@ int main(void) {
                 self.assertNotIn('m68k_read', raw_code)
                 self.assertNotIn('m68k_write', raw_code)
         # Everything outside the narrow matrix keeps raw accesses and gets no metadata:
-        # other families (ADD, DIVU, MULS, LSL memory), MOVE with other EAs/sizes/directions.
-        for raw in ('d050', '82d0', 'c1d0', 'e3d0', '3018', '30280004', '1010', '3290', '3ad0', '3290'):
+        # other families (ADD, MULS, MULU, LSL memory), MOVE with other EAs/sizes/directions.
+        for raw in ('d050', 'c1d0', 'c2d0', 'e3d0', '3018', '30280004', '1010', '3290', '3ad0'):
             with self.subTest(unwired=raw):
                 code = self._translate_raw(raw, 0x1000)
                 self.assertNotIn('m68k_insn_meta', code)
@@ -2148,11 +2152,12 @@ int main(void) {
             self.skipTest('Address-error execution regression requires GCC or Clang')
         root = Path(__file__).resolve().parents[2]
         idx = 0x2001 + 4 + 0x3344   # d8/d16 + sign-extended D0.w (D0 = $11223344)
+        # zero: the source word at the odd EA is $0000, so a missed fault would take vector 5 instead.
         def spec(name, raw, a0, offset, a0_fault=None, address=None, rw='r', program=False, user=False,
-                 ccr=0x1F, sccr=None, fault=True):
+                 ccr=0x1F, sccr=None, fault=True, zero=False, checked=True):
             return dict(name=name, raw=raw, a0=a0, offset=offset, rw=rw, program=program, user=user, ccr=ccr,
                         a0_fault=a0 if a0_fault is None else a0_fault, address=a0 if address is None else address,
-                        sccr=ccr if sccr is None else sccr, fault=fault)
+                        sccr=ccr if sccr is None else sccr, fault=fault, zero=zero, checked=checked)
         cases = [
             spec('asl (a0)', 'e1d0', 0x2001, 2), spec('asl (a0)+', 'e1d8', 0x2001, 2, 0x2003),
             spec('asl -(a0)', 'e1e0', 0x2003, 4, 0x2001, 0x2001), spec('asl d16', 'e1e80004', 0x2001, 2, address=0x2005),
@@ -2166,19 +2171,37 @@ int main(void) {
             spec('divs d8(pc,xn)', '83fb0001', 0x2000, 2, address='pc+d0', program=True),
             spec('divs user (a0)', '83d0', 0x2001, 2, user=True),
             spec('divs user d16(pc)', '83fa0001', 0x2000, 2, address='pc', program=True, user=True),
+            spec('divu (a0)', '82d0', 0x2001, 2), spec('divu (a0)+', '82d8', 0x2001, 2, 0x2003),
+            spec('divu -(a0)', '82e0', 0x2003, 4, 0x2001, 0x2001), spec('divu d16', '82e80004', 0x2001, 2, address=0x2005),
+            spec('divu idx', '82f00004', 0x2001, 2, address=idx), spec('divu abs.w', '82f82001', 0x2000, 4, address=0x2001),
+            spec('divu abs.l', '82f900002001', 0x2000, 6, address=0x2001),
+            spec('divu d16(pc)', '82fa0001', 0x2000, 2, address='pc', program=True),
+            spec('divu d8(pc,xn)', '82fb0001', 0x2000, 2, address='pc+d0', program=True),
+            spec('divu user (a0)', '82d0', 0x2001, 2, user=True),
+            spec('divu user d16(pc)', '82fa0001', 0x2000, 2, address='pc', program=True, user=True),
+            # Odd EA holding $0000: vector 3 wins over divide-by-zero, D0/D1, CCR and memory untouched.
+            spec('divu (a0),d0 zero', '80d0', 0x2001, 2, zero=True),
+            spec('divu (a0)+ zero', '82d8', 0x2001, 2, 0x2003, zero=True),
+            spec('divu -(a0) zero', '82e0', 0x2003, 4, 0x2001, 0x2001, zero=True),
+            spec('divu abs.l zero', '82f900002001', 0x2000, 6, address=0x2001, zero=True),
+            spec('divu user (a0) zero', '82d0', 0x2001, 2, user=True, zero=True),
+            spec('divs (a0) zero', '83d0', 0x2001, 2, zero=True),
             spec('move.w (a0),d0', '3010', 0x2001, 2), spec('move.l (a0),d0', '2010', 0x2001, 2),
             spec('move.w d0,(a0)', '3080', 0x2001, 2, rw='w', sccr=0x10),
             spec('move.l d0,(a0)', '2080', 0x2001, 2, rw='w', sccr=0x10),
             spec('move.w user (a0),d0', '3010', 0x2001, 2, user=True),
             # Not wired: no vector 3, the raw odd access happens and the instruction completes.
-            spec('control divu (a0)', '82d0', 0x2001, 2, fault=False),
             spec('control add.w (a0),d0', 'd050', 0x2001, 2, fault=False),
             spec('control move.w (a0)+,d0', '3018', 0x2001, 2, fault=False),
+            spec('control muls.w (a0),d0', 'c1d0', 0x2001, 2, fault=False),
+            # The checked_access opt-out keeps the raw odd DIVU read.
+            spec('control divu (a0) unchecked', '82d0', 0x2001, 2, fault=False, checked=False),
         ]
         rows, bodies = [], []
         for i, case in enumerate(cases):
             entry = 0x1000 + 0x40 * i
-            bodies.append(f'static void case_{i}(void) {{\n{self._translate_raw(case["raw"], entry)}\n'
+            code = self._translate_raw(case['raw'], entry, case['checked'])
+            bodies.append(f'static void case_{i}(void) {{\n{code}\n'
                           '    g_m68k.d[6] = 0x5A5A;\n}')
             address = case['address']
             if isinstance(address, str):   # PC-relative: EA = (instruction + 2) + 1 [+ D0.w], odd
@@ -2187,7 +2210,8 @@ int main(void) {
             ssw = (int(case['raw'][:4], 16) & 0xFFE0) | (0x10 if case['rw'] == 'r' else 0) | fc
             rows.append('{' + f'0x{entry:X},0x{case["a0"]:X},0x{case["a0_fault"]:X},{int(case["user"])},'
                         f'{int(case["fault"])},0x{entry + case["offset"]:X},0x{address:X},0x{ssw:04X},'
-                        f'0x{int(case["raw"][:4], 16):04X},0x{case["ccr"]:X},0x{case["sccr"]:X}' + '}')
+                        f'0x{int(case["raw"][:4], 16):04X},0x{case["ccr"]:X},0x{case["sccr"]:X},'
+                        f'{int(case["zero"])}' + '}')
         # Generated vector-3 handler: MOVE.L #$900,(10,A7); ADDQ.L #8,A7; RTE (rewrites the stacked PC).
         handler = '\n'.join(self._translate_raw(raw, address) for raw, address in
                             (('2f7c00000900000a', 0x800), ('508f', 0x808), ('4e73', 0x80a)))
@@ -2229,11 +2253,17 @@ int main(void) {
             self.assertIn(f'M68K_{mnemonic.upper()}(_bcd_destination, _bcd_source)', code)
 
     def test_divide_by_zero_paths_use_one_source_read_and_logical_next_pc(self):
-        for raw, accessor, macro in (('82d8', '_postinc16(0)', 'M68K_DIVU'),
-                                     ('83d8', 'm68k_read16_postinc(0)', 'M68K_DIVS'),
-                                     ('82f900003000', 'bus_read16(0x00003000u)', 'M68K_DIVU')):
-            with self.subTest(raw=raw):
-                code = self._translate_raw(raw, 0x1000)
+        # (raw, checked_access, the one source read, divide macro); the opt-out keeps raw reads.
+        for raw, checked, accessor, macro in (
+                ('82d8', True, 'm68k_read16_postinc(0)', 'M68K_DIVU'),
+                ('83d8', True, 'm68k_read16_postinc(0)', 'M68K_DIVS'),
+                ('82f900003000', True, 'm68k_read16(0x00003000u)', 'M68K_DIVU'),
+                ('82d8', False, '_postinc16(0)', 'M68K_DIVU'),
+                ('83d8', False, '_postinc16(0)', 'M68K_DIVS'),
+                ('82f900003000', False, 'bus_read16(0x00003000u)', 'M68K_DIVU')):
+            with self.subTest(raw=raw, checked=checked):
+                code = self._translate_raw(raw, 0x1000, checked)
+                self.assertEqual('m68k_insn_meta_phys(' in code, checked)
                 next_pc = f'func_table_logical_pc(0x{0x1000 + len(raw) // 2:08X}u)'
                 self.assertEqual(code.count(accessor), 1)
                 self.assertLess(code.index(accessor), code.index('if (!_divisor)'))

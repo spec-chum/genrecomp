@@ -1,4 +1,4 @@
-/* Executes generated ASL.W/DIVS/MOVE code through the production dispatcher and address-error
+/* Executes generated ASL.W/DIVS/DIVU/MOVE code through the production dispatcher and address-error
  * runtime. forms_cases.h is produced by test_generate.py (bodies, generated vector-3 handler,
  * expected rows); this file holds only the stub bus and the checks. Build: see test_generate.py. */
 #include <genrecomp/genrecomp.h>
@@ -27,9 +27,11 @@ _Noreturn void recomp_m68k_privilege_violation(uint32_t pc) { fprintf(stderr, "p
 
 typedef void (*fn)(void);
 typedef struct { uint32_t entry, a0, a0_fault; unsigned user, fault; uint32_t stacked_pc, address;
-                 uint16_t ssw, opcode, ccr, sccr; } Case;
+                 uint16_t ssw, opcode, ccr, sccr; unsigned zero; } Case;
 #include "forms_cases.h"   /* case_N() bodies, generated_handler(), functions[], cases[] */
 static void resume(void) { g_m68k.d[5] = 0x7777; }
+/* Vector 5 must never be taken: an odd zero divisor is an address error first. */
+static void divide_by_zero(void) { fprintf(stderr, "case=%u: vector 5 taken\n", current); exit(5); }
 
 static unsigned handler_calls;
 static struct { uint16_t ssw, opcode, sr; uint32_t address, pc, a7, a0, d[8]; int supervisor; } seen;
@@ -48,10 +50,14 @@ int main(void) {
         memset(memory, 0, sizeof(memory));
         for (unsigned i = 0; i < 16; i++) memory[0x2000 + i] = (uint8_t)(0x10 + i);
         memory[0x0E] = 0x08; memory[0x0F] = 0x00;   /* vector 3 -> $800 */
+        memory[0x16] = 0x0A; memory[0x17] = 0x00;   /* vector 5 -> $A00 */
+        if (c->zero)   /* $0000 at the odd source word and both aligned words it spans */
+            for (uint32_t a = c->address - 1; a <= c->address + 2; a++) memory[a & 0xFFFF] = 0;
         func_table_init();
         func_table_register(c->entry, functions[current]);
         func_table_register(0x800, handler_wrap);
         func_table_register(0x900, resume);
+        func_table_register(0xA00, divide_by_zero);
         memset(&g_m68k, 0, sizeof(g_m68k));
         m68k_set_sr((uint16_t)((c->user ? 0x0000 : 0x2000) | 0x0300 | c->ccr));
         g_m68k.usp = 0x3000; g_m68k.ssp = 0x7000; g_m68k.a[7] = c->user ? 0x3000 : 0x7000;

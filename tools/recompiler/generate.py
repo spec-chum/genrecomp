@@ -85,13 +85,15 @@ class M68KTranslator:
     # Only these forms use checked accessors with per-access metadata; every other
     # instruction/EA keeps raw bus_* accesses and silently accepts odd addresses.
     #   * ASL.W <ea> (memory, RMW): modes (An) (An)+ -(An) d16(An) d8(An,Xn) abs.w abs.l.
-    #   * DIVS.W <ea>,Dn: the same plus d16(PC) and d8(PC,Xn) (program-space FC 2/6).
-    #     DIVU, MULS/MULU, ADD and every other family are NOT wired.
+    #   * DIVS.W and DIVU.W <ea>,Dn: the same plus d16(PC) and d8(PC,Xn) (program-space FC 2/6).
+    #     MULS/MULU, ADD and every other family are NOT wired.
     #   * MOVE.W/MOVE.L (An),Dn and Dn,(An) only (no other EA, MOVEA or memory-to-memory).
     # The stacked PC is "instruction address + offset" by EA mode. That table is verified
-    # against local SingleStepTests ASL.w and DIVS ONLY (all 1,261 address errors); ADD.w
-    # shows mixed offsets and must not reuse it. The MOVE offset (+2) is observed from
-    # GPGX on the fixture, not from SingleStepTests.
+    # against local SingleStepTests ASL.w and DIVS ONLY (all 1,261 address errors); DIVU.W
+    # reuses the DIVS row because WinUAE's 68000 DIVU/DIVS handlers have identical fault
+    # prologues for all nine memory EAs and GPGX uses the same operand fetch (no local SST
+    # DIVU file). ADD.w shows mixed offsets and must not reuse it. The MOVE offset (+2) is
+    # observed from GPGX on the fixture, not from SingleStepTests.
     # Side effects at the fault (SST): (An)+ is already incremented by 2, -(An) already
     # decremented by 2, D registers and CCR unchanged, the write of an RMW never happens.
     # ----------------------------------------------------------------
@@ -99,7 +101,7 @@ class M68KTranslator:
         # (mode, register-if-mode-7): stacked PC minus instruction address
         (2, 0): 2, (3, 0): 2, (4, 0): 4, (5, 0): 2, (6, 0): 2,
         (7, 0): 4, (7, 1): 6,
-        (7, 2): 2, (7, 3): 2,   # PC-relative: DIVS only (ASL has no PC-relative form)
+        (7, 2): 2, (7, 3): 2,   # PC-relative: DIVS/DIVU only (ASL has no PC-relative form)
     }
     ADDRESS_ERROR_PROGRAM_EA = ((7, 2), (7, 3))
 
@@ -1306,14 +1308,15 @@ class M68KTranslator:
             return f'M68K_{op}({r}, {src});'
         return None
 
-    def _checked_divs_source(self, ops, addr, raw_bytes):
-        """(metadata statement, checked source expression) for supported DIVS.W EAs."""
+    def _checked_div_source(self, ops, addr, raw_bytes):
+        """(metadata statement, checked source expression) for supported DIVU.W/DIVS.W EAs."""
         fields = self._opcode_ea(raw_bytes)
         if not self.checked_access or addr is None or fields is None:
             return None
         opcode, mode, register = fields
         key = (mode, register)
-        if (opcode & 0xF1C0) != 0x81C0 or key not in self.ADDRESS_ERROR_PC_OFFSET:
+        # 1000 rrr x11 <ea>: DIVU.W (x = 0, $80C0) and DIVS.W (x = 1, $81C0).
+        if (opcode & 0xF0C0) != 0x80C0 or key not in self.ADDRESS_ERROR_PC_OFFSET:
             return None
         meta = self._address_error_meta(addr, opcode, self.ADDRESS_ERROR_PC_OFFSET[key])
         n = opcode & 7
@@ -1333,7 +1336,7 @@ class M68KTranslator:
         r = self._reg(ops[1])
         if not r:
             return None
-        checked = self._checked_divs_source(ops, addr, raw_bytes) if op == 'DIVS' else None
+        checked = self._checked_div_source(ops, addr, raw_bytes)
         meta, src = checked if checked else ('', self._ea_read(ops[0], 16))
         next_pc = self._logical_pc(f'0x{(addr + len(raw_bytes)) & 0xFFFFFFFF:08X}u')
         # Fetch the source exactly once, including any An update or checked-access fault.
