@@ -259,6 +259,16 @@ _V3_THEN_IRQ = {0x200: _code('46FC 2000', '41F9 00FF 0001', '3010'), 0x20C: _mar
                 0x2E0: _code('508F') + _IRQ6 + _code('4E73')}
 # BSR to a shared exit that drops its own return word and RTEs through the exception frame.
 _SHARED_EXIT = _code('6100 0006', '4E71', '4E71', '588F', '4E73')
+# Enter user mode (USP $FFF000), then BEQ (not taken) and an RTE at $20E that raises vector 8. The handler
+# at $2C0 advances the stacked PC to $210 (RTE+2) and returns. With BEQ.S to $218, $210 is never decoded,
+# so the next decoded instruction after the RTE is $218; with BEQ.S to $210 it is adjacent.
+_USER_RTE_HANDLER = {0x2C0: _code('54AF 0002', '4E73')}          # addq.l #2,2(a7) ; rte
+
+
+def _user_rte(beq):
+    return {0x200: _code('41F9 00FF F000', '4E60', '46FC 0000', beq, '4E73')
+            + _mark(12, 0x5678) + _mark(14, 0x1234) + _DONE, **_USER_RTE_HANDLER}
+
 
 # Whole-ROM return-ownership cases (reset PC $200). `expect` is (SR, SSP, MARK words at $FF0000) as left
 # by the unmodified Genesis Plus GX Musashi core running the same ROM; `fatal` cases are guest programs
@@ -284,6 +294,15 @@ OWNERSHIP_CASES = {
     'T4 boot RTE as set-SR-and-jump': dict(
         code={0x200: _code('2F3C 0000 0280', '3F3C 2700', '4E73'), 0x280: _mark(8, 0x1234) + _DONE},
         seeds={'0x280': 'after_rte'}, expect=('2700', '00FF8000', '00000000000000001234000000000000')),
+    'T6 user-mode RTE resumed across a decode gap': dict(
+        code=_user_rte('670A'), vectors={8: 0x2C0},
+        fatal='user-mode RTE continuation has no registered entry at $000210'),
+    'T6s user-mode RTE resumed at a seeded entry': dict(
+        code=_user_rte('670A'), vectors={8: 0x2C0}, seeds={'0x210': 'rte_resume'},
+        expect=('0000', '00FF8000', '00000000000000000000000056781234')),
+    'T6a user-mode RTE resumed at the adjacent instruction': dict(
+        code=_user_rte('6702'), vectors={8: 0x2C0},
+        expect=('0000', '00FF8000', '00000000000000000000000056781234')),
     'T11 boot SP reload above the entry A7': dict(
         code={0x200: _code('4FF9 00FF 9000', '2F3C 0000 0220', '4EF9 0000 0230'),
               0x220: _mark(0, 0x1234) + _DONE, 0x230: _mark(2, 0x5678) + _code('4E75')},
@@ -1323,6 +1342,33 @@ int main(void) {
         self.assertIn('m68k_sync_exception(8, func_table_logical_pc(0x00000200u), '
                       'func_table_logical_pc(0x00000202u))', source)
         self.assertNotIn('func_table_tail(', source)
+
+    def _rte_function_source(self, follower):
+        """One generated function: RTE at $300, then RTS at `follower` (adjacent or after a gap)."""
+        instructions = {0x300: ('rte', '', 2, bytes.fromhex('4e73')),
+                        follower: ('rts', '', 2, bytes.fromhex('4e75'))}
+        generator = self.generator(instructions)
+        generator.analyzer.functions = {0x300: dict(start=0x300, end=follower + 2, name='sub_000300',
+                                                    insn_count=2, size=follower + 2 - 0x300,
+                                                    has_return=True, insn_addrs=[0x300, follower])}
+        self.generate(generator)
+        return next(Path(generator.output_dir).glob('recomp_000300_*.c')).read_text().splitlines()
+
+    def test_non_terminal_user_rte_dispatches_its_continuation_across_a_gap(self):
+        lines = self._rte_function_source(0x308)
+        rte = next(i for i, line in enumerate(lines) if line.endswith('/* RTE */'))
+        self.assertIn('m68k_sync_exception(8, func_table_logical_pc(0x00000300u), '
+                      'func_table_logical_pc(0x00000302u))', lines[rte])
+        self.assertEqual(lines[rte + 1].strip(),
+                         '{ func_table_tail_checked(func_table_logical_pc(0x000302), '
+                         '"user-mode RTE continuation has no registered entry"); return; }')
+        self.assertEqual(sum('func_table_tail_checked' in line for line in lines), 1)
+
+    def test_non_terminal_user_rte_with_an_adjacent_successor_continues_inline(self):
+        lines = self._rte_function_source(0x302)
+        rte = next(i for i, line in enumerate(lines) if line.endswith('/* RTE */'))
+        self.assertIn('func_table_rts()', lines[rte + 1])
+        self.assertFalse(any('func_table_tail_checked' in line for line in lines))
 
     def _check_status_execution(self, cases):
         compiler = shutil.which('gcc') or shutil.which('clang')

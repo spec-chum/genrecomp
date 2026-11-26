@@ -1971,6 +1971,11 @@ class CodeGenerator:
                                       f'expected ${addr + size:06X}, found ${insn_addrs[i + 1]:06X}')
             c_lines = self.translator.translate_instruction(addr, mnemonic, op_str, raw, reg_start, reg_end)
             lines.extend(c_lines)
+            if base == 'rte' and i + 1 < len(insn_addrs) and addr + size != insn_addrs[i + 1]:
+                # A user-mode RTE continues inline when the privilege handler resumes at RTE+2. That is
+                # not the next decoded instruction here, so dispatch there instead of running it.
+                lines.append(f'    {{ func_table_tail_checked(func_table_logical_pc(0x{addr + size:06X}), '
+                             f'"user-mode RTE continuation has no registered entry"); return; }}')
         self.translator.local_instructions = None
 
         func = region[-1]
