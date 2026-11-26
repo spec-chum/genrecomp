@@ -282,7 +282,7 @@ int main(int argc, char **argv) {
         exe = self.root / ('host.exe' if sys.platform == 'win32' else 'host')
         build = subprocess.run([compiler, '-std=gnu17', '-O2', '-Wall', '-I', str(ROOT / 'include'),
                                 '-I', str(output), str(host), *sorted(str(p) for p in output.glob('recomp_*.c')),
-                                str(ROOT / 'src' / 'func_table.c'), '-o', str(exe)],
+                                str(ROOT / 'src' / 'func_table.c'), str(ROOT / 'src' / 'address_error.c'), '-o', str(exe)],
                                capture_output=True, text=True)
         self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
         return exe

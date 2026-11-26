@@ -80,31 +80,23 @@ class M68KTranslator:
         self.instrument_call_timing = instrument_call_timing
 
     # ----------------------------------------------------------------
-    # Address-error (vector 3) support matrix -- deliberately narrow.
+    # Address-error (vector 3) support matrix.
     #
-    # Only these forms use checked accessors with per-access metadata; every other
-    # instruction/EA keeps raw bus_* accesses and silently accepts odd addresses.
-    #   * ASL/ASR/LSL/LSR/ROL/ROR/ROXL/ROXR.W <ea> (memory, RMW, opcode & $F8C0 == $E0C0):
-    #     modes (An) (An)+ -(An) d16(An) d8(An,Xn) abs.w abs.l.
-    #   * DIVS.W, DIVU.W, MULS.W and MULU.W <ea>,Dn: the same plus d16(PC) and d8(PC,Xn)
-    #     (program-space FC 2/6). ADD and every other ALU family are NOT wired.
-    #   * MOVE.W/MOVE.L (An),Dn and Dn,(An) only (no other EA, MOVEA or memory-to-memory).
-    #   * LINK An,#d16 and PEA <ea> (the long push), UNLK An (the long pop); see below.
-    # The stacked PC is "instruction address + offset" by EA mode. That table is verified
-    # against local SingleStepTests ASL.w, DIVS, DIVU, MULU, MULS and LSL.w (all their address
-    # errors). WinUAE's 68000 handlers have identical fault prologues for all nine memory EAs of
-    # DIVU/DIVS/MULU/MULS and for all seven of the eight memory shift/rotate families; GPGX uses
-    # the same operand fetch. ADD.w shows mixed offsets and must not reuse it. The MOVE offset
-    # (+2) is observed from GPGX on the fixture, not from SingleStepTests.
-    # Side effects at the fault (SST): (An)+ is already incremented by 2, -(An) already
-    # decremented by 2, D registers and CCR unchanged, the write of an RMW never happens.
-    # Stack forms (local SST has no odd-A7 LINK/PEA vector, so those two are WinUAE only):
-    #   * UNLK An: read fault at An, An and A7 unchanged, stacked PC +4 (SST UNLINK, 1,115
-    #     vectors; WinUAE stacks +2). In supervisor mode A7 is still the even SSP, so the
-    #     frame stacks cleanly; UNLK A7 with an odd SSP is the runtime's fail-closed odd-SSP case.
-    #   * LINK An: write fault at A7-4 with An = A7-4 and A7 unchanged (LINK A7: A7 = A7-4),
-    #     stacked PC +0 (WinUAE op_4e50 restores A7 and loads An before exception 3).
-    #   * PEA <ea>: write fault at A7-4 with A7 already A7-4, stacked PC +0 for every EA.
+    # Word/long memory accesses use checked accessors with per-access metadata; byte accesses
+    # and odd instruction fetches keep raw accesses. `checked_access = False` restores raw bus_*
+    # emission everywhere.
+    #   * ASL/ASR/LSL/LSR/ROL/ROR/ROXL/ROXR.W <ea> (memory RMW, $E0C0-$E7FF): 7 alterable EAs.
+    #   * DIVS.W, DIVU.W, MULS.W, MULU.W <ea>,Dn: all 9 memory EAs (PC-relative uses FC 2/6).
+    #   * ALU / logic / RMW / compare / CHK / MOVE SR: ADD/ADDI/ADDQ/ADDA/ADDX, SUB/SUBI/SUBQ/
+    #     SUBA/SUBX, CMP/CMPI/CMPA/CMPM, AND/ANDI/OR/ORI/EOR/EORI, NEG/NEGX/NOT/CLR/TST, CHK.W,
+    #     MOVE <ea>,SR/CCR and MOVE SR,<ea> (.W and .L memory operands).
+    #   * MOVE.W/L (all memory source and destination EAs), MOVEA.W/L (all 9 memory EAs), and
+    #     MOVEM.W/L (store and load, failing before any partial write or register load).
+    #   * LINK An,#d16, UNLK An, PEA <ea> (long stack push/pop).
+    # Stacked-PC offsets are verified against SingleStepTests (MAME microcoded 68000: ASL.w,
+    # DIVS, DIVU, MULU, MULS, LSL.w, ADD.w/ADDI.w, ADD.l/ADDI.l, NEG.w, CLR.w, TST.w, CHK,
+    # ADDX.w, MOVEfromSR, MOVEtoSR, MOVE.w, MOVE.l, MOVEA.w, MOVEA.l, MOVEM.w, MOVEM.l, UNLINK)
+    # and WinUAE cycle-exact 68000 (cputester). Known disputes are documented in docs/recompiler.md.
     # ----------------------------------------------------------------
     ADDRESS_ERROR_PC_OFFSET = {
         # (mode, register-if-mode-7): stacked PC minus instruction address (16-bit operands)
@@ -117,6 +109,10 @@ class M68KTranslator:
         (2, 0): 2, (3, 0): 2, (4, 0): 2, (5, 0): 2, (6, 0): 2,
         (7, 0): 4, (7, 1): 6,
         (7, 2): 2, (7, 3): 2,
+    }
+    ADDRESS_ERROR_MOVEM_PC_OFFSET = {
+        (2, 0): 6, (3, 0): 6, (4, 0): 6, (5, 0): 8, (6, 0): 8,
+        (7, 0): 8, (7, 1): 10, (7, 2): 8, (7, 3): 8,
     }
     ADDRESS_ERROR_PROGRAM_EA = ((7, 2), (7, 3))
     ADDRESS_ERROR_UNLK_PC_OFFSET = 4
@@ -238,7 +234,7 @@ class M68KTranslator:
         if base == 'move':
             return self._gen_move(ops, size, addr, raw_bytes)
         if base == 'movea':
-            return self._gen_movea(ops, size)
+            return self._gen_movea(ops, size, addr, raw_bytes)
         if base == 'moveq':
             return self._gen_moveq(ops)
         if mnemonic == 'movem.l' or mnemonic == 'movem.w':
@@ -774,28 +770,48 @@ class M68KTranslator:
     # ================================================================
 
     def _gen_move_checked(self, ops, size, addr, raw_bytes):
-        """MOVE.W/L (An),Dn and Dn,(An) with checked accessors (see support matrix)."""
+        """MOVE.W/L with checked word/long source and destination memory accessors."""
         if (not self.checked_access or addr is None or size not in (16, 32) or len(ops) != 2
-                or not raw_bytes or len(raw_bytes) != 2):
+                or not raw_bytes or len(raw_bytes) < 2):
             return None
-        opcode = int.from_bytes(raw_bytes, 'big')
+        opcode = int.from_bytes(raw_bytes[:2], 'big')
         if (opcode & 0xF000) != (0x3000 if size == 16 else 0x2000):
             return None
         src_mode, src_reg = (opcode >> 3) & 7, opcode & 7
         dst_mode, dst_reg = (opcode >> 6) & 7, (opcode >> 9) & 7
-        meta = self._address_error_meta(addr, opcode, 2)
-        if src_mode == 2 and dst_mode == 0:   # read: nothing is written if it faults
+        src_checked = self._checked_ea_read(ops[0], size, addr, raw_bytes)
+        dst_is_mem = dst_mode in (2, 3, 4, 5, 6, 7)
+        if not src_checked and not dst_is_mem:
+            return None
+        src_meta, src_expr = (src_checked[0] + ' ', src_checked[1]) if src_checked else ('', self._ea_read(ops[0], size))
+        if not dst_is_mem:
             dn = f'g_m68k.d[{dst_reg}]'
             store = f'{dn} = ({dn} & 0xFFFF0000u) | _mv;' if size == 16 else f'{dn} = _mv;'
-            return (f'{{ {meta} uint{size}_t _mv = m68k_read{size}(g_m68k.a[{src_reg}]); '
-                    f'{store} M68K_TST{size}(_mv); }}')
-        if src_mode == 0 and dst_mode == 2:
-            # write: N/Z/V/C come from the source and are applied BEFORE the write, so a
-            # faulting write stacks the updated CCR (observed from GPGX on the fixture; no
-            # SingleStepTests MOVE evidence). The write itself never happens on a fault.
-            return (f'{{ uint{size}_t _mv = (uint{size}_t)(g_m68k.d[{src_reg}]); M68K_TST{size}(_mv); {meta} '
-                    f'm68k_write{size}(g_m68k.a[{dst_reg}], _mv); }}')
-        return None
+            return f'{{ {src_meta}uint{size}_t _mv = (uint{size}_t)({src_expr}); {store} M68K_TST{size}(_mv); }}'
+        # Destination is a memory EA. Both WinUAE (real 68000 cputester) and SingleStepTests
+        # (MAME microcoded 68000) stack PC+4 for Dn,(An) writes and leave CCR untouched on a
+        # faulting MOVE.L Dn/An/#imm,(An)/(An)+ write (whereas GPGX stacks PC+2 and sets CCR).
+        dst_pc_off = 4 if len(raw_bytes) == 2 else len(raw_bytes)
+        dst_meta = self._address_error_meta(addr, opcode, dst_pc_off)
+        ccr_after = (size == 32 and src_mode in (0, 1, 7) and (src_mode != 7 or src_reg == 4)
+                     and dst_mode in (2, 3))
+        if dst_mode == 2:
+            write_stmt = f'm68k_write{size}(g_m68k.a[{dst_reg}], _mv);'
+        elif dst_mode == 3:
+            write_stmt = f'm68k_write{size}_postinc({dst_reg}, _mv);'
+        elif dst_mode == 4:
+            if size == 16:
+                write_stmt = f'm68k_write16_predec({dst_reg}, _mv);'
+            else:
+                # 68000 MOVE.L <ea>,-(An) writes the low word first: an odd An faults at An-2
+                # with An unchanged (verified in SST MOVE.l 108/108 and WinUAE op_2100).
+                write_stmt = (f'if (g_m68k.a[{dst_reg}] & 1u) {{ m68k_address_error(g_m68k.a[{dst_reg}] - 2u, false, false); }} '
+                              f'g_m68k.a[{dst_reg}] -= 4u; bus_write32(g_m68k.a[{dst_reg}], _mv);')
+        else:
+            write_stmt = f'm68k_write{size}({self._ea_addr(ops[1])}, _mv);'
+        if ccr_after:
+            return f'{{ {src_meta}uint{size}_t _mv = (uint{size}_t)({src_expr}); {dst_meta} {write_stmt} M68K_TST{size}(_mv); }}'
+        return f'{{ {src_meta}uint{size}_t _mv = (uint{size}_t)({src_expr}); M68K_TST{size}(_mv); {dst_meta} {write_stmt} }}'
 
     def _gen_move(self, ops, size, addr=None, raw_bytes=None):
         if len(ops) != 2:
@@ -813,12 +829,18 @@ class M68KTranslator:
         # Memory destination: use temp for flag testing
         return f'{{ uint{size}_t _mv = (uint{size}_t)({src}); {self._ea_write(ops[1], size, "_mv")} M68K_TST{size}(_mv); }}'
 
-    def _gen_movea(self, ops, size):
+    def _gen_movea(self, ops, size, addr=None, raw_bytes=b''):
         if len(ops) != 2:
             return None
-        src = self._ea_read(ops[0], size)
         r = self._reg(ops[1])
         if r:
+            checked = self._checked_ea_read(ops[0], size, addr, raw_bytes)
+            if checked:
+                meta, src = checked
+                if size == 16:
+                    return f'{{ {meta} uint32_t _movea_v = (uint32_t)(int32_t)(int16_t)(uint16_t)({src}); {r} = _movea_v; }}'
+                return f'{{ {meta} uint32_t _movea_v = {src}; {r} = _movea_v; }}'
+            src = self._ea_read(ops[0], size)
             if size == 16:
                 return f'{r} = (uint32_t)(int32_t)(int16_t)(uint16_t)({src});'
             return f'{r} = {src};'
@@ -842,6 +864,17 @@ class M68KTranslator:
             return '{ /* MOVEM with a zero register mask: zero register transfers */ }'
         read_fn = f'bus_read{size}'
         write_fn = f'bus_write{size}'
+        movem_meta = ''
+        movem_prog = 'false'
+        if self.checked_access and addr is not None and raw_bytes and len(raw_bytes) >= 2:
+            fields = self._opcode_ea(raw_bytes)
+            if fields is not None:
+                opcode, mode, register = fields
+                key = (mode, register)
+                if key in self.ADDRESS_ERROR_MOVEM_PC_OFFSET:
+                    movem_meta = self._address_error_meta(addr, opcode, self.ADDRESS_ERROR_MOVEM_PC_OFFSET[key]) + ' '
+                    if key in self.ADDRESS_ERROR_PROGRAM_EA:
+                        movem_prog = 'true'
 
         # Determine direction: register-to-memory or memory-to-register
         # movem <reglist>, <ea>  -- store regs to memory
@@ -862,6 +895,8 @@ class M68KTranslator:
             if m:
                 n = m.group(1)
                 stmts = [f'{{ uint32_t _an = g_m68k.a[{n}];']
+                if movem_meta:
+                    stmts.append(f'if (_an & 1u) {{ {movem_meta}m68k_address_error(_an - {byte_size}u, false, false); }}')
                 # Reverse order: A7..A0 then D7..D0, but only regs in list
                 all_regs_reverse = [f'a{i}' for i in range(7, -1, -1)] + [f'd{i}' for i in range(7, -1, -1)]
                 for r in all_regs_reverse:
@@ -877,6 +912,8 @@ class M68KTranslator:
             if m:
                 n = m.group(1)
                 stmts = [f'{{ uint32_t _addr = g_m68k.a[{n}];']
+                if movem_meta:
+                    stmts.append(f'if (_addr & 1u) {{ {movem_meta}m68k_address_error(_addr, false, false); }}')
                 for r in reglist:
                     reg_c = self._reg(r)
                     stmts.append(f'{write_fn}(_addr, {reg_c}); _addr += {byte_size};')
@@ -889,6 +926,8 @@ class M68KTranslator:
                 disp = self._parse_disp(m.group(1))
                 n = m.group(2)
                 stmts = [f'{{ uint32_t _addr = g_m68k.a[{n}] + {disp};']
+                if movem_meta:
+                    stmts.append(f'if (_addr & 1u) {{ {movem_meta}m68k_address_error(_addr, false, false); }}')
                 for r in reglist:
                     reg_c = self._reg(r)
                     stmts.append(f'{write_fn}(_addr, {reg_c}); _addr += {byte_size};')
@@ -901,6 +940,8 @@ class M68KTranslator:
             if re.match(r'^(?:\$[0-9A-Fa-f]+(?:\.(?:w|l))?|\(\$[0-9A-Fa-f]+\)\.(?:w|l))$', ea, re.I) or \
                     re.match(r'^-?\$?[0-9A-Fa-f]*\(a[0-7],\s*[da][0-7](?:\.(?:w|l))?\)$', ea, re.I):
                 stmts = [f'{{ uint32_t _addr = {self._ea_addr(ea)};']
+                if movem_meta:
+                    stmts.append(f'if (_addr & 1u) {{ {movem_meta}m68k_address_error(_addr, false, false); }}')
                 for r in reglist:
                     stmts.append(f'{write_fn}(_addr, {self._reg(r)}); _addr += {byte_size};')
                 stmts.append('}')
@@ -917,6 +958,8 @@ class M68KTranslator:
             if m:
                 n = m.group(1)
                 stmts = []
+                if movem_meta:
+                    stmts.append(f'if (g_m68k.a[{n}] & 1u) {{ {movem_meta}m68k_address_error(g_m68k.a[{n}], true, false); }}')
                 for r in reglist:
                     reg_c = self._reg(r)
                     if r == f'a{n}':
@@ -932,6 +975,8 @@ class M68KTranslator:
             if m:
                 n = m.group(1)
                 stmts = [f'{{ uint32_t _addr = g_m68k.a[{n}];']
+                if movem_meta:
+                    stmts.append(f'if (_addr & 1u) {{ {movem_meta}m68k_address_error(_addr, true, false); }}')
                 for r in reglist:
                     reg_c = self._reg(r)
                     if size == 16:
@@ -947,6 +992,8 @@ class M68KTranslator:
                 disp = self._parse_disp(m.group(1))
                 n = m.group(2)
                 stmts = [f'{{ uint32_t _addr = g_m68k.a[{n}] + {disp};']
+                if movem_meta:
+                    stmts.append(f'if (_addr & 1u) {{ {movem_meta}m68k_address_error(_addr, true, false); }}')
                 for r in reglist:
                     reg_c = self._reg(r)
                     if size == 16:
@@ -964,6 +1011,8 @@ class M68KTranslator:
             pc_form = re.match(r"^-?\$?[0-9A-Fa-f]+\(pc\)$|^-?\$?[0-9A-Fa-f]*\(pc,\s*[da][0-7](?:\.(?:w|l))?\)$", ea, re.I)
             if absolute or indexed or pc_form:
                 stmts = [f'{{ uint32_t _addr = {self._movem_ea(ea, pc_form, addr, raw_bytes)};']
+                if movem_meta:
+                    stmts.append(f'if (_addr & 1u) {{ {movem_meta}m68k_address_error(_addr, true, {movem_prog}); }}')
                 for r in reglist:
                     reg_c = self._reg(r)
                     if size == 16:

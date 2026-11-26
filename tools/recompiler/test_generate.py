@@ -803,6 +803,8 @@ static uint32_t read_memory(unsigned bits, uint32_t address) {
 #define BUS_WRITE(bits) void bus_write##bits(uint32_t a, uint##bits##_t v) { (void)a; (void)v; bad_access = 1; }
 void bus_insn_begin(uint32_t pc) { (void)pc; }
 void bus_insn_end(uint32_t pc, unsigned extra) { (void)pc; (void)extra; }
+#include <stdlib.h>
+_Noreturn void m68k_address_error(uint32_t a, bool r, bool p) { (void)a; (void)r; (void)p; abort(); }
 BUS_READ(8) BUS_READ(16) BUS_READ(32) BUS_WRITE(8) BUS_WRITE(16) BUS_WRITE(32)
 static const struct { uint32_t d[8], a[8], after_d[8], after_a[8]; unsigned ccr, first, end; } cases[] = {
 ''' + ',\n'.join(rows) + '''
@@ -1823,6 +1825,8 @@ uint16_t bus_read16(uint32_t a) { (void)a; CHECK(0); return 0; }
 void bus_write16(uint32_t a, uint16_t v) { (void)a; (void)v; CHECK(0); }
 uint8_t bus_read8(uint32_t a) { (void)a; CHECK(0); return 0; }
 void bus_write8(uint32_t a, uint8_t v) { (void)a; (void)v; CHECK(0); }
+#include <stdlib.h>
+_Noreturn void m68k_address_error(uint32_t a, bool r, bool p) { (void)a; (void)r; (void)p; abort(); }
 ''']
         for address, body in functions.items():
             source.append(f'static void f{address:03X}(void) {{\n    {body}\n}}')
@@ -1955,6 +1959,8 @@ uint16_t bus_read16(uint32_t a) { (void)a; CHECK(0); return 0; }
 void bus_write16(uint32_t a, uint16_t v) { (void)a; (void)v; CHECK(0); }
 uint8_t bus_read8(uint32_t a) { (void)a; CHECK(0); return 0; }
 void bus_write8(uint32_t a, uint8_t v) { (void)a; (void)v; CHECK(0); }
+#include <stdlib.h>
+_Noreturn void m68k_address_error(uint32_t a, bool r, bool p) { (void)a; (void)r; (void)p; abort(); }
 static void target(void) {
     reached++; seen_bias = func_table_logical_pc(0); seen_return = bus_read32(g_m68k.a[7]);
 }
@@ -2049,6 +2055,8 @@ uint16_t bus_read16(uint32_t a) { (void)a; CHECK(0); return 0; }
 void bus_write16(uint32_t a, uint16_t v) { (void)a; (void)v; CHECK(0); }
 uint8_t bus_read8(uint32_t a) { (void)a; CHECK(0); return 0; }
 void bus_write8(uint32_t a, uint8_t v) { (void)a; (void)v; CHECK(0); }
+#include <stdlib.h>
+_Noreturn void m68k_address_error(uint32_t a, bool r, bool p) { (void)a; (void)r; (void)p; abort(); }
 ''']
         for address, body in functions.items():
             source.append(f'static void f{address:03X}(void) {{\n    {body}\n}}')
@@ -2141,7 +2149,14 @@ int main(void) {
             ('4250', 2, 'm68k_address_error('), ('4a50', 2, 'm68k_read16('),
             ('4190', 2, 'm68k_read16('), ('40d0', 2, 'm68k_address_error('), ('46d0', 2, 'm68k_read16('),
             ('3010', 2, 'm68k_read16('), ('2010', 2, 'm68k_read32('),
-            ('3080', 2, 'm68k_write16('), ('2080', 2, 'm68k_write32('),
+            ('3018', 2, 'm68k_read16_postinc('), ('2018', 2, 'm68k_read32_postinc('),
+            ('3020', 4, 'm68k_read16_predec('), ('2020', 2, 'm68k_read32_predec('),
+            ('30280004', 2, 'm68k_read16('), ('30782001', 4, 'm68k_read16('), ('20782001', 4, 'm68k_read32('),
+            ('3080', 4, 'm68k_write16('), ('2080', 4, 'm68k_write32('),
+            ('30c0', 4, 'm68k_write16_postinc('), ('20c0', 4, 'm68k_write32_postinc('),
+            ('3100', 4, 'm68k_write16_predec('), ('2100', 4, 'm68k_address_error('),
+            ('48900003', 6, 'm68k_address_error('), ('4cd80003', 6, 'm68k_address_error('),
+            ('48e0c000', 6, 'm68k_address_error('), ('4cf9000300002001', 10, 'm68k_address_error('),
         ]
         for raw, offset, accessor in wired:
             with self.subTest(raw=raw):
@@ -2155,9 +2170,8 @@ int main(void) {
                 self.assertNotIn('m68k_read', raw_code)
                 self.assertNotIn('m68k_write', raw_code)
                 self.assertNotIn('m68k_address_error', raw_code)
-        # Everything outside the current matrix keeps raw accesses and gets no metadata:
-        # MOVE with other EAs/sizes/directions (Milestone C3) and byte operations.
-        for raw in ('3018', '30280004', '1010', '3290', '3ad0'):
+        # Byte operations never raise address errors and get no metadata.
+        for raw in ('1010', '1080', 'd010', '4210'):
             with self.subTest(unwired=raw):
                 code = self._translate_raw(raw, 0x1000)
                 self.assertNotIn('m68k_insn_meta', code)
@@ -2167,6 +2181,8 @@ int main(void) {
     def test_address_error_move_write_applies_flags_before_the_write(self):
         code = self._translate_raw('3080', 0x1000)
         self.assertLess(code.index('M68K_TST16(_mv)'), code.index('m68k_write16('))
+        long_write = self._translate_raw('2080', 0x1000)
+        self.assertLess(long_write.index('m68k_write32('), long_write.index('M68K_TST32(_mv)'))
         read = self._translate_raw('3010', 0x1000)
         self.assertLess(read.index('m68k_read16('), read.index('M68K_TST16(_mv)'))
 
@@ -2223,8 +2239,20 @@ int main(void) {
             spec('divu user (a0) zero', '82d0', 0x2001, 2, user=True, zero=True),
             spec('divs (a0) zero', '83d0', 0x2001, 2, zero=True),
             spec('move.w (a0),d0', '3010', 0x2001, 2), spec('move.l (a0),d0', '2010', 0x2001, 2),
-            spec('move.w d0,(a0)', '3080', 0x2001, 2, rw='w', sccr=0x10),
-            spec('move.l d0,(a0)', '2080', 0x2001, 2, rw='w', sccr=0x10),
+            spec('move.w (a0)+,d0', '3018', 0x2001, 2, 0x2003), spec('move.l (a0)+,d0', '2018', 0x2001, 2, 0x2001),
+            spec('move.w -(a0),d0', '3020', 0x2003, 4, 0x2001, 0x2001), spec('move.l -(a0),d0', '2020', 0x2005, 2, 0x2001, 0x2001),
+            spec('move.w d0,(a0)', '3080', 0x2001, 4, rw='w', sccr=0x10),
+            spec('move.l d0,(a0)', '2080', 0x2001, 4, rw='w', sccr=0x1F),
+            spec('move.w d0,(a0)+', '30c0', 0x2001, 4, 0x2001, rw='w', sccr=0x10),
+            spec('move.l d0,(a0)+', '20c0', 0x2001, 4, 0x2001, rw='w', sccr=0x1F),
+            spec('move.w d0,-(a0)', '3100', 0x2003, 4, 0x2001, 0x2001, rw='w', sccr=0x10),
+            spec('move.l d0,-(a0)', '2100', 0x2005, 4, 0x2005, 0x2003, rw='w', sccr=0x10),
+            spec('movea.w (a0)+,a1', '3258', 0x2001, 2, 0x2003), spec('movea.l (a0)+,a1', '2258', 0x2001, 2, 0x2001),
+            spec('movea.l -(a0),a1', '2260', 0x2005, 2, 0x2001, 0x2001),
+            spec('movem.w d0-d1,(a0)', '48900003', 0x2001, 6, rw='w'),
+            spec('movem.l d0-d1,-(a0)', '48e0c000', 0x2005, 6, 0x2005, 0x2001, rw='w'),
+            spec('movem.w (a0)+,d0-d1', '4cd80003', 0x2001, 6, 0x2001),
+            spec('movem.l abs.l,d0-d1', '4cf9000300002001', 0x2000, 10, address=0x2001),
             spec('move.w user (a0),d0', '3010', 0x2001, 2, user=True),
             # Milestone C1: MULU/MULS (all 9 EAs + user), all 7 remaining memory shifts/rotates, LINK/UNLK/PEA.
             spec('mulu (a0)', 'c0d0', 0x2001, 2), spec('mulu (a0)+', 'c0d8', 0x2001, 2, 0x2003),
@@ -2265,9 +2293,8 @@ int main(void) {
             spec('chk.w (a0),d0', '4190', 0x2001, 2, zero=True),
             spec('move sr,(a0)+', '40d8', 0x2001, 2, 0x2003),
             spec('move (a0),sr', '46d0', 0x2001, 2),
-            # Not wired yet (Milestone C3): raw odd access happens and the instruction completes.
-            spec('control move.w (a0)+,d0', '3018', 0x2001, 2, fault=False),
             # The checked_access opt-out keeps the raw odd reads/writes.
+            spec('control move.w (a0)+,d0 unchecked', '3018', 0x2001, 2, fault=False, checked=False),
             spec('control add.w (a0),d0 unchecked', 'd050', 0x2001, 2, fault=False, checked=False),
             spec('control divu (a0) unchecked', '82d0', 0x2001, 2, fault=False, checked=False),
             spec('control mulu (a0) unchecked', 'c0d0', 0x2001, 2, fault=False, checked=False),

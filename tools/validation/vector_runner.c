@@ -55,7 +55,7 @@ READ_HELPERS(32, 4)
 static Cell *memory;
 static unsigned *read_counts, *write_counts;
 static unsigned cell_count, bus_errors;
-/* Emitted ASL.W/DIVS/MOVE code uses checked accessors. check_cpu.py skips address-error cases,
+/* Emitted word/long memory code uses checked accessors. check_cpu.py skips address-error cases,
  * so an odd access reaching the fault path here is a harness error. */
 _Noreturn void m68k_address_error(uint32_t a, bool read, bool program) {
     (void)read; (void)program; fprintf(stderr, "unexpected address error at %08X\n", a); exit(2);

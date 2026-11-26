@@ -258,17 +258,20 @@ silently accepts odd addresses. `M68KTranslator.checked_access = False` restores
 
 | Instruction | EAs | Stacked PC (instruction + n) | Evidence |
 |---|---|---|---|
-| `ASL.W <ea>` (memory) | `(An)` `(An)+` `d16(An)` `d8(An,Xn)` +2; `-(An)` abs.w +4; abs.l +6 | by EA mode | local SingleStepTests `ASL.w` (279 faults) |
-| `DIVS.W <ea>,Dn` | the same, plus `d16(PC)` `d8(PC,Xn)` +2 (program FC 2/6) | by EA mode | local SingleStepTests `DIVS` (982 faults) |
-| `DIVU.W <ea>,Dn` | same nine EAs and offsets as `DIVS.W` | by EA mode | WinUAE 68000 `DIVU`/`DIVS` fault prologues identical per EA; GPGX same operand fetch (no local SST `DIVU` file) |
-| `MOVE.W/L (An),Dn`, `MOVE.W/L Dn,(An)` | only these two forms | +2 | GPGX fixture only |
+| `ASL/ASR/LSL/LSR/ROL/ROR/ROXL/ROXR.W <ea>` (memory) | `(An)` `(An)+` `d16(An)` `d8(An,Xn)` +2; `-(An)` abs.w +4; abs.l +6 | by EA mode | SST `ASL.w` (279) + `LSL.w` (262); WinUAE identical prologues across all 8 families |
+| `DIVS.W`, `DIVU.W`, `MULS.W`, `MULU.W <ea>,Dn` | the same, plus `d16(PC)` `d8(PC,Xn)` +2 (program FC 2/6) | by EA mode | SST `DIVS` (982), `DIVU` (954), `MULU` (999), `MULS` (952); WinUAE identical prologues |
+| `ADD/SUB/CMP/AND/OR/EOR` (`.W`/`.L`, reg/mem/imm), `ADDA/SUBA/CMPA`, `ADDQ/SUBQ`, `NEG/NEGX/NOT/CLR/TST`, `CMPM`, `ADDX/SUBX`, `CHK.W`, `MOVE SR` | word/long memory EAs (`.L` `-(An)` +2; `ADDI/SUBI/CMPI/ANDI/ORI/EORI` add +2/.W or +4/.L) | by EA mode & size | SST `ADD.w`/`ADDI.w` (947), `ADD.l`/`ADDI.l` (936), `NEG.w`, `CLR.w`, `TST.w`, `CHK`, `ADDX.w`, `MOVEfromSR`, `MOVEtoSR`; WinUAE |
+| `MOVE.W/L`, `MOVEA.W/L` | all memory source and destination EAs | source by EA mode & size; `Dn,(An)` write +4 | SST `MOVE.w` (1,487), `MOVE.l` (1,487), `MOVEA.w` (842), `MOVEA.l` (845); WinUAE `cputester` |
+| `MOVEM.W/L` | all store and load EAs (checked before first transfer) | `(An)`/`(An)+`/`-(An)` +6; `d16`/`idx`/`abs.w`/PC +8; `abs.l` +10 | SST `MOVEM.w` (1,182), `MOVEM.l` (1,196) |
+| `LINK An,#d16`, `UNLK An`, `PEA <ea>` | odd `A7`/`An` long push/pop | `UNLK` +4; `LINK`/`PEA` +0 | SST `UNLINK` (1,115); WinUAE `i_LINK`/`i_PEA` |
 
-Not wired: MULS/MULU, ADD (its offsets are mixed per direction), LSL/ASR/... memory,
-MOVE with any other EA, byte accesses, odd instruction targets/fetches. Do not reuse the offset
-table outside ASL/DIVS/DIVU. SST shows `(An)+` already `+2` and `-(An)` already `-2` when the fault is
-taken, D registers and CCR unchanged, and no RMW write. For `(An)+` the aligned path still adds
-after the read. A faulting MOVE write stacks the CCR already updated from the source
-(GPGX-observed); a faulting read leaves registers and flags untouched.
+Not wired: byte accesses, odd instruction targets/fetches, `RTR` odd stack pop, and bus errors.
+
+Known MC68000 reference disputes:
+- **`MOVE.W/L Dn,(An)` write faults**: both WinUAE (real-Amiga `cputester`) and SingleStepTests (MAME microcoded 68000) stack `PC + 4` and leave CCR untouched on a faulting `MOVE.L Dn,(An)` write (while setting CCR on `MOVE.W Dn,(An)`). Pinned GPGX/Musashi stacks `PC + 2` and updates CCR before `MOVE.L`. `genrecomp` aligns with WinUAE + SST/MAME; Motorola MC68000UM §6.2.5 notes the stacked PC on address errors is unpredictable (2–10 bytes ahead).
+- **`(An)+` on faulting reads**: SST/MAME increments `An` by +2 on faulting 16-bit `(An)+` reads (leaving `An` unchanged on faulting 32-bit `(An)+` reads and all `(An)+` writes), whereas WinUAE leaves `An` unchanged on all `(An)+` address errors. `genrecomp` retains the SST-validated `+2` for 16-bit `(An)+` reads and leaves `An` unchanged for 32-bit `(An)+` reads and all `(An)+` writes (where SST and WinUAE agree).
+- **`CLR.W/L` and `MOVE SR,<ea>`**: on an odd EA these fault as a read (matching real MC68000 dummy-read-before-write in SST and WinUAE) without adding an extra bus read on aligned accesses.
+- **`MOVE.L <ea>,-(An)`**: faults at `An - 2` with `An` unchanged (low word written first, matching SST 108/108 and WinUAE `op_2100`).
 
 `RTE` is emitted as the privilege guard plus one seam, `{ m68k_rte(); return; }`. The generator
 does not decide what the `RTE` means; the runtime does, by dispatch activation:
