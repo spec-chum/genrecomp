@@ -463,9 +463,10 @@ static inline void m68k_update_nz32(uint32_t val) {
 #define M68K_SBCD(dst, src) do { \
     int _s = (uint8_t)(src), _d = (uint8_t)(dst), _x = g_m68k.flag_X ? 1 : 0; \
     int _r = _d - _s - _x; \
-    bool _c = _r < 0; \
+    bool _hi = _r < 0; \
     if (((_d & 0xF) - (_s & 0xF) - _x) < 0) _r -= 6; \
-    if (_c) _r -= 0x60; \
+    bool _c = _hi || (_r < 0); \
+    if (_hi) _r -= 0x60; \
     g_m68k.flag_C = g_m68k.flag_X = _c; \
     g_m68k.flag_V = false; \
     g_m68k.flag_N = (_r & 0x80) != 0; \
