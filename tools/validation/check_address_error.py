@@ -21,7 +21,7 @@ def state_row(state, pc):
 def main():
     args = arguments(__doc__, 'address-error', families=['ASL.w', 'DIVS'])
     from capstone import Cs, CS_ARCH_M68K, CS_MODE_M68K_000
-    from analyze import decode_div_brief
+    from analyze import decode_instruction
     from generate import M68KTranslator
 
     decode = load_decoder(args.tests)
@@ -47,12 +47,10 @@ def main():
             pc = (initial['pc'] - 4) & 0xFFFFFFFF
             raw = struct.pack('>HH', *initial['prefetch']) + bytes(
                 ram.get((initial['pc'] + i) & 0xFFFFFF, 0) for i in range(2))
-            brief = decode_div_brief(raw, pc) if family == 'DIVS' else None
-            if brief:
-                mnemonic, operands, size = brief[:3]
-            else:
-                insn = next(cs.disasm(raw, pc, count=1))
-                mnemonic, operands, size = insn.mnemonic, insn.op_str, insn.size
+            decoded = decode_instruction(cs, raw, pc)
+            if decoded is None:
+                raise ValueError(f'{family} #{index}: undecodable instruction {raw.hex()}')
+            mnemonic, operands, size = decoded[:3]
             if mnemonic.split('.')[0] != family.split('.')[0].lower():
                 raise ValueError(f'{family} #{index}: unexpected mnemonic {mnemonic}')
             code = '\n'.join(translator.translate_instruction(pc, mnemonic, operands, raw[:size], pc, pc + size))

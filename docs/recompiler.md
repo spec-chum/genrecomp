@@ -79,6 +79,14 @@ skip the spans. Without a `ram_code` key the output is byte-for-byte unchanged. 
    multiply into garbage, and a loop count overran a stack buffer (General
    Chaos, `$001870`).
 
+The reset vector, every retained vector, every seed and every `offset_tables` target is an
+**authoritative root**. After step 1 each must have a complete decodable instruction, otherwise
+generation fails and lists every offending address with its origin: no instruction, cut off by the end
+of the ROM, odd, below `$000200` or outside the ROM. Fix the seed or table. A known-unused vector can be
+dropped with `omit_vectors`; reset cannot. Targets from the heuristic scans are guesses, not roots: one
+that does not decode is dropped without a diagnostic. (A vector whose value is zero or beyond the ROM
+does not seed discovery at all, so this check does not apply to it.)
+
 Capstone reports sized mnemonics (`bra.b`, `bsr.w`, `lea.l`, `link.w`).
 Compare on `mnemonic.split('.')[0]`; several early bugs were an exact
 comparison against `'bra'` or `'lea'` silently never matching.
@@ -123,6 +131,33 @@ reproducible across build directories, so check behaviour (`test_capstone`), not
 The helper's `-ExpectedCommit` and `-ValidateOnly` options are test hooks; overriding the
 commit bypasses the normal source pin. Standalone validation runners construct their own
 decoders and do not use this gate.
+
+### Indexed extension words
+
+A 68000 has one index format, the one-word brief extension, and ignores its bits 10-8. Capstone
+5.0.6 applies 68020 rules to them even in 68000 mode: it adds a scale, loses `d8`, or takes the
+following instructions as displacements. `analyze.decode_instruction()` is the only decode path for
+ROM and RAM code:
+
+1. `indexed_layout()` reads the opcode and returns the instruction length and the position of each
+   `d8(An,Xn)` / `d8(PC,Xn)` word in a legal 68000 instruction, including after immediates, bit
+   numbers and MOVEM masks, and both positions of a `MOVE`.
+2. Bits 10-8 of those words are cleared in a private copy for Capstone. Recorded instruction bytes
+   are always the original ROM bytes, and the emitters that read them ignore the same bits.
+3. A decode whose length or indexed operands differ from the layout, and any scaled or
+   memory-indirect operand, is rejected.
+
+Any instruction longer than the available bytes (end of the ROM or of a RAM-code span), indexed or not,
+is rejected as well. Capstone would otherwise invent the missing operand bytes and report a length that
+fits, so it is given a zero-padded copy and the reported length is compared with the real input.
+
+When the decoder rejects an instruction, ROM discovery stops there. Falling through into it or a static
+transfer to it fails generation, as does an authoritative root on it; declared RAM code fails at once.
+
+Limits: the sanitising covers index words only. A static bit instruction whose bit-number word has any
+of bits 15-8 set is not decoded by Capstone, so it is rejected too. Capstone also still accepts a few
+non-indexed 68020 encodings (`CAS2`, and `BFTST` with a register or non-indexed memory operand); the
+translator rejects those. `TAS` has no translation in any addressing mode.
 
 ### Address keys and control-flow operands
 
@@ -292,11 +327,9 @@ carries the new N with the original system byte and X. After the handler's `RTE`
 inline at that PC, or tail-jumps to a handler-written PC exactly like the other sources, so a
 redirect works.
 
-Indexed bounds, `d8(An,Xn)` and `d8(PC,Xn)`, are decoded from the instruction bytes
-(`decode_chk_brief`) with the 68000 brief extension word: always one word, extension bits 10-8
-ignored. Capstone applies 68020 rules to those bits, which lost `d8`, added a scale or consumed the
-following instructions. GPGX and Exodus both ignore the bits (source review). Other indexed
-instructions are not covered by this fix; only some have their own brief-extension decoders.
+Indexed bounds, `d8(An,Xn)` and `d8(PC,Xn)`, use the shared 68000 brief-extension decoding; see
+[Indexed extension words](#indexed-extension-words). Exodus also ignores extension bits 10-8
+(source review).
 
 Evidence: `test_chk_executes_through_the_runtime` runs the generated code against the production
 runtime in both privilege modes, plain and with a `$AB` logical-PC alias, from varied initial T,

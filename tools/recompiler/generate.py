@@ -177,7 +177,7 @@ class M68KTranslator:
         DBRA is handled in _gen_dbcc. ADDQ other than word-to-data-register, every
         other DBcc variant, the setup MOVEA.L #imm instructions and RTS are
         deliberately left uninstrumented in this pilot (see
-        Scratch/genrecomp-timing/timing_acceptance.c)."""
+        Scratch/genrecomp-archive/genrecomp-timing/timing_acceptance.c)."""
         ops = self._split_operands(op_str) if op_str else []
         base = mnemonic.split('.')[0]
         if base == 'moveq' and len(ops) == 2 and self._reg(ops[1]):
@@ -980,11 +980,7 @@ class M68KTranslator:
 
     def _pc_ea_after_first_extension(self, addr, ext, indexed, instruction):
         base = self._logical_pc(f'0x{addr:X}')
-        if indexed:
-            if (ext >> 8) & 1:
-                raise ValueError(f'{instruction} PC-relative index: full extension format is not supported')
-            if (ext >> 9) & 3:
-                raise ValueError(f'{instruction} PC-relative index: scaled index is not supported')
+        if indexed:  # 68000 brief extension word: bits 10-8 are ignored
             disp8 = ext & 0xFF
             reg = (ext >> 12) & 7
             index = f'g_m68k.a[{reg}]' if (ext >> 15) & 1 else f'g_m68k.d[{reg}]'
@@ -2086,7 +2082,7 @@ def main():
     rom.print_info()
 
     import ramcode
-    from analyze import ExclusionConflict, VectorOmissionError
+    from analyze import ExclusionConflict, UnresolvedRootError, VectorOmissionError
     ram_spans = ramcode.parse_ram_code(cfg, rom.size, GenerationError)
     ramcode.check_not_seeded(ram_spans, cfg, GenerationError)
     for span in ram_spans:
@@ -2101,7 +2097,7 @@ def main():
     analyzer.excluded = [(s.source_lo, s.source_hi, s.label) for s in ram_spans]
     try:
         analyzer.analyze()
-    except ExclusionConflict as error:
+    except (ExclusionConflict, UnresolvedRootError) as error:
         raise GenerationError(str(error)) from error
 
     # Promote existing, overlap-checked instructions to entries. Never start a

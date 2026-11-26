@@ -61,6 +61,10 @@ class ExclusionConflict(ValueError):
     """Certain code (vectors, seeds, what they reach) runs into a declared RAM-code source span."""
 
 
+class UnresolvedRootError(ValueError):
+    """An authoritative entry point (reset, retained vector or seed) has no decodable instruction."""
+
+
 def decode_control_operand(code, addr):
     """Decode a static BRA/BSR/Bcc/DBcc/JSR/JMP target from the instruction bytes.
 
@@ -183,25 +187,6 @@ class GenesisROM:
 # Recursive descent disassembler + function finder
 # ============================================================
 
-def decode_asl_brief(code):
-    """Decode ASL.W d8(An,Xn) with 68000 brief-extension semantics.
-
-    Capstone may interpret reserved extension bits as 68020 full-format
-    addressing and consume subsequent instructions. On 68000, these bits
-    do not change the four-byte instruction length or the signed d8.
-    """
-    if len(code) < 4 or (int.from_bytes(code[:2], 'big') & 0xFFF8) != 0xE1F0:
-        return None
-    opcode = int.from_bytes(code[:2], 'big')
-    extension = int.from_bytes(code[2:4], 'big')
-    displacement = int.from_bytes(code[3:4], 'big', signed=True)
-    index_kind = 'a' if extension & 0x8000 else 'd'
-    index = (extension >> 12) & 7
-    index_size = 'l' if extension & 0x0800 else 'w'
-    disp = f'-${-displacement:x}' if displacement < 0 else f'${displacement:x}'
-    return ('asl.w', f'{disp}(a{opcode & 7}, {index_kind}{index}.{index_size})', 4, bytes(code[:4]))
-
-
 def decode_sbcd_memory(code):
     """Decode SBCD -(Ay),-(Ax) (opcode 1000 xxx1 0000 1yyy) from the raw word.
 
@@ -217,59 +202,117 @@ def decode_sbcd_memory(code):
     return ('sbcd', f'-(a{opcode & 7}), -(a{(opcode >> 9) & 7})', 2, bytes(code[:2]))
 
 
-def decode_div_brief(code, addr):
-    """DIVU/DIVS indexed sources use a 68000 brief extension, not 68020 format."""
-    if len(code) < 4:
-        return None
-    opcode = int.from_bytes(code[:2], 'big')
-    if (opcode & 0xF0C0) != 0x80C0:
-        return None
-    mode, register = (opcode >> 3) & 7, opcode & 7
-    if mode != 6 and not (mode == 7 and register == 3):
-        return None
-    extension = int.from_bytes(code[2:4], 'big')
-    displacement = int.from_bytes(code[3:4], 'big', signed=True)
-    index_kind = 'a' if extension & 0x8000 else 'd'
-    index = (extension >> 12) & 7
-    index_size = 'l' if extension & 0x0800 else 'w'
-    if mode == 7:
-        base = 'pc'
-        disp = f'${(addr + 2 + displacement) & 0xFFFFFFFF:x}'
-    else:
-        base = f'a{register}'
-        disp = f'-${-displacement:x}' if displacement < 0 else f'${displacement:x}'
-    mnemonic = 'divs.w' if opcode & 0x0100 else 'divu.w'
-    operands = f'{disp}({base}, {index_kind}{index}.{index_size}), d{(opcode >> 9) & 7}'
-    return mnemonic, operands, 4, bytes(code[:4])
+def _ea_extension_bytes(mode, register, long):
+    """Extension bytes of one 68000 EA field, or None if the field names no 68000 mode."""
+    if mode < 5:
+        return 0
+    if mode < 7:
+        return 2
+    if register == 4:  # immediate
+        return 4 if long else 2
+    return {0: 2, 1: 4, 2: 2, 3: 2}.get(register)
 
 
-def decode_chk_brief(code, addr):
-    """CHK.W indexed sources, d8(An,Xn) and d8(PC,Xn), with 68000 brief-extension semantics.
+def indexed_layout(opcode):
+    """Where a 68000 instruction keeps its d8(An,Xn) / d8(PC,Xn) extension words.
 
-    Capstone applies 68020 rules to extension bits 10-8: it can drop d8, add a scale or consume
-    following instructions. The 68000 form is always four bytes and ignores those bits.
+    Returns ``(offsets, length)``: the byte offset of each brief extension word and the length of
+    the whole instruction. None means `opcode` is not a legal 68000 instruction with an indexed EA.
     """
-    if len(code) < 4:
-        return None
-    opcode = int.from_bytes(code[:2], 'big')
-    if (opcode & 0xF1C0) != 0x4180:
-        return None
+    line = opcode >> 12
     mode, register = (opcode >> 3) & 7, opcode & 7
-    if mode != 6 and not (mode == 7 and register == 3):
+    memory = mode == 6                            # d8(An,Xn): legal wherever an EA is written
+    indexed = memory or (mode, register) == (7, 3)  # sources and control EAs also take d8(PC,Xn)
+    if line in (1, 2, 3):  # MOVE/MOVEA: source extension words, then destination extension words
+        dst_mode, dst_register = (opcode >> 6) & 7, (opcode >> 9) & 7
+        source = _ea_extension_bytes(mode, register, line == 2)
+        if source is None or (line == 1 and 1 in (mode, dst_mode)) or (dst_mode == 7 and dst_register > 1):
+            return None
+        offsets = ((2,) if indexed else ()) + ((2 + source,) if dst_mode == 6 else ())
+        destination = _ea_extension_bytes(dst_mode, dst_register, line == 2)
+        return (offsets, 2 + source + destination) if offsets else None
+    if not indexed:
         return None
-    extension = int.from_bytes(code[2:4], 'big')
-    displacement = int.from_bytes(code[3:4], 'big', signed=True)
-    index_kind = 'a' if extension & 0x8000 else 'd'
-    index = (extension >> 12) & 7
-    index_size = 'l' if extension & 0x0800 else 'w'
-    if mode == 7:
-        base = 'pc'
-        disp = f'${(addr + 2 + displacement) & 0xFFFFFFFF:x}'
-    else:
-        base = f'a{register}'
-        disp = f'-${-displacement:x}' if displacement < 0 else f'${displacement:x}'
-    operands = f'{disp}({base}, {index_kind}{index}.{index_size}), d{(opcode >> 9) & 7}'
-    return 'chk.w', operands, 4, bytes(code[:4])
+    size = (opcode >> 6) & 3
+    preceding = 0  # immediate, bit-number or register-mask words between the opcode and the EA's word
+    legal = False
+    if line == 0:
+        group = (opcode >> 9) & 7
+        if opcode & 0x0100:   # BTST/BCHG/BCLR/BSET Dn,<ea>; only BTST reads
+            legal = memory or size == 0
+        elif group == 4:      # the same with a bit-number word
+            preceding, legal = 2, memory or size == 0
+        elif group != 7:      # ORI/ANDI/SUBI/ADDI/EORI/CMPI
+            preceding, legal = (4 if size == 2 else 2), memory and size != 3
+    elif line == 4:
+        group = (opcode >> 9) & 7
+        if opcode & 0x0100:   # LEA, CHK.W
+            legal = (opcode & 0x01C0) in (0x01C0, 0x0180)
+        elif (opcode & 0xFB80) == 0x4880:  # MOVEM: only loads may be PC-relative
+            preceding, legal = 2, memory or bool(opcode & 0x0400)
+        elif group == 0:      # NEGX; MOVE from SR
+            legal = memory
+        elif group == 1:      # CLR
+            legal = memory and size != 3
+        elif group in (2, 3):  # NEG, NOT; MOVE to CCR, MOVE to SR
+            legal = memory or size == 3
+        elif group == 4:      # NBCD; PEA
+            legal = size == 1 or (size == 0 and memory)
+        elif group == 5:      # TST; TAS
+            legal = memory
+        elif group == 7:      # JSR, JMP
+            legal = size >= 2
+    elif line == 5:           # ADDQ, SUBQ, Scc
+        legal = memory
+    elif line in (8, 9, 0xB, 0xC, 0xD):  # <ea>,Dn/An reads; Dn,<ea> (opmodes 4-6) writes
+        legal = memory or ((opcode >> 6) & 7) not in (4, 5, 6)
+    elif line == 0xE:         # memory shifts and rotates
+        legal = memory and (opcode & 0xF8C0) == 0xE0C0
+    return ((2 + preceding,), 4 + preceding) if legal else None
+
+
+# An index register with its size, as Capstone prints it. The lookbehind keeps an absolute address
+# such as "$a0.w" from counting as one.
+_INDEX_OPERAND = re.compile(r'(?<![$\w])[ad][0-7]\.[wl]\b')
+# Zero bytes appended for Capstone only: more than any 68000 instruction (10 bytes) can lack.
+_DECODE_PADDING = bytes(32)
+
+
+def decode_instruction(cs, code, addr):
+    """Decode one 68000 instruction: ``(mnemonic, op_str, size, bytes)`` or None.
+
+    The 68000 has only the one-word brief index extension and ignores its bits 10-8. Capstone applies
+    68020 rules to them even in 68000 mode: it adds a scale, drops d8 or consumes the following
+    instructions. So those bits are cleared in a private copy before Capstone sees them; the returned
+    bytes are always the original ones. Anything that does not decode with exactly the indexed operands
+    and length that indexed_layout() expects is rejected rather than interpreted.
+
+    An instruction longer than `code` is rejected too. Capstone would otherwise invent the missing
+    operand bytes and report a length that fits, so it decodes a zero-padded copy and the length it
+    then reports is checked against the real input.
+    """
+    special = decode_sbcd_memory(code)
+    if special:
+        return special
+    layout = indexed_layout(int.from_bytes(code[:2], 'big')) if len(code) >= 2 else None
+    offsets, length = layout if layout else ((), None)
+    visible = bytearray(code)
+    if layout:
+        if len(code) < length:
+            return None
+        for offset in offsets:
+            visible[offset] &= 0xF8
+    insn = next(cs.disasm(bytes(visible) + _DECODE_PADDING, addr, count=1), None)
+    if insn is None or insn.size > len(code):
+        return None
+    if (len(_INDEX_OPERAND.findall(insn.op_str)) != len(offsets) or '*' in insn.op_str or '[' in insn.op_str
+            or (layout and insn.size != length)):
+        return None
+    # Capstone resolves every PC-relative operand from the opcode address + 2. Where another word comes
+    # first (BTST #n, MOVEM) that printed target is 2 low, so those emitters use the raw bytes instead.
+    # Capstone also drops the space after "(pc," only when d8 is zero.
+    op_str = insn.op_str.replace('(pc,d', '(pc, d').replace('(pc,a', '(pc, a')
+    return insn.mnemonic.lower(), op_str, insn.size, bytes(code[:insn.size])
 
 
 class M68KAnalyzer:
@@ -400,6 +443,7 @@ class M68KAnalyzer:
             self._descend(entry_points, all_func_entries)
         finally:
             self._strict_exclusion = False
+        self._require_decoded_roots(entry_points)
 
         sources = [entry_points]
         for scan in (self._scan_jump_tables, self._scan_address_loads, self._scan_prologues):
@@ -415,6 +459,33 @@ class M68KAnalyzer:
         print(f"Disassembled {len(self.instructions)} instructions")
         print(f"Found {len(self.functions)} functions")
         print(f"Found {len(self.xrefs_to)} cross-references")
+
+    def _require_decoded_roots(self, roots):
+        """Fail unless every reset, retained vector and seed address decoded.
+
+        A root that descent cannot decode gets no function, so without this check generation would
+        succeed and silently leave it out. Heuristic scan targets are guesses, not roots: they are
+        still dropped quietly.
+        """
+        failures = []
+        for addr in sorted(roots - self.instructions.keys()):
+            origins = ['reset'] if addr == self.rom.initial_pc & 0xFFFFFF else []
+            origins += [f'vector {name}' for name, target in self.rom.vectors.items()
+                        if target == addr and name not in self.omitted_vectors]
+            origins += [f'seed {name}' for seed, name in self.EXPLICIT_SEEDS.items() if seed & 0xFFFFFF == addr]
+            if addr >= self.rom.size:
+                reason = f'outside the ${self.rom.size:06X}-byte ROM'
+            elif addr & 1:
+                reason = 'odd address'
+            elif addr < 0x200:
+                reason = 'below $000200, inside the vector table'
+            else:
+                reason = f'no complete 68000 instruction [{self.rom.data[addr:addr + 4].hex(" ").upper()}]'
+            failures.append(f'${addr:06X} ({", ".join(origins)}): {reason}')
+        if failures:
+            raise UnresolvedRootError(
+                'entry point(s) cannot be translated: ' + '; '.join(failures) + '. Correct the seed or '
+                'offset table, or drop a known-unused vector with "omit_vectors" (reset cannot be omitted).')
 
     def _resolve_overlaps(self, sources):
         """Drop instructions that overlap better-founded ones.
@@ -622,37 +693,27 @@ class M68KAnalyzer:
 
             self.visited.add(addr)
             code = bytes(self.rom.data[addr:min(addr+10, self.rom.size)])
-            brief = (decode_asl_brief(code) or decode_div_brief(code, addr)
-                     or decode_chk_brief(code, addr) or decode_sbcd_memory(code))
-            if brief:
-                if self._stop_at_excluded(start_addr, addr, brief[2]):
-                    break
-                self.instructions[addr] = brief
-                addr += brief[2]
-                continue
-            insns = list(self.cs.disasm(code, addr, count=1))
+            decoded = decode_instruction(self.cs, code, addr)
 
-            if not insns:
+            if decoded is None:
                 break
 
-            insn = insns[0]
-            if self._stop_at_excluded(start_addr, addr, insn.size):
+            mnemonic, op_str, size, raw = decoded
+            if self._stop_at_excluded(start_addr, addr, size):
                 break
-            mnemonic = insn.mnemonic.lower()
             base = mnemonic.split('.')[0]
-            op_str = insn.op_str
 
-            self.instructions[addr] = (mnemonic, op_str, insn.size, code[:insn.size])
+            self.instructions[addr] = decoded
 
             if base in self.CALL_MNEMONICS:
-                target = self._extract_branch_target(insn, addr)
+                target = decode_control_target(raw, addr)
                 if target is not None:
                     self.xrefs_to[target].add(addr)
                     self.call_graph[start_addr].add(target)
                     targets.append((target, True))
                     if target not in self.labels:
                         self.labels[target] = f"sub_{target:06X}"
-                addr += insn.size
+                addr += size
                 continue
 
             elif base == 'jmp' and '(pc,' in op_str.replace(' ', '').lower():
@@ -667,7 +728,7 @@ class M68KAnalyzer:
                 break
 
             elif base in ('bra', 'jmp'):
-                target = self._extract_branch_target(insn, addr)
+                target = decode_control_target(raw, addr)
                 if target is not None:
                     self.xrefs_to[target].add(addr)
                     targets.append((target, False))
@@ -677,27 +738,27 @@ class M68KAnalyzer:
                 break
 
             elif mnemonic.startswith('b') and base not in self.BIT_MNEMONICS:
-                target = self._extract_branch_target(insn, addr)
+                target = decode_control_target(raw, addr)
                 if target is not None:
                     self.xrefs_to[target].add(addr)
                     targets.append((target, False))
                     if target not in self.labels:
                         self.labels[target] = f"loc_{target:06X}"
-                addr += insn.size
+                addr += size
                 continue
 
             elif mnemonic.startswith('db'):
-                target = self._extract_branch_target(insn, addr)
+                target = decode_control_target(raw, addr)
                 if target is not None:
                     self.xrefs_to[target].add(addr)
                     targets.append((target, False))
                     if target not in self.labels:
                         self.labels[target] = f"loc_{target:06X}"
-                addr += insn.size
+                addr += size
                 continue
 
             else:
-                addr += insn.size
+                addr += size
 
         return targets
 
@@ -735,9 +796,6 @@ class M68KAnalyzer:
             end = t if end is None else min(end, t)
             i += 2
         return cases or None
-
-    def _extract_branch_target(self, insn, addr):
-        return decode_control_target(bytes(insn.bytes), addr)
 
     def _build_functions(self, func_entries):
         """Build function objects from discovered entry points."""

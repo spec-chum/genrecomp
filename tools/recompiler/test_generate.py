@@ -918,10 +918,11 @@ int main(void) {
             translator.translate_instruction(0x200, 'movem.l', '$212(pc), d0-d1', bytes.fromhex('4cfa0003'),
                                              0x200, 0x204)
         self.assertIn('MOVEM needs 6 raw bytes', str(failure.exception))
-        with self.assertRaises(TranslationError) as failure:
-            translator.translate_instruction(0x200, 'movem.w', '0(pc,d0.w), d0-d1', bytes.fromhex('4cbb000302 00'.replace(' ', '')),
-                                             0x200, 0x206)
-        self.assertIn('scaled index', str(failure.exception))
+        # The 68000 ignores extension bits 10-8, so they change nothing in the emitted address.
+        emitted = {translator.translate_instruction(0x200, 'movem.w', '0(pc,d0.w), d0-d1',
+                                                    bytes.fromhex(f'4cbb00030{high}10'), 0x200, 0x206)[-1]
+                   for high in range(8)}
+        self.assertEqual(len(emitted), 1, emitted)
 
     # Read-modify-write execution harness: ordered bus accesses (read AND write), the value written, An sampled at
     # each access, final registers and CCR. A case may hold several instructions (raw is their concatenated bytes).
@@ -1404,10 +1405,6 @@ int main(void) {
             with self.subTest(raw=raw):
                 code = bytes.fromhex(raw)
                 self.assertEqual(decode_control_target(code, address), target)
-                # The union's imm field and formatted operand must be ignored.
-                insn = SimpleNamespace(bytes=code, op_str='$bad.w', mnemonic='jsr',
-                                       operands=[SimpleNamespace(imm=0xDEADBEEF)])
-                self.assertEqual(M68KAnalyzer._extract_branch_target(None, insn, address), target)
         for word in range(65536):
             expected = word if word < 32768 else 0xFF0000 | word
             for opcode in (0x4EB8, 0x4EF8):
@@ -1904,17 +1901,11 @@ int main(void) {
 
     def _translate_raw(self, raw_hex, address, checked=True):
         from capstone import Cs, CS_ARCH_M68K, CS_MODE_M68K_000
-        from analyze import decode_chk_brief, decode_div_brief
+        from analyze import decode_instruction
         translator = M68KTranslator(None, {})
         translator.checked_access = checked
         raw = bytes.fromhex(raw_hex)
-        brief = decode_div_brief(raw, address) if (raw[0] & 0xF1) == 0x81 else None
-        brief = brief or decode_chk_brief(raw, address)
-        if brief:
-            mnemonic, operands, size = brief[:3]
-        else:
-            instruction = next(Cs(CS_ARCH_M68K, CS_MODE_M68K_000).disasm(raw, address, count=1))
-            mnemonic, operands, size = instruction.mnemonic, instruction.op_str, instruction.size
+        mnemonic, operands, size = decode_instruction(Cs(CS_ARCH_M68K, CS_MODE_M68K_000), raw, address)[:3]
         return '\n'.join(translator.translate_instruction(address, mnemonic, operands, raw[:size],
                                                           address, address + size))
 
@@ -2595,6 +2586,70 @@ int main(void) {
         run = subprocess.run([sys.executable, str(Path(__file__).with_name('generate.py')), str(rom),
                               '-o', str(output), '-c', str(cfg)], capture_output=True, text=True)
         return run, output
+
+    # ---- authoritative roots and instructions cut by the end of the ROM ----
+    def image(self, code, vectors=None, reset=0x200):
+        rom = bytearray(0x400)
+        struct.pack_into('>II', rom, 0, 0xFFFE00, reset)
+        for number, target in (vectors or {}).items():
+            struct.pack_into('>I', rom, number * 4, target)
+        for address, text in code.items():
+            raw = bytes.fromhex(text)
+            rom[address:address + len(raw)] = raw
+        self.assertEqual(len(rom), 0x400)
+        path = self.root / f'image{len(list(self.root.iterdir()))}.bin'
+        path.write_bytes(rom)
+        return path
+
+    def assert_no_output(self, rom, config, message):
+        run, output = self.run_cli(rom, config)
+        self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
+        self.assertIn('generation failed: ', run.stderr)
+        self.assertIn(message, run.stderr)
+        self.assertNotIn('Traceback', run.stderr)
+        self.assertFalse(output.exists())
+
+    def test_undecodable_authoritative_root_fails_generation(self):
+        rts, bad = '4e75', '37c00000'
+        code = {0x200: rts, 0x300: bad}
+        for label, rom, config in (
+            ('reset', self.image({0x200: bad, 0x300: rts}, {30: 0x300}), {}),
+            ('vector', self.image(code, {30: 0x300}), {}),
+            ('seed', self.image(code), {'seeds': {'0x300': 'seeded'}}),
+            ('offset table', self.image(code | {0x380: '00000300'}),
+             {'offset_tables': [{'table': '380', 'count': 1, 'size': 4}]}),
+            ('indexed 68020 encoding', self.image({0x200: rts, 0x300: 'e8f000000000'}, {30: 0x300}), {}),
+        ):
+            with self.subTest(label):
+                address = '$000200' if label == 'reset' else '$000300'
+                self.assert_no_output(rom, config, f'entry point(s) cannot be translated: {address}')
+        run, output = self.run_cli(self.image(code, {30: 0x300}),
+                                   {'omit_vectors': [{'vector': 30, 'target': '300'}]})
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertNotIn('000300', (output / 'recomp_funcs.h').read_text())
+
+    def test_instruction_cut_by_the_rom_end_fails_generation(self):
+        for text in ('4ee8', '4ea8', '3030', '4ef9' '0000', '23fc' '12345678' '00ff'):
+            start = 0x400 - len(text) // 2
+            code = {0x200: '4e75', start: text}
+            with self.subTest(text=text, reached='vector'):
+                self.assert_no_output(self.image(code, {30: start}), {}, f'${start:06X} (vector irq6_vblank)')
+            with self.subTest(text=text, reached='fall-through'):
+                self.assert_no_output(self.image({0x200: '4e75', start - 2: '4e71' + text}, {30: start - 2}), {},
+                                      f'non-adjacent fall-through at ${start - 2:06X}')
+        # The complete instruction in the last four bytes is unaffected.
+        run, output = self.run_cli(self.image({0x200: '4e75', 0x3FC: '4ee80010'}, {30: 0x3FC}), {})
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertIn('func_table_tail((g_m68k.a[0] + 0x10))',
+                      ''.join(p.read_text() for p in output.glob('*.c')))
+
+    def test_heuristic_false_roots_do_not_fail_generation(self):
+        rom = self.image({0x200: '41f900000300' '4e75', 0x300: '37c00000',
+                          0x340: '00000300' '000003fe' '00000304', 0x304: 'e8f00000', 0x3FE: '48e7'})
+        run, output = self.run_cli(rom, {})
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        header = (output / 'recomp_funcs.h').read_text()
+        self.assertEqual(re.findall(r'func_table_register\(0x(\w+)', header), ['000200'])
 
     def test_memory_sbcd_from_raw_word_translates_with_existing_emitter(self):
         # Fire Shark $003B96: 81 09 x4 then MOVE.L (A0),D2. Includes A7 source/destination pairs.

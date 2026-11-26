@@ -15,7 +15,7 @@ from validation_common import EXE_SUFFIX, arguments, load_decoder
 args = arguments(__doc__, 'asl-memory')
 from capstone import Cs, CS_ARCH_M68K, CS_MODE_M68K_000
 from generate import M68KTranslator
-from analyze import decode_asl_brief
+from analyze import decode_instruction
 
 decoder = load_decoder(args.tests)
 cs = Cs(CS_ARCH_M68K, CS_MODE_M68K_000)
@@ -44,15 +44,11 @@ for _ in range(count):
     extra = bytes(initial_ram.get((initial['pc'] + i) & 0xFFFFFF, 0) for i in range(8))
     raw = struct.pack('>HH', *initial['prefetch']) + extra
     address = initial['pc'] - 4
-    brief = decode_asl_brief(raw)
-    if brief:
-        mnemonic, operands, size, instruction_bytes = brief
-    else:
-        instruction = next(cs.disasm(raw, address, count=1), None)
-        if instruction is None or instruction.mnemonic != 'asl.w':
-            skips['decode'] += 1
-            continue
-        mnemonic, operands, size, instruction_bytes = instruction.mnemonic, instruction.op_str, instruction.size, bytes(instruction.bytes)
+    decoded = decode_instruction(cs, raw, address)
+    if decoded is None or decoded[0] != 'asl.w':
+        skips['decode'] += 1
+        continue
+    mnemonic, operands, size, instruction_bytes = decoded
     if size > 4 and any(((initial['pc'] + i) & 0xFFFFFF) not in initial_ram
                         for i in range(size - 4)):
         skips['missing_extension'] += 1

@@ -17,7 +17,7 @@ from validation_common import EXE_SUFFIX, arguments, load_decoder
 args = arguments(__doc__, 'cpu', families=['ABCD', 'DIVS'])
 from capstone import Cs, CS_ARCH_M68K, CS_MODE_M68K_000
 from generate import M68KTranslator, TranslationError
-from analyze import decode_div_brief
+from analyze import decode_instruction
 
 decoder = load_decoder(args.tests)
 cs = Cs(CS_ARCH_M68K, CS_MODE_M68K_000)
@@ -75,9 +75,8 @@ for family in args.families:
         address = initial['pc'] - 4
         raw = struct.pack('>HH', *initial['prefetch']) + bytes(
             ram.get((initial['pc'] + n) & 0xFFFFFF, 0) for n in range(8))
-        brief = decode_div_brief(raw, address) if family == 'DIVS' else None
-        instruction = (SimpleNamespace(mnemonic=brief[0], op_str=brief[1], size=brief[2])
-                       if brief else next(cs.disasm(raw, address, count=1), None))
+        decoded = decode_instruction(cs, raw, address)
+        instruction = SimpleNamespace(mnemonic=decoded[0], op_str=decoded[1], size=decoded[2]) if decoded else None
         try:
             if instruction is None or instruction.size != size:
                 raise ValueError('68000 instruction size/decode mismatch')

@@ -134,6 +134,35 @@ class RamCodeTests(unittest.TestCase):
                 cfg = {'ram_code': [self.declaration(source=['300', f'{SOURCE + length:X}'])]}
                 self.assert_rejected(synthetic_rom(code=code), cfg, message)
 
+    def test_instruction_cut_by_the_span_end_is_rejected(self):
+        # The ROM holds the whole instruction; only the declared span is short. JMP $10(A0) cut after its
+        # opcode once generated successfully with an invented displacement.
+        cases = ('4ee80010',                # JMP d16(A0)
+                 '4ea80010',                # JSR d16(A0)
+                 '30280010',                # MOVE.W d16(A0),D0
+                 '4ef00010',                # JMP d8(A0,D0.W)
+                 '4cb9000300ff0100',        # MOVEM.W abs.l,D0-D1
+                 '23fc1234567800ff0100')    # MOVE.L #imm,abs.l: the longest 68000 instruction
+        for text in cases:
+            code = bytes.fromhex(text)
+            for length in range(2, len(code), 2):
+                with self.subTest(code=code.hex(), span=length):
+                    cfg = {'ram_code': [self.declaration(source=['300', f'{SOURCE + length:X}'])]}
+                    self.assert_rejected(synthetic_rom(code=code), cfg, 'runs past the end of the span')
+
+    def test_instruction_cut_by_the_rom_end_inside_a_span_is_rejected(self):
+        rom = synthetic_rom()
+        rom[0x3FE:] = bytes.fromhex('4ee8')
+        cfg = {'ram_code': [self.declaration(source=['3FE', '400'])]}
+        self.assert_rejected(rom, cfg, 'cannot decode an instruction at $FFF200')
+
+    def test_indirect_jump_that_ends_exactly_at_the_span_end_keeps_its_displacement(self):
+        code = bytes.fromhex('4ee80010')
+        run, output = self.generate(synthetic_rom(code=code), {'ram_code': [self.declaration(source=['300', '304'])]})
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        text = (output / 'recomp_ramcode_FFF200_FFF204.c').read_text()
+        self.assertIn('func_table_tail((g_m68k.a[0] + 0x10))', text)
+
     def test_jump_to_an_ordinary_rom_function_is_accepted(self):
         # JMP ($0200).W targets the ordinary startup function: a tail call through the dispatcher.
         code = bytes.fromhex('4ef8' '0200')

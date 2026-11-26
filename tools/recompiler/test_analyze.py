@@ -225,19 +225,249 @@ def test_chk_brief_decode():
         ram_operands = operands.replace('$206(pc', '$ff0006(pc').replace('$1fe(pc', '$fefffe(pc')
         assert found[0xFF0000] == ('chk.w', ram_operands, 4, raw[:4]), (code, found)
         assert found[0xFF0004][0] == 'rts', (code, found)
-    # Only word CHK with the two indexed EAs is claimed, and a truncated extension is left to Capstone.
-    claimed = {word for word in range(0x10000)
-               if analyze.decode_chk_brief(word.to_bytes(2, 'big') + b'\x00\x00', 0x200)}
-    expected = {0x4180 | dn << 9 | ea for dn in range(8) for ea in (*range(0x30, 0x38), 0x3B)}
-    assert claimed == expected, sorted(map(hex, claimed ^ expected))
-    assert analyze.decode_chk_brief(b'\x43\xb0\x00', 0x200) is None
+    # A truncated extension is rejected rather than guessed.
+    cs = analyze.new_disassembler()
+    assert analyze.decode_instruction(cs, b'\x43\xb0\x00', 0x200) is None
     # Every extension word: four bytes, and bits 10-8 never change the operand.
     for opcode in (0x43B0, 0x43BB):
         for extension in range(0x10000):
-            decode = [analyze.decode_chk_brief(struct.pack('>HH', opcode, e), 0x200)[1:3]
+            decode = [analyze.decode_instruction(cs, struct.pack('>HH', opcode, e), 0x200)[1:3]
                       for e in (extension, extension & ~0x0700)]
             assert decode[0] == decode[1] and decode[0][1] == 4, (hex(opcode), hex(extension), decode)
     print('test_analyze chk brief: ok')
+
+
+# One instruction per EA position and family: (opcode and preceding words, extension words, trailing words,
+# mnemonic, operands). {x} marks a brief extension word; {pc} is the Capstone-resolved PC-relative target.
+INDEXED_FAMILIES = (
+    ('1030', 'move.b', '{x}(a0, d0.w), d0'),
+    ('2070', 'movea.l', '{x}(a0, d0.w), a0'),
+    ('31bc 1234', 'move.w', '#$1234, {x}(a0, d0.w)'),        # immediate source before the destination word
+    ('23bc 12345678', 'move.l', '#$12345678, {x}(a1, d0.w)'),
+    ('31a8 0010', 'move.w', '$10(a0), {x}(a0, d0.w)'),
+    ('31b9 00ff0000', 'move.w', '$ff0000.l, {x}(a0, d0.w)'),
+    ('0630 0012', 'addi.b', '#$12, {x}(a0, d0.w)'),
+    ('0cb0 12345678', 'cmpi.l', '#$12345678, {x}(a0, d0.w)'),
+    ('0830 0003', 'btst.b', '#$3, {x}(a0, d0.w)'),
+    ('08b0 0003', 'bclr.b', '#$3, {x}(a0, d0.w)'),
+    ('01f0', 'bset.b', 'd0, {x}(a0, d0.w)'),
+    ('48b0 0003', 'movem.w', 'd0-d1, {x}(a0, d0.w)'),
+    ('4cf0 0003', 'movem.l', '{x}(a0, d0.w), d0-d1'),
+    ('41f0', 'lea.l', '{x}(a0, d0.w), a0'),
+    ('4870', 'pea.l', '{x}(a0, d0.w)'),
+    ('4270', 'clr.w', '{x}(a0, d0.w)'),
+    ('4ab0', 'tst.l', '{x}(a0, d0.w)'),
+    ('46f0', 'move.w', '{x}(a0, d0.w), sr'),
+    ('40f0', 'move.w', 'sr, {x}(a0, d0.w)'),
+    ('4830', 'nbcd.b', '{x}(a0, d0.w)'),
+    ('5270', 'addq.w', '#$1, {x}(a0, d0.w)'),
+    ('57f0', 'seq.b', '{x}(a0, d0.w)'),
+    ('8070', 'or.w', '{x}(a0, d0.w), d0'),
+    ('d1b0', 'add.l', 'd0, {x}(a0, d0.w)'),
+    ('90f0', 'suba.w', '{x}(a0, d0.w), a0'),
+    ('b130', 'eor.b', 'd0, {x}(a0, d0.w)'),
+    ('c0f0', 'mulu.w', '{x}(a0, d0.w), d0'),
+    ('e3f0', 'lsl.w', '{x}(a0, d0.w)'),
+    ('4eb0', 'jsr', '{x}(a0, d0.w)'),
+    ('4ef0', 'jmp', '{x}(a0, d0.w)'),
+)
+
+
+def test_indexed_families_decode():
+    cs = analyze.new_disassembler()
+    for prefix, mnemonic, operands in INDEXED_FAMILIES:
+        head = bytes.fromhex(prefix)
+        for high in range(8):  # extension bits 10-8
+            code = head + bytes((high, 0x10)) + bytes.fromhex('4e754e714e71')
+            found = analyze.decode_instruction(cs, code, 0x200)
+            expected = (mnemonic, operands.replace('{x}', '$10'), len(head) + 2, code[:len(head) + 2])
+            assert found == expected, (prefix, high, found, expected)
+        # Every proper prefix is truncated.
+        for length in range(2, len(head) + 2):
+            assert analyze.decode_instruction(cs, code[:length], 0x200) is None, (prefix, length)
+    # PC-relative sources, including behind a bit number and a MOVEM mask (Capstone resolves from opcode+2).
+    for prefix, expected in (('303b', '$212(pc, d0.w), d0'), ('083b 0003', '#$3, $212(pc, d0.w)'),
+                             ('013b', 'd0, $212(pc, d0.w)'), ('4cbb 0003', '$212(pc, d0.w), d0-d1'),
+                             ('4efb', '$212(pc, d0.w)')):
+        code = bytes.fromhex(prefix) + b'\x07\x10'
+        found = analyze.decode_instruction(cs, code, 0x200)
+        assert found[1:] == (expected, len(code), code), (prefix, found)
+    # Both words of MOVE d8,d8 are independent; each position and register field survives bits 10-8.
+    for source, destination in ((0x0000, 0x0700), (0x0700, 0x0000), (0x0100, 0x0600), (0x0700, 0x0700)):
+        code = struct.pack('>HHH', 0x23B0, 0x9800 | source | 0xFE, 0x3000 | destination | 0x04)
+        found = analyze.decode_instruction(cs, code, 0x200)
+        assert found == ('move.l', '-$2(a0, a1.l), $4(a1, d3.w)', 6, code), (source, destination, found)
+        pc = struct.pack('>HHH', 0x31BB, source | 0x10, destination | 0x20)
+        assert analyze.decode_instruction(cs, pc, 0x200)[1:3] == ('$212(pc, d0.w), $20(a0, d0.w)', 6)
+    print('test_analyze indexed families: ok')
+
+
+def test_indexed_negative_controls():
+    cs = analyze.new_disassembler()
+    # Not legal 68000 instructions: PC-relative destinations, PC-relative CMPI/TST, CHK.L, CLR with size 3,
+    # byte MOVEA, MOVEM store to PC, memory-shift bit 11 (68020 bit field), full-format-only MOVES.
+    for code in ('0c3b00000700', '4a3b0700', '37c00700', '4330 0700', '42f00700', '10700700',
+                 '48bb00030700', 'e8f000030700', '0e700700', '017b0700', '523b0700', 'd17b0700'):
+        raw = bytes.fromhex(code.replace(' ', '')) + bytes.fromhex('4e714e714e71')
+        found = analyze.decode_instruction(cs, raw, 0x200)
+        assert analyze.indexed_layout(int.from_bytes(raw[:2], 'big')) is None, code
+        assert found is None or found[0] == 'dc.w', (code, found)
+    # Non-indexed instructions keep their bytes untouched: bits 10-8 matter in displacements and immediates.
+    for code, operands in (('303c0700', '#$700, d0'), ('30280700', '$700(a0), d0'),
+                           ('30390007 0700', '$70700.l, d0'), ('06400700', '#$700, d0')):
+        raw = bytes.fromhex(code.replace(' ', ''))
+        assert analyze.decode_instruction(cs, raw, 0x200)[1:] == (operands, len(raw), raw), code
+    # Absolute addresses spelled like registers are not index operands.
+    for address in (*range(0xA0, 0xA8), *range(0xD0, 0xD8)):
+        for head, width in (('3038', 4), ('3039', 8), ('4cb80003', 4)):
+            raw = bytes.fromhex(head + f'{address:0{width}x}')
+            found = analyze.decode_instruction(cs, raw, 0x200)
+            assert found and found[2:] == (len(raw), raw), (raw.hex(), found)
+    # Fail closed when the decoder disagrees with the 68000 layout, in either direction.
+    for insn in (('move.w', '(a0, d0.w * 2), d0', 4), ('move.w', '([a0, d0.w]), d0', 4),
+                 ('move.w', '(a0, d0.w), d0', 6), ('move.w', '$10(a0), d0', 4)):
+        fake = SimpleNamespace(disasm=lambda code, addr, count=0, i=insn: iter(
+            [SimpleNamespace(mnemonic=i[0], op_str=i[1], size=i[2])]))
+        assert analyze.decode_instruction(fake, bytes.fromhex('30300000 4e71'.replace(' ', '')), 0x200) is None, insn
+    unexpected = SimpleNamespace(disasm=lambda code, addr, count=0: iter(
+        [SimpleNamespace(mnemonic='move.w', op_str='(a0, d0.w), d0', size=2)]))
+    assert analyze.decode_instruction(unexpected, b'\x30\x00', 0x200) is None
+    # An undecodable instruction stops ROM discovery and is an error in declared RAM code.
+    raw = bytes.fromhex('4a3b07004e75')
+    span = ramcode.RamCodeSpan(0, len(raw), 0xFF0000, {0xFF0000: 'entry'})
+    try:
+        found = ramcode._decode_span(span, SimpleNamespace(data=raw), ValueError)
+    except ValueError:
+        pass
+    else:
+        assert found[0xFF0000][0] == 'dc.w', found  # generation rejects dc.w
+    print('test_analyze indexed negative controls: ok')
+
+
+def test_indexed_rom_and_ram_discovery():
+    # Every instruction carries bits 10-8; the stream stays aligned and the final RTS is reached.
+    raw = bytes.fromhex('31bc12340710' '083000030710' '4cb000030710' '23b007000702' '06b012345678 0710'
+                        '30300120' '4eb00700' '4e75'.replace(' ', ''))
+    starts = [0, 6, 12, 18, 24, 32, 36, 40]
+    names = ['move.w', 'btst.b', 'movem.w', 'move.l', 'addi.l', 'move.w', 'jsr', 'rts']
+    path = rom_with(raw)
+    try:
+        a = analyze.M68KAnalyzer(analyze.GenesisROM(path))
+        a.analyze()
+        assert sorted(a.instructions) == [0x200 + s for s in starts], sorted(map(hex, a.instructions))
+        assert [a.instructions[0x200 + s][0] for s in starts] == names, a.instructions
+        assert b''.join(a.instructions[0x200 + s][3] for s in starts) == raw
+    finally:
+        os.unlink(path)
+    span = ramcode.RamCodeSpan(0, len(raw), 0xFF0000, {0xFF0000: 'entry'})
+    found = ramcode._decode_span(span, SimpleNamespace(data=raw), ValueError)
+    assert sorted(found) == [0xFF0000 + s for s in starts], sorted(map(hex, found))
+    assert b''.join(found[0xFF0000 + s][3] for s in starts) == raw
+    print('test_analyze indexed rom and ram discovery: ok')
+
+
+def test_truncated_instructions_are_rejected():
+    # Every opcode this decoder accepts, cut at every shorter byte length (extension words fixed at $0003;
+    # 68000 instruction length depends on the opcode). Capstone alone invents the missing bytes.
+    cs = analyze.new_disassembler()
+    accepted = 0
+    for opcode in range(0x10000):
+        code = opcode.to_bytes(2, 'big') + bytes.fromhex('0003000300030003')
+        whole = analyze.decode_instruction(cs, code, 0x200)
+        if not whole or whole[0] == 'dc.w':
+            continue
+        accepted += 1
+        size = whole[2]
+        assert analyze.decode_instruction(cs, code[:size], 0x200) == whole, (hex(opcode), whole)
+        for length in range(size):
+            found = analyze.decode_instruction(cs, code[:length], 0x200)
+            assert found is None or found[0] == 'dc.w', (hex(opcode), length, size, found)
+    assert accepted > 40000, accepted
+    print('test_analyze truncated instructions: ok')
+
+
+def analyse_image(code, vectors=None, reset=0x200, seeds=None, omit=None, tables=None):
+    """Analyse a $400-byte ROM; `code` maps addresses to hex. Returns (analyzer, error or None)."""
+    rom = bytearray(0x400)
+    struct.pack_into('>II', rom, 0, 0x00FFFE00, reset)
+    for number, target in (vectors or {}).items():
+        struct.pack_into('>I', rom, number * 4, target)
+    for address, text in code.items():
+        raw = bytes.fromhex(text)
+        rom[address:address + len(raw)] = raw
+    assert len(rom) == 0x400
+    f = tempfile.NamedTemporaryFile(delete=False, suffix='.bin')
+    f.write(rom)
+    f.close()
+    try:
+        a = analyze.M68KAnalyzer(analyze.GenesisROM(f.name))
+        cfg = {}
+        if seeds:
+            cfg['seeds'] = seeds
+        if omit:
+            cfg['omit_vectors'] = omit
+        if tables:
+            cfg['offset_tables'] = tables
+        a.load_config(cfg)
+        try:
+            a.analyze()
+        except analyze.UnresolvedRootError as error:
+            return a, str(error)
+        return a, None
+    finally:
+        os.unlink(f.name)
+
+
+def test_authoritative_roots_must_decode():
+    rts, bad = '4e75', '37c00000'                  # $37C0: not a 68000 instruction
+    code = {0x200: rts, 0x300: bad}
+    cases = (
+        (dict(code=code, vectors={30: 0x300}), '$000300 (vector irq6_vblank): no complete 68000 instruction'),
+        (dict(code=code, vectors={32: 0x300}), '$000300 (vector trap0)'),
+        (dict(code=code, vectors={30: 0x300}, reset=0x300), '$000300 (reset, vector irq6_vblank)'),
+        (dict(code={0x300: rts, 0x200: bad}, vectors={30: 0x300}), '$000200 (reset)'),
+        (dict(code=code, seeds={'0x300': 'seeded'}), '$000300 (seed seeded)'),
+        (dict(code=code | {0x380: '00000300'}, tables=[{'table': '380', 'count': 1, 'size': 4}]),
+         '$000300 (seed sub_000300)'),
+        (dict(code={0x200: rts, 0x300: 'e8f000000000'}, vectors={30: 0x300}), '[E8 F0 00 00]'),
+        (dict(code={0x200: rts, 0x3FE: '3030'}, vectors={30: 0x3FE}), '$0003FE (vector irq6_vblank)'),
+        (dict(code={0x200: rts, 0x3FE: '4ee8'}, vectors={30: 0x3FE}), '$0003FE (vector irq6_vblank)'),
+        (dict(code=code, vectors={30: 0x301}), '$000301 (vector irq6_vblank): odd address'),
+        (dict(code=code, vectors={30: 0x100}), '$000100 (vector irq6_vblank): below $000200'),
+        (dict(code=code, seeds={'0x400': 'past'}), '$000400 (seed past): outside the $000400-byte ROM'),
+        (dict(code=code, reset=0x1000), '$001000 (reset): outside'),
+        # Every failing root is reported at once.
+        (dict(code=code, vectors={30: 0x300}, seeds={'0x302': 'a', '0x301': 'b'}), '$000301 (seed b)'),
+    )
+    for arguments, expected in cases:
+        _, error = analyse_image(**arguments)
+        assert error and expected in error, (arguments, error)
+    # omit_vectors is the opt-out for a vector; a decodable root passes.
+    _, error = analyse_image(code, vectors={30: 0x300}, omit=[{'vector': 30, 'target': '300'}])
+    assert error is None, error
+    a, error = analyse_image({0x200: rts, 0x300: rts}, vectors={30: 0x300})
+    assert error is None and set(a.functions) == {0x200, 0x300}, (error, a.functions)
+    # A dc.w root is left for generation to reject, as before (see test_generate's padding vectors).
+    a, error = analyse_image({0x200: rts, 0x300: '48484848'}, vectors={30: 0x300})
+    assert error is None and a.instructions[0x300][0] == 'dc.w', error
+    print('test_analyze authoritative roots: ok')
+
+
+def test_heuristic_false_roots_are_dropped_quietly():
+    # LEA $300.L names bad bytes; a three-entry address table names $300, a MOVEM cut by the end of
+    # the ROM and an indexed encoding that is not a 68000 instruction. All are guesses.
+    code = {0x200: '41f900000300' '4e75', 0x300: '37c00000', 0x304: 'e8f00000',
+            0x340: '00000300' '000003fe' '00000304', 0x3FE: '48e7'}
+    a, error = analyse_image(code)
+    assert error is None, error
+    assert {0x300, 0x304} <= {t for entries in a.jump_tables.values() for t in entries}, a.jump_tables
+    assert {0x300, 0x304, 0x3FE} <= a.visited, 'the guesses must actually have been tried'
+    assert set(a.functions) == {0x200} and set(a.instructions) == {0x200, 0x206}, (a.functions, a.instructions)
+    # The same address fails as soon as something authoritative names it.
+    for arguments in (dict(seeds={'0x3fe': 'named'}), dict(vectors={30: 0x300})):
+        _, error = analyse_image(code, **arguments)
+        assert error, arguments
+    print('test_analyze heuristic false roots: ok')
 
 
 if __name__ == '__main__':
@@ -245,3 +475,9 @@ if __name__ == '__main__':
     test_omit_vectors()
     test_sbcd_memory_decode()
     test_chk_brief_decode()
+    test_indexed_families_decode()
+    test_indexed_negative_controls()
+    test_indexed_rom_and_ram_discovery()
+    test_truncated_instructions_are_rejected()
+    test_authoritative_roots_must_decode()
+    test_heuristic_false_roots_are_dropped_quietly()
