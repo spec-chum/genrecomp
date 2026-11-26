@@ -1895,7 +1895,8 @@ class M68KTranslator:
         """Write one byte to a memory Scc/ST/SF destination with the operand's An update.
 
         (An)+ and -(An) go through _ea_write(): write then increment, or decrement then
-        write, with A7 byte steps of two. Other modes keep the direct write.
+        write, with A7 byte steps of two. Other modes keep the direct write. Like CLR and
+        MOVE SR,<ea> (and pinned GPGX), the 68000's dummy read before the write is omitted.
         """
         if self._postinc(operand) is not None or self._predec(operand) is not None:
             return self._ea_write(operand, 8, value)

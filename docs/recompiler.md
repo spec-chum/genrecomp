@@ -299,6 +299,7 @@ Known MC68000 reference disputes:
 
   The fixtures are used unmodified. `tools/validation/check_address_error.py` reports `known_sst_postinc_disagreements` separately from `passed` and `failed`. A case is counted there only if its EA mode is `(An)+`, `An` (or USP for `(A7)+` in user mode) is unchanged where SST expects `+2`, and every other register, stack bank, frame byte, vector, SR, return and bus check matches. Any other mismatch is a failure and gives a non-zero exit. Remaining limitation: a direct physical capture of the exact instruction on a Mega Drive 68000 has not been made and would give definitive confirmation.
 - **`CLR.W/L` and `MOVE SR,<ea>`**: on an odd EA these fault as a read (matching real MC68000 dummy-read-before-write in SST and WinUAE) without adding an extra bus read on aligned accesses.
+- **Omitted dummy/trailing reads**: aligned `CLR.B/W/L`, `MOVE SR,<ea>`, `Scc <memory>`, and `MOVEM.W/L` loads omit the 68000's extra read (matching pinned GPGX for `CLR`/`MOVE SR`/`Scc`); read-sensitive I/O targets would miss that extra read side effect.
 - **`MOVE.L <ea>,-(An)`**: faults at `An - 2` with `An` unchanged (low word written first, matching SST 108/108 and WinUAE `op_2100`).
 
 `RTE` is emitted as the privilege guard plus one seam, `{ m68k_rte(); return; }`. The generator
