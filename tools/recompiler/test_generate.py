@@ -1153,6 +1153,8 @@ uint##bits##_t bus_read##bits(uint32_t a) { return (uint##bits##_t)access_memory
 void bus_write##bits(uint32_t a, uint##bits##_t v) { (void)access_memory('w', bits, a, v); }
 void bus_insn_begin(uint32_t pc) { (void)pc; }
 void bus_insn_end(uint32_t pc, unsigned extra) { (void)pc; (void)extra; }
+#include <stdlib.h>
+_Noreturn void m68k_address_error(uint32_t a, bool r, bool p) { (void)a; (void)r; (void)p; abort(); }
 BUS(8) BUS(16) BUS(32)
 static const struct { uint32_t d[8], after_d[8], a[8], after_a[8]; unsigned ccr, after_ccr, first, end; } cases[] = {
 ''' + ',\n'.join(rows) + '''
@@ -1249,8 +1251,8 @@ int main(void) {
         def emit(mnemonic, operands):
             return '\n'.join(translator.translate_instruction(0x200, mnemonic, operands, raw, 0x200, 0x202))
         fixed = emit('or.w', 'd1, (a1)+')
-        self.assertEqual(fixed.count('g_m68k.a[1] += 2'), 1)
-        self.assertIn('_ea = g_m68k.a[1]; g_m68k.a[1] += 2; uint16_t _tmp = bus_read16(_ea);', fixed)
+        self.assertIn('uint32_t _ea = g_m68k.a[1];', fixed)
+        self.assertIn('g_m68k.a[1] += 2; uint16_t _tmp = bus_read16(_ea);', fixed)
         self.assertEqual(emit('add.l', 'd0, (a1)+').count('g_m68k.a[1] += 4'), 1)
         # Generic postincrement forms read the original EA and then step once before writeback.
         for mnemonic, operands, bits in (('or.b', 'd1, (a1)+', 8), ('or.l', 'd1, (a1)+', 32),
@@ -1260,8 +1262,9 @@ int main(void) {
                                          ('addi.l', '#$1, (a1)+', 32)):
             with self.subTest(mnemonic=mnemonic, operands=operands):
                 code = emit(mnemonic, operands)
-                self.assertIn(f'bus_read{bits}(_ea); g_m68k.a[1] += {bits // 8};', code)
-                self.assertEqual(code.count('g_m68k.a[1] +='), 1)
+                read = 'bus_read8' if bits == 8 else f'm68k_read{bits}'
+                self.assertIn(f'{read}(_ea); g_m68k.a[1] += {bits // 8};', code)
+                self.assertEqual(code.count('g_m68k.a[1] +='), 2 if bits == 16 else 1)
         self.assertIn('g_m68k.a[1] -= 2; uint32_t _ea = g_m68k.a[1];', emit('or.w', 'd1, -(a1)'))
         self.assertNotIn('g_m68k.a[1] +=', emit('or.w', 'd1, (a1)'))
 
@@ -1442,6 +1445,9 @@ uint32_t bus_read32(uint32_t address) { (void)address; bad_access = 1; return 0;
 void bus_write8(uint32_t address, uint8_t value) { (void)address; (void)value; bad_access = 1; }
 void bus_insn_begin(uint32_t pc) { (void)pc; }
 void bus_insn_end(uint32_t pc, unsigned extra) { (void)pc; (void)extra; }
+#include <stdlib.h>
+#include <genrecomp/address_error.h>
+_Noreturn void m68k_address_error(uint32_t a, bool r, bool p) { (void)a; (void)r; (void)p; exit(3); }
 void bus_write32(uint32_t address, uint32_t value) { (void)address; (void)value; bad_access = 1; }
 static void execute(unsigned operation) {
     switch (operation) {
@@ -1539,6 +1545,8 @@ uint##bits##_t bus_read##bits(uint32_t address) { return (uint##bits##_t)access_
 void bus_write##bits(uint32_t address, uint##bits##_t value) { (void)access_memory('w', bits, address, value); }
 void bus_insn_begin(uint32_t pc) { (void)pc; }
 void bus_insn_end(uint32_t pc, unsigned extra) { (void)pc; (void)extra; }
+#include <stdlib.h>
+_Noreturn void m68k_address_error(uint32_t a, bool r, bool p) { (void)a; (void)r; (void)p; abort(); }
 BUS(8)
 BUS(16)
 BUS(32)
@@ -1717,6 +1725,9 @@ uint32_t bus_read32(uint32_t address) {
 }
 void bus_insn_begin(uint32_t pc) { (void)pc; }
 void bus_insn_end(uint32_t pc, unsigned extra) { (void)pc; (void)extra; }
+#include <stdlib.h>
+#include <genrecomp/address_error.h>
+_Noreturn void m68k_address_error(uint32_t a, bool r, bool p) { (void)a; (void)r; (void)p; exit(3); }
 void bus_write32(uint32_t address, uint32_t value) {
     address &= 0xFFFFFFu; CHECK(address <= sizeof(memory) - 4);
     for (unsigned i = 0; i < 4; ++i) memory[address + 3 - i] = (uint8_t)(value >> (8 * i));
@@ -2119,6 +2130,16 @@ int main(void) {
             ('c1fa0001', 2, 'm68k_read16_program('), ('c1fb0001', 2, 'm68k_read16_program('),
             ('4e50fff8', 0, 'm68k_address_error('), ('4e58', 4, 'm68k_read32('),
             ('4850', 0, 'm68k_write32_predec('), ('48782004', 0, 'm68k_write32_predec('),
+            ('d050', 2, 'm68k_read16('), ('d090', 2, 'm68k_read32('), ('d0a0', 2, 'm68k_read32_predec('),
+            ('06500001', 4, 'm68k_read16('), ('069000000001', 6, 'm68k_read32('),
+            ('5250', 2, 'm68k_read16('), ('5290', 2, 'm68k_read32('),
+            ('d0d8', 2, 'm68k_read16_postinc('), ('d1d8', 2, 'm68k_read32_postinc('),
+            ('b050', 2, 'm68k_read16('), ('0c500001', 4, 'm68k_read16('), ('b0d0', 2, 'm68k_read16('),
+            ('b148', 2, 'm68k_read16_postinc('), ('d148', 4, 'm68k_read16('),
+            ('c050', 2, 'm68k_read16('), ('8050', 2, 'm68k_read16('), ('b150', 2, 'm68k_read16('),
+            ('4450', 2, 'm68k_read16('), ('4650', 2, 'm68k_read16('),
+            ('4250', 2, 'm68k_address_error('), ('4a50', 2, 'm68k_read16('),
+            ('4190', 2, 'm68k_read16('), ('40d0', 2, 'm68k_address_error('), ('46d0', 2, 'm68k_read16('),
             ('3010', 2, 'm68k_read16('), ('2010', 2, 'm68k_read32('),
             ('3080', 2, 'm68k_write16('), ('2080', 2, 'm68k_write32('),
         ]
@@ -2135,8 +2156,8 @@ int main(void) {
                 self.assertNotIn('m68k_write', raw_code)
                 self.assertNotIn('m68k_address_error', raw_code)
         # Everything outside the current matrix keeps raw accesses and gets no metadata:
-        # other families (ADD), MOVE with other EAs/sizes/directions.
-        for raw in ('d050', '3018', '30280004', '1010', '3290', '3ad0'):
+        # MOVE with other EAs/sizes/directions (Milestone C3) and byte operations.
+        for raw in ('3018', '30280004', '1010', '3290', '3ad0'):
             with self.subTest(unwired=raw):
                 code = self._translate_raw(raw, 0x1000)
                 self.assertNotIn('m68k_insn_meta', code)
@@ -2226,10 +2247,28 @@ int main(void) {
             spec('link a7 user', '4e57fff8', 0x2000, 0, address=0x2FFD, rw='w', user=True, usp=0x3001, usp_fault=0x2FFD),
             spec('pea (a0) user', '4850', 0x2000, 0, address=0x2FFD, rw='w', user=True, usp=0x3001, usp_fault=0x2FFD),
             spec('pea abs.w user', '48782004', 0x2000, 0, address=0x2FFD, rw='w', user=True, usp=0x3001, usp_fault=0x2FFD),
-            # Not wired: no vector 3, the raw odd access happens and the instruction completes.
-            spec('control add.w (a0),d0', 'd050', 0x2001, 2, fault=False),
+            # Milestone C2: arithmetic, logic, RMW, compare, CHK, MOVE SR.
+            spec('add.w (a0),d0', 'd050', 0x2001, 2), spec('add.w (a0)+,d0', 'd058', 0x2001, 2, 0x2003),
+            spec('add.l (a0)+,d0', 'd098', 0x2001, 2, 0x2001), spec('add.l -(a0),d0', 'd0a0', 0x2005, 2, 0x2001, 0x2001),
+            spec('addi.w #1,(a0)', '06500001', 0x2001, 4), spec('addi.l #1,(a0)', '069000000001', 0x2001, 6),
+            spec('addq.w #1,(a0)', '5250', 0x2001, 2), spec('addq.l #1,-(a0)', '52a0', 0x2005, 2, 0x2001, 0x2001),
+            spec('adda.w (a0)+,a1', 'd2d8', 0x2001, 2, 0x2003), spec('adda.l (a0)+,a1', 'd3d8', 0x2001, 2, 0x2001),
+            spec('cmp.w (a0),d0', 'b050', 0x2001, 2), spec('cmpi.w #1,(a0)', '0c500001', 0x2001, 4),
+            spec('cmpa.l -(a0),a1', 'b3e0', 0x2005, 2, 0x2001, 0x2001),
+            spec('cmpm.w (a0)+,(a1)+', 'b348', 0x2001, 2, 0x2003),
+            spec('addx.w -(a0),-(a1)', 'd348', 0x2003, 4, 0x2001, 0x2001),
+            spec('and.w (a0),d0', 'c050', 0x2001, 2), spec('or.w d0,(a0)+', '8158', 0x2001, 2, 0x2003),
+            spec('add.l d0,(a0)+', 'd198', 0x2001, 2, 0x2001),
+            spec('neg.w (a0)', '4450', 0x2001, 2), spec('not.l (a0)', '4690', 0x2001, 2),
+            spec('clr.w (a0)+', '4258', 0x2001, 2, 0x2003), spec('clr.l (a0)+', '4298', 0x2001, 2, 0x2001),
+            spec('tst.w (a0)', '4a50', 0x2001, 2),
+            spec('chk.w (a0),d0', '4190', 0x2001, 2, zero=True),
+            spec('move sr,(a0)+', '40d8', 0x2001, 2, 0x2003),
+            spec('move (a0),sr', '46d0', 0x2001, 2),
+            # Not wired yet (Milestone C3): raw odd access happens and the instruction completes.
             spec('control move.w (a0)+,d0', '3018', 0x2001, 2, fault=False),
             # The checked_access opt-out keeps the raw odd reads/writes.
+            spec('control add.w (a0),d0 unchecked', 'd050', 0x2001, 2, fault=False, checked=False),
             spec('control divu (a0) unchecked', '82d0', 0x2001, 2, fault=False, checked=False),
             spec('control mulu (a0) unchecked', 'c0d0', 0x2001, 2, fault=False, checked=False),
             spec('control lsl (a0) unchecked', 'e3d0', 0x2001, 2, fault=False, checked=False),
@@ -2624,7 +2663,7 @@ int main(void) {
             with self.subTest(name):
                 op = name[:4]
                 symbol = '+=' if op == 'adda' else '-='
-                helper = ('_postinc' if '_pi' in name else '_predec') + ('16' if '_w_' in name else '32')
+                helper = 'm68k_read' + ('16' if '_w_' in name else '32') + ('_postinc' if '_pi' in name else '_predec')
                 source = re.search(rf'uint32_t _{op}_source = ([^;]*);', text)
                 self.assertIsNotNone(source, text)
                 self.assertIn(helper + '(', source.group(1))
@@ -2966,8 +3005,8 @@ int main(void) {
             with self.subTest(mnemonic=mnemonic, form='default'):
                 self.assertNotIn('bus_insn', translated(mnemonic, operands, raw, {0x944: 'loc_000944'}))
         timed = translated('clr.w', '(a0)+', clr, instrument_timing=True)
-        self.assertTrue(timed.strip().startswith('bus_insn_begin(func_table_logical_pc(2372)); bus_write16(g_m68k.a[0], 0);'))
-        self.assertIn('g_m68k.a[0] += 2;', timed)
+        self.assertTrue(timed.strip().startswith('bus_insn_begin(func_table_logical_pc(2372));'))
+        self.assertIn('bus_write16(_ea, 0); g_m68k.a[0] += 2;', timed)
         self.assertTrue(timed.strip().endswith('bus_insn_end(func_table_logical_pc(2374), 8u);'))   # 12 cycles - 1 beat x 4
         self.assertEqual(timed.count('bus_write16'), 1)   # one emitted write: the dummy read is a separate, known gap
         self.assertNotIn('bus_read', timed)

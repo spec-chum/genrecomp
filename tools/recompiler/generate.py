@@ -107,10 +107,16 @@ class M68KTranslator:
     #   * PEA <ea>: write fault at A7-4 with A7 already A7-4, stacked PC +0 for every EA.
     # ----------------------------------------------------------------
     ADDRESS_ERROR_PC_OFFSET = {
-        # (mode, register-if-mode-7): stacked PC minus instruction address
+        # (mode, register-if-mode-7): stacked PC minus instruction address (16-bit operands)
         (2, 0): 2, (3, 0): 2, (4, 0): 4, (5, 0): 2, (6, 0): 2,
         (7, 0): 4, (7, 1): 6,
-        (7, 2): 2, (7, 3): 2,   # PC-relative: DIVS/DIVU/MULS/MULU only (no memory-shift form)
+        (7, 2): 2, (7, 3): 2,   # PC-relative (program-space FC 2/6)
+    }
+    ADDRESS_ERROR_PC_OFFSET_LONG = {
+        # (mode, register-if-mode-7): stacked PC minus instruction address (32-bit operands; -(An) is +2)
+        (2, 0): 2, (3, 0): 2, (4, 0): 2, (5, 0): 2, (6, 0): 2,
+        (7, 0): 4, (7, 1): 6,
+        (7, 2): 2, (7, 3): 2,
     }
     ADDRESS_ERROR_PROGRAM_EA = ((7, 2), (7, 3))
     ADDRESS_ERROR_UNLK_PC_OFFSET = 4
@@ -228,7 +234,7 @@ class M68KTranslator:
         if base == 'move' and any(o.strip().lower() == 'usp' for o in ops):
             return self._gen_move_usp(ops, addr)
         if base == 'move' and any(o.strip().lower() in ('sr', 'ccr') for o in ops):
-            return self._gen_move_sr(ops, addr)
+            return self._gen_move_sr(ops, addr, raw_bytes)
         if base == 'move':
             return self._gen_move(ops, size, addr, raw_bytes)
         if base == 'movea':
@@ -238,7 +244,7 @@ class M68KTranslator:
         if mnemonic == 'movem.l' or mnemonic == 'movem.w':
             return self._gen_movem(ops, mnemonic, size, addr, raw_bytes)
         if base == 'clr':
-            return self._gen_clr(ops, size)
+            return self._gen_clr(ops, size, addr, raw_bytes)
         if base == 'lea':
             return self._gen_lea(ops)
         if base == 'pea':
@@ -256,35 +262,35 @@ class M68KTranslator:
 
         # ---- Arithmetic ----
         if base == 'add':
-            return self._gen_arith('ADD', ops, size)
+            return self._gen_arith('ADD', ops, size, addr, raw_bytes)
         if base == 'adda':
-            return self._gen_adda(ops, size)
+            return self._gen_adda(ops, size, addr, raw_bytes)
         if base == 'addi':
-            return self._gen_arith('ADD', ops, size)
+            return self._gen_arith('ADD', ops, size, addr, raw_bytes, imm_bytes=2 if size == 16 else (4 if size == 32 else 0))
         if base == 'addq':
-            return self._gen_addq(ops, size)
+            return self._gen_addq(ops, size, addr, raw_bytes)
         if base == 'addx':
-            return self._gen_arith('ADDX', ops, size)
+            return self._gen_arith('ADDX', ops, size, addr, raw_bytes)
         if base == 'sub':
-            return self._gen_arith('SUB', ops, size)
+            return self._gen_arith('SUB', ops, size, addr, raw_bytes)
         if base == 'suba':
-            return self._gen_suba(ops, size)
+            return self._gen_suba(ops, size, addr, raw_bytes)
         if base == 'subi':
-            return self._gen_arith('SUB', ops, size)
+            return self._gen_arith('SUB', ops, size, addr, raw_bytes, imm_bytes=2 if size == 16 else (4 if size == 32 else 0))
         if base == 'subq':
-            return self._gen_subq(ops, size)
+            return self._gen_subq(ops, size, addr, raw_bytes)
         if base == 'subx':
-            return self._gen_arith('SUBX', ops, size)
+            return self._gen_arith('SUBX', ops, size, addr, raw_bytes)
         if base == 'cmp':
-            return self._gen_cmp(ops, size)
+            return self._gen_cmp(ops, size, addr, raw_bytes)
         if base == 'cmpa':
-            return self._gen_cmpa(ops, size)
+            return self._gen_cmpa(ops, size, addr, raw_bytes)
         if base == 'cmpi':
-            return self._gen_cmp(ops, size)
+            return self._gen_cmp(ops, size, addr, raw_bytes, imm_bytes=2 if size == 16 else (4 if size == 32 else 0))
         if base == 'neg':
-            return self._gen_neg('NEG', ops, size)
+            return self._gen_neg('NEG', ops, size, addr, raw_bytes)
         if base == 'negx':
-            return self._gen_neg('NEGX', ops, size)
+            return self._gen_neg('NEGX', ops, size, addr, raw_bytes)
         if base == 'mulu':
             return self._gen_mul('MULU', ops, addr, raw_bytes)
         if base == 'muls':
@@ -306,21 +312,21 @@ class M68KTranslator:
                 statement = f'm68k_set_{dst_lower}(m68k_get_{dst_lower}() {operator} {imm});'
                 return self._privilege_guard(addr, statement) if dst_lower == 'sr' else statement
         if base in ('and', 'andi'):
-            return self._gen_logic('AND', ops, size)
+            return self._gen_logic('AND', ops, size, addr, raw_bytes, imm_bytes=(2 if size == 16 else (4 if size == 32 else 0)) if base == 'andi' else 0)
         if base in ('or', 'ori'):
-            return self._gen_logic('OR', ops, size)
+            return self._gen_logic('OR', ops, size, addr, raw_bytes, imm_bytes=(2 if size == 16 else (4 if size == 32 else 0)) if base == 'ori' else 0)
         if base in ('eor', 'eori'):
-            return self._gen_logic('EOR', ops, size)
+            return self._gen_logic('EOR', ops, size, addr, raw_bytes, imm_bytes=(2 if size == 16 else (4 if size == 32 else 0)) if base == 'eori' else 0)
         if base == 'not':
-            return self._gen_unary_logic('NOT', ops, size)
+            return self._gen_unary_logic('NOT', ops, size, addr, raw_bytes)
         if base == 'tst':
-            return self._gen_tst(ops, size)
+            return self._gen_tst(ops, size, addr, raw_bytes)
         if base in ('abcd', 'sbcd'):
             return self._gen_bcd(base.upper(), ops)
         if base == 'nbcd':
             return self._gen_nbcd(ops)
         if base == 'cmpm':
-            return self._gen_cmpm(ops, size)
+            return self._gen_cmpm(ops, size, addr, raw_bytes)
         if base == 'movep':
             return self._gen_movep(ops, size)
         if base == 'chk':
@@ -1006,9 +1012,68 @@ class M68KTranslator:
             return f'({base} + 4u + (uint32_t)(int32_t)(int8_t)0x{disp8:02X} + (uint32_t){index})'
         return f'({base} + 4u + (uint32_t)(int32_t)(int16_t)0x{ext:04X})'
 
-    def _gen_clr(self, ops, size):
+    def _checked_ea_read(self, operand, size, addr, raw_bytes, imm_bytes=0):
+        """(metadata statement, checked read expression) for a word/long low-6-bit memory EA."""
+        fields = self._opcode_ea(raw_bytes)
+        if not self.checked_access or addr is None or size not in (16, 32) or fields is None:
+            return None
+        opcode, mode, register = fields
+        key = (mode, register)
+        offsets = self.ADDRESS_ERROR_PC_OFFSET if size == 16 else self.ADDRESS_ERROR_PC_OFFSET_LONG
+        if key not in offsets:
+            return None
+        meta = self._address_error_meta(addr, opcode, offsets[key] + imm_bytes)
+        n = opcode & 7
+        if mode == 2:
+            return meta, f'm68k_read{size}(g_m68k.a[{n}])'
+        if mode == 3:
+            return meta, f'm68k_read{size}_postinc({n})'
+        if mode == 4:
+            return meta, f'm68k_read{size}_predec({n})'
+        source = self._ea_read(operand, size)
+        prefix = f'bus_read{size}('
+        if not source.startswith(prefix):
+            return None
+        accessor = f'm68k_read{size}_program(' if key in self.ADDRESS_ERROR_PROGRAM_EA else f'm68k_read{size}('
+        return meta, accessor + source[len(prefix):]
+
+    def _checked_rmw_read(self, operand, size, addr, raw_bytes, imm_bytes=0):
+        """(meta, pre_read, read_expr) for a word/long memory RMW whose EA is in opcode bits 5:0."""
+        fields = self._opcode_ea(raw_bytes)
+        if not self.checked_access or addr is None or size not in (16, 32) or fields is None:
+            return '', '', f'bus_read{size}(_ea)'
+        opcode, mode, register = fields
+        key = (mode, register)
+        offsets = self.ADDRESS_ERROR_PC_OFFSET if size == 16 else self.ADDRESS_ERROR_PC_OFFSET_LONG
+        if key not in offsets:
+            return '', '', f'bus_read{size}(_ea)'
+        meta = self._address_error_meta(addr, opcode, offsets[key] + imm_bytes) + ' '
+        pi_reg = self._postinc(operand) if size == 16 else None
+        pre_read = f'if (_ea & 1u) g_m68k.a[{pi_reg}] += 2; ' if (mode == 3 and pi_reg is not None) else ''
+        return meta, pre_read, f'm68k_read{size}(_ea)'
+
+    def _checked_dummy_read_guard(self, size, addr, raw_bytes):
+        """Guard for CLR.W/L and MOVE SR,<ea>: 68000 faults as a read on odd EA without extra aligned bus cycles."""
+        fields = self._opcode_ea(raw_bytes)
+        if not self.checked_access or addr is None or size not in (16, 32) or fields is None:
+            return ''
+        opcode, mode, register = fields
+        key = (mode, register)
+        offsets = self.ADDRESS_ERROR_PC_OFFSET if size == 16 else self.ADDRESS_ERROR_PC_OFFSET_LONG
+        if key not in offsets:
+            return ''
+        meta = self._address_error_meta(addr, opcode, offsets[key])
+        pre_read = f'g_m68k.a[{opcode & 7}] += 2; ' if (size == 16 and mode == 3) else ''
+        return f'if (_ea & 1u) {{ {meta} {pre_read}m68k_address_error(_ea, true, false); }} '
+
+    def _gen_clr(self, ops, size, addr=None, raw_bytes=b''):
         if len(ops) != 1:
             return None
+        guard = self._checked_dummy_read_guard(size, addr, raw_bytes)
+        if guard and not self._reg(ops[0]):
+            before, ea_addr, after_read = self._rmw_memory_address(ops[0], size)
+            return (f'{{ {before}uint32_t _ea = {ea_addr}; {guard}bus_write{size}(_ea, 0);{after_read} '
+                    f'g_m68k.flag_N = false; g_m68k.flag_Z = true; g_m68k.flag_V = false; g_m68k.flag_C = false; }}')
         stmt = self._ea_write(ops[0], size, '0')
         return f'{stmt} g_m68k.flag_N = false; g_m68k.flag_Z = true; g_m68k.flag_V = false; g_m68k.flag_C = false;'
 
@@ -1062,7 +1127,7 @@ class M68KTranslator:
         m = re.fullmatch(r'\(a([0-7])\)\+', op.strip().lower())
         return int(m.group(1)) if m else None
 
-    def _rmw_postinc_dn(self, op, ops, size, src):
+    def _rmw_postinc_dn(self, op, ops, size, src, addr=None, raw_bytes=b''):
         """OR.W Dn,(Am)+ and ADD.L Dn,(Am)+ only: C for a read-modify-write with an auto-incremented destination.
 
         The effective address is captured once and An is advanced by the operand size when it is computed, before
@@ -1079,7 +1144,8 @@ class M68KTranslator:
         if register is None:
             return None
         step = size // 8
-        return (f'{{ uint32_t _ea = g_m68k.a[{register}]; g_m68k.a[{register}] += {step}; '
+        guard = self._checked_dummy_read_guard(size, addr, raw_bytes)
+        return (f'{{ uint32_t _ea = g_m68k.a[{register}]; {guard}g_m68k.a[{register}] += {step}; '
                 f'uint{size}_t _tmp = bus_read{size}(_ea); '
                 f'M68K_{op}{size}(_tmp, {src}); bus_write{size}(_ea, _tmp); }}')
 
@@ -1110,11 +1176,17 @@ class M68KTranslator:
         return (f'{{ {before}uint32_t _ea = {ea_addr}; uint8_t _t = bus_read8(_ea);'
                 f'{after_read} M68K_NBCD(_t); bus_write8(_ea, _t); }}')
 
-    def _gen_cmpm(self, ops, size):
+    def _gen_cmpm(self, ops, size, addr=None, raw_bytes=b''):
         """CMPM (Ay)+,(Ax)+: compare (Ax) - (Ay), both post-incremented."""
         y, x = self._postinc(ops[0]), self._postinc(ops[1])
         if y is None or x is None:
             return None
+        if self.checked_access and addr is not None and size in (16, 32) and len(raw_bytes) >= 2:
+            opcode = int.from_bytes(raw_bytes[:2], 'big')
+            meta = self._address_error_meta(addr, opcode, 2)
+            return (f'{{ {meta} uint{size}_t _compare_source = m68k_read{size}_postinc({y}); '
+                    f'uint{size}_t _compare_destination = m68k_read{size}_postinc({x}); '
+                    f'M68K_CMP{size}(_compare_destination, _compare_source); }}')
         source_step = 2 if size == 8 and y == 7 else size // 8
         destination_step = 2 if size == 8 and x == 7 else size // 8
         # Source is read/updated before the destination, including An aliases.
@@ -1154,9 +1226,10 @@ class M68KTranslator:
         d = self._reg(ops[1])
         if not d or len(raw_bytes) < 2:
             return None
-        bound = self._ea_read(ops[0], 16)
+        checked = self._checked_ea_read(ops[0], 16, addr, raw_bytes)
+        meta, bound = checked if checked else ('', self._ea_read(ops[0], 16))
         next_pc = self._logical_pc(f'0x{(addr + len(raw_bytes)) & 0xFFFFFFFF:08X}u')
-        return (f'{{ int16_t _b = (int16_t)({bound}); int16_t _v = (int16_t){d}; '
+        return (f'{{ {meta} int16_t _b = (int16_t)({bound}); int16_t _v = (int16_t){d}; '
                 f'if (_v < 0 || _v > _b) {{ g_m68k.flag_N = _v < 0; '
                 f'if (m68k_sync_exception(6, {next_pc}, {next_pc})) {{ return; }} }} }}')
 
@@ -1188,7 +1261,7 @@ class M68KTranslator:
                     f'g_m68k.a[7] += 4; {r} = _unlk; }}')
         return None
 
-    def _gen_arith(self, op, ops, size):
+    def _gen_arith(self, op, ops, size, addr=None, raw_bytes=b'', imm_bytes=0):
         if len(ops) != 2:
             return None
         if op in ('ADDX', 'SUBX'):
@@ -1198,48 +1271,63 @@ class M68KTranslator:
                 destination_step = 2 if size == 8 and x == 7 else size // 8
                 # Complete the source access before decrementing the destination.
                 # Aliased An operands decrement twice; write only the second EA.
+                if self.checked_access and addr is not None and size in (16, 32) and len(raw_bytes) >= 2:
+                    opcode = int.from_bytes(raw_bytes[:2], 'big')
+                    meta = self._address_error_meta(addr, opcode, 4 if size == 16 else 2)
+                    return (f'{{ {meta} g_m68k.a[{y}] -= {source_step}; uint{size}_t _extend_source = m68k_read{size}(g_m68k.a[{y}]); '
+                            f'g_m68k.a[{x}] -= {destination_step}; uint32_t _ea = g_m68k.a[{x}]; '
+                            f'uint{size}_t _extend_destination = m68k_read{size}(_ea); '
+                            f'M68K_{op}{size}(_extend_destination, _extend_source); bus_write{size}(_ea, _extend_destination); }}')
                 return (f'{{ g_m68k.a[{y}] -= {source_step}; uint{size}_t _extend_source = bus_read{size}(g_m68k.a[{y}]); '
                         f'g_m68k.a[{x}] -= {destination_step}; uint32_t _ea = g_m68k.a[{x}]; '
                         f'uint{size}_t _extend_destination = bus_read{size}(_ea); '
                         f'M68K_{op}{size}(_extend_destination, _extend_source); bus_write{size}(_ea, _extend_destination); }}')
-        src = self._ea_read(ops[0], size)
         dst_r = self._reg(ops[1])
         if dst_r:
+            checked = self._checked_ea_read(ops[0], size, addr, raw_bytes, imm_bytes)
+            if checked:
+                meta, src = checked
+                return f'{{ {meta} uint{size}_t _alu_src = (uint{size}_t)({src}); M68K_{op}{size}({dst_r}, _alu_src); }}'
+            src = self._ea_read(ops[0], size)
             return f'M68K_{op}{size}({dst_r}, {src});'
-        return self._gen_binary_memory_rmw(op, ops, size, src)
+        src = self._ea_read(ops[0], size)
+        return self._gen_binary_memory_rmw(op, ops, size, src, addr, raw_bytes, imm_bytes)
 
-    def _gen_binary_memory_rmw(self, op, ops, size, src):
+    def _gen_binary_memory_rmw(self, op, ops, size, src, addr=None, raw_bytes=b'', imm_bytes=0):
         # Preserve the established bus-boundary sequencing of the two earlier Fire Shark fixes.
-        special = self._rmw_postinc_dn(op, ops, size, src)
+        special = self._rmw_postinc_dn(op, ops, size, src, addr, raw_bytes)
         if special:
             return special
         before, ea_addr, after_read = self._rmw_memory_address(ops[1], size)
-        return (f'{{ {before}uint32_t _ea = {ea_addr}; uint{size}_t _tmp = bus_read{size}(_ea);'
+        meta, pre_read, read_expr = self._checked_rmw_read(ops[1], size, addr, raw_bytes, imm_bytes)
+        return (f'{{ {before}uint32_t _ea = {ea_addr}; {meta}{pre_read}uint{size}_t _tmp = {read_expr};'
                 f'{after_read} M68K_{op}{size}(_tmp, {src}); bus_write{size}(_ea, _tmp); }}')
 
-    def _gen_adda(self, ops, size):
-        src = self._ea_read(ops[0], size)
+    def _gen_adda(self, ops, size, addr=None, raw_bytes=b''):
         r = self._reg(ops[1])
         if r:
+            checked = self._checked_ea_read(ops[0], size, addr, raw_bytes)
+            meta, src = (checked[0] + ' ', checked[1]) if checked else ('', self._ea_read(ops[0], size))
             # Read the source (and apply any (An)+ / -(An) update) in its own statement
             # before {r} is read, so an aliased An is sequenced as on the 68000.
             if size == 16:
-                return f'{{ uint32_t _adda_source = (uint32_t)(int32_t)(int16_t)(uint16_t)({src}); {r} += _adda_source; }}'
-            return f'{{ uint32_t _adda_source = {src}; {r} += _adda_source; }}'
+                return f'{{ {meta}uint32_t _adda_source = (uint32_t)(int32_t)(int16_t)(uint16_t)({src}); {r} += _adda_source; }}'
+            return f'{{ {meta}uint32_t _adda_source = {src}; {r} += _adda_source; }}'
         return None
 
-    def _gen_suba(self, ops, size):
-        src = self._ea_read(ops[0], size)
+    def _gen_suba(self, ops, size, addr=None, raw_bytes=b''):
         r = self._reg(ops[1])
         if r:
+            checked = self._checked_ea_read(ops[0], size, addr, raw_bytes)
+            meta, src = (checked[0] + ' ', checked[1]) if checked else ('', self._ea_read(ops[0], size))
             # Read the source (and apply any (An)+ / -(An) update) in its own statement
             # before {r} is read, so an aliased An is sequenced as on the 68000.
             if size == 16:
-                return f'{{ uint32_t _suba_source = (uint32_t)(int32_t)(int16_t)(uint16_t)({src}); {r} -= _suba_source; }}'
-            return f'{{ uint32_t _suba_source = {src}; {r} -= _suba_source; }}'
+                return f'{{ {meta}uint32_t _suba_source = (uint32_t)(int32_t)(int16_t)(uint16_t)({src}); {r} -= _suba_source; }}'
+            return f'{{ {meta}uint32_t _suba_source = {src}; {r} -= _suba_source; }}'
         return None
 
-    def _gen_addq(self, ops, size):
+    def _gen_addq(self, ops, size, addr=None, raw_bytes=b''):
         imm = self._imm(ops[0])
         if not imm:
             return None
@@ -1250,21 +1338,12 @@ class M68KTranslator:
             return f'M68K_ADD{size}({dst_r}, {imm});'
         # Predecrement before capturing the EA; postincrement after reading.
         # Both accesses must use the same saved RMW address.
-        ea_addr = self._ea_addr(ops[1])
-        before = after_read = ''
-        register = self._postinc(ops[1])
-        if register is not None:
-            step = 2 if size == 8 and register == 7 else size // 8
-            after_read = f' g_m68k.a[{register}] += {step};'
-        else:
-            register = self._predec(ops[1])
-            if register is not None:
-                step = 2 if size == 8 and register == 7 else size // 8
-                before = f'g_m68k.a[{register}] -= {step}; '
-        return (f'{{ {before}uint32_t _ea = {ea_addr}; uint{size}_t _tmp = bus_read{size}(_ea);'
+        before, ea_addr, after_read = self._rmw_memory_address(ops[1], size)
+        meta, pre_read, read_expr = self._checked_rmw_read(ops[1], size, addr, raw_bytes)
+        return (f'{{ {before}uint32_t _ea = {ea_addr}; {meta}{pre_read}uint{size}_t _tmp = {read_expr};'
                 f'{after_read} M68K_ADD{size}(_tmp, {imm}); bus_write{size}(_ea, _tmp); }}')
 
-    def _gen_subq(self, ops, size):
+    def _gen_subq(self, ops, size, addr=None, raw_bytes=b''):
         imm = self._imm(ops[0])
         if not imm:
             return None
@@ -1275,29 +1354,38 @@ class M68KTranslator:
             return f'M68K_SUB{size}({dst_r}, {imm});'
         # Predecrement before capturing the EA; postincrement after reading.
         # Both accesses must use the same saved RMW address.
-        ea_addr = self._ea_addr(ops[1])
-        before = after_read = ''
-        register = self._postinc(ops[1])
-        if register is not None:
-            step = 2 if size == 8 and register == 7 else size // 8
-            after_read = f' g_m68k.a[{register}] += {step};'
-        else:
-            register = self._predec(ops[1])
-            if register is not None:
-                step = 2 if size == 8 and register == 7 else size // 8
-                before = f'g_m68k.a[{register}] -= {step}; '
-        return (f'{{ {before}uint32_t _ea = {ea_addr}; uint{size}_t _tmp = bus_read{size}(_ea);'
+        before, ea_addr, after_read = self._rmw_memory_address(ops[1], size)
+        meta, pre_read, read_expr = self._checked_rmw_read(ops[1], size, addr, raw_bytes)
+        return (f'{{ {before}uint32_t _ea = {ea_addr}; {meta}{pre_read}uint{size}_t _tmp = {read_expr};'
                 f'{after_read} M68K_SUB{size}(_tmp, {imm}); bus_write{size}(_ea, _tmp); }}')
 
-    def _gen_cmp(self, ops, size):
+    def _gen_cmp(self, ops, size, addr=None, raw_bytes=b'', imm_bytes=0):
+        if self._imm(ops[0]) is not None:
+            # CMPI #imm,<ea>: memory EA is ops[1].
+            checked = self._checked_ea_read(ops[1], size, addr, raw_bytes, imm_bytes)
+            if checked:
+                meta, dst = checked
+                return f'{{ {meta} uint{size}_t _cmp_dst = (uint{size}_t)({dst}); M68K_CMP{size}(_cmp_dst, {self._imm(ops[0])}); }}'
+        else:
+            checked = self._checked_ea_read(ops[0], size, addr, raw_bytes, imm_bytes)
+            if checked:
+                meta, src = checked
+                dst = self._ea_read(ops[1], size)
+                return f'{{ {meta} uint{size}_t _cmp_src = (uint{size}_t)({src}); M68K_CMP{size}({dst}, _cmp_src); }}'
         src = self._ea_read(ops[0], size)
         dst = self._ea_read(ops[1], size)
         return f'M68K_CMP{size}({dst}, {src});'
 
-    def _gen_cmpa(self, ops, size):
-        src = self._ea_read(ops[0], size)
+    def _gen_cmpa(self, ops, size, addr=None, raw_bytes=b''):
         r = self._reg(ops[1])
         if r:
+            checked = self._checked_ea_read(ops[0], size, addr, raw_bytes)
+            if checked:
+                meta, src = checked
+                if size == 16:
+                    return f'{{ {meta} uint32_t _cmpa_src = (uint32_t)(int32_t)(int16_t)(uint16_t)({src}); M68K_CMP32({r}, _cmpa_src); }}'
+                return f'{{ {meta} uint32_t _cmpa_src = {src}; M68K_CMP32({r}, _cmpa_src); }}'
+            src = self._ea_read(ops[0], size)
             if size == 16:
                 return f'M68K_CMP32({r}, (uint32_t)(int32_t)(int16_t)(uint16_t)({src}));'
             return f'M68K_CMP32({r}, {src});'
@@ -1322,13 +1410,14 @@ class M68KTranslator:
                 after_read = f' g_m68k.a[{register}] += {step};'
         return before, self._ea_addr(operand), after_read
 
-    def _gen_neg(self, op, ops, size):
+    def _gen_neg(self, op, ops, size, addr=None, raw_bytes=b''):
         r = self._reg(ops[0])
         if r:
             return f'M68K_{op}{size}({r});'
         # Memory destination
         before, ea_addr, after_read = self._rmw_memory_address(ops[0], size)
-        return (f'{{ {before}uint32_t _ea = {ea_addr}; uint{size}_t _tmp = bus_read{size}(_ea);'
+        meta, pre_read, read_expr = self._checked_rmw_read(ops[0], size, addr, raw_bytes)
+        return (f'{{ {before}uint32_t _ea = {ea_addr}; {meta}{pre_read}uint{size}_t _tmp = {read_expr};'
                 f'{after_read} M68K_{op}{size}(_tmp); bus_write{size}(_ea, _tmp); }}')
 
     def _gen_mul(self, op, ops, addr=None, raw_bytes=b''):
@@ -1378,23 +1467,33 @@ class M68KTranslator:
                 f'if (m68k_sync_exception(5, {next_pc}, {next_pc})) {{ return; }} }} '
                 f'else {{ M68K_{op}({r}, _divisor); }} }}')
 
-    def _gen_logic(self, op, ops, size):
-        src = self._ea_read(ops[0], size)
+    def _gen_logic(self, op, ops, size, addr=None, raw_bytes=b'', imm_bytes=0):
         dst_r = self._reg(ops[1])
         if dst_r:
+            checked = self._checked_ea_read(ops[0], size, addr, raw_bytes, imm_bytes)
+            if checked:
+                meta, src = checked
+                return f'{{ {meta} uint{size}_t _alu_src = (uint{size}_t)({src}); M68K_{op}{size}({dst_r}, _alu_src); }}'
+            src = self._ea_read(ops[0], size)
             return f'M68K_{op}{size}({dst_r}, {src});'
-        return self._gen_binary_memory_rmw(op, ops, size, src)
+        src = self._ea_read(ops[0], size)
+        return self._gen_binary_memory_rmw(op, ops, size, src, addr, raw_bytes, imm_bytes)
 
-    def _gen_unary_logic(self, op, ops, size):
+    def _gen_unary_logic(self, op, ops, size, addr=None, raw_bytes=b''):
         r = self._reg(ops[0])
         if r:
             return f'M68K_{op}{size}({r});'
         # Memory destination
         before, ea_addr, after_read = self._rmw_memory_address(ops[0], size)
-        return (f'{{ {before}uint32_t _ea = {ea_addr}; uint{size}_t _tmp = bus_read{size}(_ea);'
+        meta, pre_read, read_expr = self._checked_rmw_read(ops[0], size, addr, raw_bytes)
+        return (f'{{ {before}uint32_t _ea = {ea_addr}; {meta}{pre_read}uint{size}_t _tmp = {read_expr};'
                 f'{after_read} M68K_{op}{size}(_tmp); bus_write{size}(_ea, _tmp); }}')
 
-    def _gen_tst(self, ops, size):
+    def _gen_tst(self, ops, size, addr=None, raw_bytes=b''):
+        checked = self._checked_ea_read(ops[0], size, addr, raw_bytes)
+        if checked:
+            meta, val = checked
+            return f'{{ {meta} uint{size}_t _tst_v = (uint{size}_t)({val}); M68K_TST{size}(_tst_v); }}'
         val = self._ea_read(ops[0], size)
         return f'M68K_TST{size}({val});'
 
@@ -1725,7 +1824,7 @@ class M68KTranslator:
         return (f'if (!g_m68k.flag_S) {{ if (m68k_sync_exception(8, {pc}, {next_pc})) {{ return; }} }} '
                 f'else {{ {statement} }}')
 
-    def _gen_move_sr(self, ops, addr):
+    def _gen_move_sr(self, ops, addr, raw_bytes=b''):
         if len(ops) != 2:
             return None
         source, destination = (operand.strip().lower() for operand in ops)
@@ -1735,14 +1834,24 @@ class M68KTranslator:
             # Unlike later processors, the 68000 permits this in user mode.
             if destination in ('sr', 'ccr', 'usp') or re.fullmatch(r'a[0-7]|sp', destination):
                 return None
+            guard = self._checked_dummy_read_guard(16, addr, raw_bytes)
+            if guard and not self._reg(ops[1]):
+                before, ea_addr, after_read = self._rmw_memory_address(ops[1], 16)
+                return f'{{ {before}uint32_t _ea = {ea_addr}; {guard}bus_write16(_ea, m68k_get_sr());{after_read} }}'
             return self._ea_write(ops[1], 16, 'm68k_get_sr()')
         if re.fullmatch(r'a[0-7]|sp', source):
             return None
-        src = self._ea_read(ops[0], 16)
+        checked = self._checked_ea_read(ops[0], 16, addr, raw_bytes)
         if destination == 'ccr':
-            return f'm68k_set_ccr((uint8_t)({src}));'
+            if checked:
+                meta, src = checked
+                return f'{{ {meta} uint16_t _ccr_v = {src}; m68k_set_ccr((uint8_t)_ccr_v); }}'
+            return f'm68k_set_ccr((uint8_t)({self._ea_read(ops[0], 16)}));'
         if destination == 'sr':
-            return self._privilege_guard(addr, f'm68k_set_sr({src});')
+            if checked:
+                meta, src = checked
+                return self._privilege_guard(addr, f'{{ {meta} uint16_t _sr_v = {src}; m68k_set_sr(_sr_v); }}')
+            return self._privilege_guard(addr, f'm68k_set_sr({self._ea_read(ops[0], 16)});')
         return None
 
     def _gen_move_usp(self, ops, addr):
