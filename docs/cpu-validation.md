@@ -273,6 +273,7 @@ With Capstone and a GCC/Clang-compatible compiler available, run:
 python tools/validation/check_registers.py --tests build/m68000-tests
 python tools/validation/check_asl_memory.py --tests build/m68000-tests
 python tools/validation/check_cpu.py --tests build/m68000-tests
+python tools/validation/check_cpu.py --tests build/m68000-tests --suite isa --jobs 8
 ```
 
 `--tests` is required and accepts any external checkout containing `decode.py`
@@ -280,12 +281,16 @@ and the selected `v1/*.json.bin` files. Paths supplied on the CLI are relative
 to the current directory. Defaults for generated C, executables, JSON summaries
 and sample failures are under this repository's ignored `build/validation/`.
 Use `--output DIR`, `--cc COMPILER`, or `--genrecomp OTHER_CHECKOUT` as needed.
-`check_cpu.py --families ABCD` (or `DIVS`) selects one family. Nothing is fetched
-or installed by the runners, and no neighbouring workspace projects are needed.
-These external runners currently use GCC/Clang flags, not MSVC's compiler CLI;
-the CMake-native tests are separate.
+`check_cpu.py` defaults to `ABCD DIVS`; `--families ...` selects specific files,
+and `--suite isa` (or `--all`) runs the 112-family non-control-flow 68000 ISA
+sweep (`--jobs N` parallelises builds/runs). Nothing is fetched or installed by
+the runners, and no neighbouring workspace projects are needed. These external
+runners currently use GCC/Clang flags, not MSVC's compiler CLI; the CMake-native
+tests are separate.
 
 ## Current coverage
+
+### Default pilot (`check_registers.py`, `check_asl_memory.py`, `check_cpu.py`)
 
 | Runner/family | Available | Passed | Explicit exclusions |
 | --- | ---: | ---: | --- |
@@ -297,28 +302,71 @@ the CMake-native tests are separate.
 | ABCD | 2500 | 2500 | None: 1256 register + 1244 memory |
 | DIVS | 2500 | 1518 | 982 address-error exception cases |
 
-**11,472 selected architectural vectors pass**, with no mismatches or unexpected
-coverage losses. Skips are not passes. There are no divide-by-zero exception
-cases in the fetched DIVS file; division-by-zero handling is still incomplete.
-Other instruction families and broader exception/control-flow coverage remain.
+**11,472 selected pilot vectors pass**, with no mismatches or unexpected
+coverage losses.
+
+### Broad 68000 ISA sweep (`check_cpu.py --suite isa`)
+
+Sweeps 112 non-control-flow `v1/*.json.bin` families (**280,000 vectors**;
+`ADDQ`, `SUBQ`, and `CMPM` sit inside the upstream `ADD`, `SUB`, and `CMP`
+files):
+
+| Group | Files | Passed | Failed | Skipped (addr / priv) | Coverage errors |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| BCD (`ABCD`, `SBCD`, `NBCD`) | 3 | 7,500 | 0 | 0 / 0 | 0 |
+| Mul/div (`MULU`, `MULS`, `DIVU`, `DIVS`) | 4 | 6,113 | 0 | 3,887 / 0 | 0 |
+| ALU & extended (`ADD`/`SUB`/`NEG` + `A`/`X`/`Q`) | 22 | 40,800 | 0 | 14,200 / 0 | 0 |
+| Compare & test (`CMP`, `CMPA`, `CMPM`, `TST`) | 8 | 14,473 | 0 | 5,527 / 0 | 0 |
+| Logic (`AND`, `OR`, `EOR`, `NOT`) | 12 | 21,821 | 0 | 8,179 / 0 | 0 |
+| CCR/SR immediate (`ANDI`/`ORI`/`EORI`) | 6 | 3,800 | 0 | 0 / 3,730 | 7,470 |
+| Shift & rotate (all 8 families `.b/.w/.l`) | 24 | 57,752 | 0 | 2,248 / 0 | 0 |
+| Bit ops (`BTST`, `BSET`, `BCLR`, `BCHG`) | 4 | 8,895 | 0 | 0 / 0 | 1,105 |
+| Move & misc (`MOVE`, `MOVEM`, `MOVEP`, `LINK`, `UNLK`, `PEA`, `Scc`, etc.) | 28 | 53,715 | 0 | 12,562 / 3,723 | 0 |
+| `TAS` | 1 | 0 | 0 | 0 / 0 | 2,500 |
+| **Total** | **112** | **214,869** | **0** | **46,603 / 7,453** | **11,075** |
+
+Skips and coverage errors are not passes:
+
+- **Address-error (46,603) and privilege-violation (7,453) skips:** out of scope
+  for the ordinary instruction runner; operand-side vector-3 faults are covered
+  separately by `check_address_error.py` and `test_generate.py`. There are no
+  divide-by-zero exception cases in the upstream `DIVU`/`DIVS` files (divide-by-zero
+  vector 5 is covered by native/generator tests).
+- **Non-zero ignored immediate high bytes (8,575 coverage errors):** Capstone
+  5.0.6 refuses to decode `ANDI`/`ORI`/`EORI to CCR` (7,470) and static
+  `BTST`/`BSET`/`BCLR`/`BCHG #imm` (1,105) when the unused upper byte of the
+  immediate word is non-zero. Masking that ignored high byte in a scratch
+  diagnostic passes all 17,500 vectors in those seven files.
+- **`TAS` (2,500 coverage errors):** not translated by `generate.py`.
+
+### Runner comparison rules
 
 - The register pilot compares D0-D7 and all five CCR flags for selected ADD/ASL
   forms; it does not compare memory or address registers.
 - The ASL memory runner compares D0-D7/A0-A7, CCR, effective addresses, the
   resulting word and exactly one read/write on an isolated word bus.
-- The ABCD/DIVS runner uses an isolated sparse byte bus populated only from
-  initial RAM. It checks D/A registers, unchanged saved USP/SSP fields,
-  implemented trace/supervisor/interrupt-mask bits, defined flags, every resulting
-  RAM byte and per-byte operand read/write counts. Unknown addresses or reads
-  without initial data fail. Instruction-fetch transactions are excluded from
-  operand counts; access ordering and timing are not compared.
+- The sparse-bus runner (`check_cpu.py` / `vector_runner.c`) populates an
+  isolated byte bus only from initial RAM. It checks D/A registers, final `USP`
+  and `SSP` (poisoning the stale active-bank field before execution so bank
+  switches are verified), implemented trace/supervisor/interrupt-mask bits,
+  defined flags, every resulting RAM byte and per-byte operand read/write
+  counts. Unknown addresses, reads without initial data, or unexpected
+  exceptions fail the vector. Instruction-fetch transactions (including the
+  extra refetch on SR/CCR writes) are excluded from operand counts; access
+  ordering and timing are not compared.
+- **Documented omitted dummy/trailing reads:** `CLR.b/w/l`, `MOVE SR,<ea>`,
+  `Scc <memory>`, and `MOVEM.w/l` loads omit the 68000's extra read (matching
+  pinned GPGX for the first three). `check_cpu.py` verifies the exact dummy-read
+  shape in the reference log and allows either the full read count or the exact
+  count minus that omitted read (8,903 passes across the ISA sweep rely on this;
+  register forms stay strict).
 
-ABCD's N/V flags are undefined: its comparison mask is X/Z/C (`0x15`). DIVS
-quotient overflow leaves N/Z undefined: overflow cases compare X/V/C (`0x13`);
-ordinary successful division compares all five flags. Differences in excluded
-flags are reported separately, not treated as failures: currently 723 ABCD and
-874 DIVS cases differ from the reference on those undefined flags. This is not
-a claim of reproducing every undocumented flag.
+`ABCD`/`SBCD`/`NBCD` leave N/V undefined (`0x15` comparison mask). `DIVU`/`DIVS`
+quotient overflow leaves N/Z undefined (`0x13` comparison mask); ordinary
+successful division compares all five flags (`0x1F`). Differences in excluded
+flags are reported separately, not treated as failures (e.g. 723 `ABCD` and 874
+`DIVS` cases differ from the reference on those undefined flags). This is not a
+claim of reproducing every undocumented flag.
 
 The binary decoder expands RAM words into bytes. Test PCs use MAME's next-prefetch
 convention: instruction start is initial PC minus four. The runners use actual
