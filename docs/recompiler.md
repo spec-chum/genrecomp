@@ -262,10 +262,34 @@ silently accepts odd addresses. `M68KTranslator.checked_access = False` restores
 | `DIVS.W`, `DIVU.W`, `MULS.W`, `MULU.W <ea>,Dn` | the same, plus `d16(PC)` `d8(PC,Xn)` +2 (program FC 2/6) | by EA mode | SST `DIVS` (982), `DIVU` (954), `MULU` (999), `MULS` (952); WinUAE identical prologues |
 | `ADD/SUB/CMP/AND/OR/EOR` (`.W`/`.L`, reg/mem/imm), `ADDA/SUBA/CMPA`, `ADDQ/SUBQ`, `NEG/NEGX/NOT/CLR/TST`, `CMPM`, `ADDX/SUBX`, `CHK.W`, `MOVE SR` | word/long memory EAs (`.L` `-(An)` +2; `ADDI/SUBI/CMPI/ANDI/ORI/EORI` add +2/.W or +4/.L) | by EA mode & size | SST `ADD.w`/`ADDI.w` (947), `ADD.l`/`ADDI.l` (936), `NEG.w`, `CLR.w`, `TST.w`, `CHK`, `ADDX.w`, `MOVEfromSR`, `MOVEtoSR`; WinUAE |
 | `MOVE.W/L`, `MOVEA.W/L` | all memory source and destination EAs | source by EA mode & size; `Dn,(An)` write +4 | SST `MOVE.w` (1,487), `MOVE.l` (1,487), `MOVEA.w` (842), `MOVEA.l` (845); WinUAE `cputester` |
-| `MOVEM.W/L` | all store and load EAs (checked before first transfer) | `(An)`/`(An)+`/`-(An)` +6; `d16`/`idx`/`abs.w`/PC +8; `abs.l` +10 | SST `MOVEM.w` (1,182), `MOVEM.l` (1,196) |
-| `LINK An,#d16`, `UNLK An`, `PEA <ea>` | odd `A7`/`An` long push/pop | `UNLK` +4; `LINK`/`PEA` +0 | SST `UNLINK` (1,115); WinUAE `i_LINK`/`i_PEA` |
+| `MOVEM.W/L` | all store and load EAs (checked before first transfer), including zero-mask loads | `(An)`/`(An)+`/`-(An)` +6; `d16`/`idx`/`abs.w`/PC +8; `abs.l` +10 | SST `MOVEM.w` (1,182), `MOVEM.l` (1,196); zero mask: WinUAE `genmovemel` source |
+| `LINK An,#d16`, `UNLK An`, `PEA <ea>` | odd `A7`/`An` long push/pop | `UNLK` +4; `LINK` +6; `PEA` length + 2 (`abs.w`/`abs.l`: length) | SST `UNLINK` (1,115); source review: WinUAE `i_LINK`/`i_PEA`, MAME 68000 microcode |
+| `JSR <ea>` (all control EAs), `BSR.B/.W` | odd `A7` long push | `JSR` instruction length (the return address); `BSR` +2 | source review: WinUAE `i_JSR`/`i_BSR`, MAME 68000 microcode |
+| `RTS`, `RTR` | odd `A7` pop | +2 | source review: WinUAE `i_RTS`/`i_RTR`, MAME 68000 microcode |
 
-Not wired: byte accesses, odd instruction targets/fetches, `RTR` odd stack pop, and bus errors.
+Not wired: byte accesses, odd instruction targets/fetches, and bus errors.
+
+Odd-stack calls and returns:
+
+- `JSR`/`BSR` fault as a data write with `A7` already `A7 - 4`, which is also the fault address.
+  `RTS`/`RTR` fault as a data read at `A7`, with `A7` (and for `RTR` the CCR) unchanged. Nothing is
+  pushed or popped.
+- In supervisor mode the vector-3 frame would be built on the same odd stack, so these end in the
+  "double fault: odd SSP" diagnostic. Only an odd user stack reaches the guest handler.
+- Generated code makes the check, before any `--instrument-call-timing` interval opens.
+  `func_table_jsr()` and `func_table_rts()` themselves stay raw for hand-written callers.
+- A real `JSR` fetches from its target before pushing. Odd targets are not modelled, so with an odd
+  target and an odd `A7` the generated code reports the stack fault.
+- SingleStepTests has no odd-stack vectors for these four instructions. The rules come from reading
+  [WinUAE `gencpu.cpp`](https://github.com/tonioni/WinUAE/blob/1e9ce6adfb9850e2c67aedd15cd09ee88f62e44d/gencpu.cpp)
+  and [MAME `m68000-sdf.cpp`](https://github.com/mamedev/mame/blob/b5404bc7e8f87628750dc20b5275da74f6fdb2ff/src/devices/cpu/m68000/m68000-sdf.cpp),
+  which agree; neither was executed for these cases. Older WinUAE generator snapshots stack `PC + 0`
+  for `RTS`/`RTR`.
+
+A zero-mask `MOVEM` load transfers no registers, but a 68000 still reads a word at the EA, so an odd
+EA raises vector 3 with every register (including an `(An)+` base) unchanged. That extra read is not
+emitted on an even EA, as for any other `MOVEM` load. A zero-mask store performs no access and does
+not fault.
 
 Known MC68000 reference disputes:
 - **`MOVE.W/L Dn,(An)` write faults**: both WinUAE (real-Amiga `cputester`) and SingleStepTests (MAME microcoded 68000) stack `PC + 4` and leave CCR untouched on a faulting `MOVE.L Dn,(An)` write (while setting CCR on `MOVE.W Dn,(An)`). Pinned GPGX/Musashi stacks `PC + 2` and updates CCR before `MOVE.L`. `genrecomp` aligns with WinUAE + SST/MAME; Motorola MC68000UM §6.2.5 notes the stacked PC on address errors is unpredictable (2–10 bytes ahead).
@@ -344,7 +368,7 @@ Not supported:
   exception is ever raised.
 - Address errors outside the narrow matrix above, and bus errors. `DIVU.W` and `DIVS.W` share the
   checked source read, so an odd memory source raises vector 3 before the zero-divisor test (no
-  vector 5) for every wired EA. `MULU`/`MULS` memory sources remain unchecked.
+  vector 5) for every wired EA. `MULU`/`MULS` memory sources use the same checked read.
 - Exception entry/exit cycle costs and IRQ timing relative to the instruction stream are not
   modelled. The only IRQ rule covered here is the critical-section deferral described below.
 

@@ -476,6 +476,7 @@ static void fn_in_barrier(void) { (void)func_table_barrier_enter(); fn_fault_odd
 static void fn_rte_plain(void) { m68k_rte(); }
 static void fn_corrupt_ssp_fault(void) { handler_entries++; g_m68k.a[7] |= 1u; fn_fault_odd_read(); }
 static void fn_rte_unresolved(void) { g_m68k.a[7] += 8; store(g_m68k.a[7] + 2, 4, 0x1FFE); m68k_rte(); }
+static void fn_rte_odd(void) { g_m68k.a[7] += 8; store(g_m68k.a[7] + 2, 4, 0x1901); m68k_rte(); }
 static void fn_rte_inner(void) { m68k_rte(); }
 static void fn_rte_subcall(void) { g_m68k.a[7] += 8; func_table_jsr(0x0900, 0x0806); }
 static void fn_abandon(void) { g_m68k.a[7] += 14; }   /* returns to its caller without RTE */
@@ -600,6 +601,10 @@ static int run_failure_case(const char *name) {
     else if (!strcmp(name, "too_many")) { func_table_register(0x0800, fn_body_fault_loop); func_table_call(0x1600); }
     else if (!strcmp(name, "rte_unskipped")) { func_table_register(0x0800, fn_rte_plain); func_table_call(0x1600); }
     else if (!strcmp(name, "rte_unresolved")) { func_table_register(0x0800, fn_rte_unresolved); func_table_call(0x1600); }
+    else if (!strcmp(name, "rte_odd")) {
+        /* Rejected for being odd even though an entry is registered at that address. */
+        func_table_register(0x0800, fn_rte_odd); func_table_register(0x1901, fn_abandon); func_table_call(0x1600);
+    }
     else if (!strcmp(name, "rte_wrong_frame")) { func_table_register(0x0800, fn_rte_subcall); func_table_call(0x1600); }
     else if (!strcmp(name, "rte_v3_from_sub")) {
         func_table_register(0x0800, fn_v3_bsr_exit); func_table_register(0x0910, fn_shared_exit);

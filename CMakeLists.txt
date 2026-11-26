@@ -274,6 +274,7 @@ add_address_error_failure(too_many "too many pending vector-3 frames" "handler_e
 add_address_error_failure(abandon_return "vector-3 handler activation returned without RTE" "raw_writes=5" "genrecomp: fatal dispatch error:")
 add_address_error_failure(rte_unskipped "RTE stack does not match" "raw_writes=5")
 add_address_error_failure(rte_unresolved "no registered entry" "raw_writes=5")
+add_address_error_failure(rte_odd "odd address-error RTE continuation" "raw_writes=5")
 add_address_error_failure(rte_wrong_frame "unresolved RTE continuation" "raw_writes=6 raw_reads=3" "genrecomp: fatal dispatch error:")
 add_address_error_failure(rte_v3_from_sub "vector-3 RTE outside the activation that owns the frame" "raw_writes=6 raw_reads=1")
 

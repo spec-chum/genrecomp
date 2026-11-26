@@ -874,6 +874,19 @@ int main(void) {
                       d_after={0: 0xDEADBEEF, 1: 0x01020304})]
         self._check_movem_execution(cases)
 
+    def test_movem_zero_register_mask_executes_without_transfers(self):
+        """Even-EA zero-mask loads and odd-EA zero-mask stores: no bus access, no fault, no register change.
+        The harness aborts on an address error and fails any unexpected bus access."""
+        cases = []
+        for opcode in (0x4C90, 0x4CD0, 0x4C98, 0x4CD8):                       # .W/.L (A0) and (A0)+
+            cases.append(dict(raw=f'{opcode:04x}0000', a_before={0: 0x2000}, reads=[]))
+        for raw in ('4ca800000004', '4cb000000004', '4cb800002000', '4cf9000000002000',
+                    '4cba00000000', '4cfb00000000'):                         # D0.w = $5678: even index
+            cases.append(dict(raw=raw, a_before={0: 0x2000}, reads=[]))
+        for raw in ('48900000', '48d00000', '48a00000', '48e00000', '48b800002001'):
+            cases.append(dict(raw=raw, a_before={0: 0x2001}, reads=[]))
+        self._check_movem_execution(cases)
+
     def test_movem_indexed_spellings_are_equivalent_and_scaling_is_rejected(self):
         translator = M68KTranslator(None, {})
         raw = bytes.fromhex('4cb000030000')
@@ -901,14 +914,26 @@ int main(void) {
     def test_movem_zero_register_mask_is_zero_transfers(self):
         translator = M68KTranslator(None, {})
         # Capstone prints a zero list as #$0, in either operand position. The emitter keys on the raw mask.
-        for hexcode, operands in (('48900000', '#$0, (a0)'), ('4c980000', '(a0)+, #$0'),
-                                  ('4cb000000000', '(a0,d0.w), #$0')):
+        # Stores are no-ops; so are loads without checked access.
+        unchecked = M68KTranslator(None, {})
+        unchecked.checked_access = False
+        for emitter, hexcode, operands in ((translator, '48900000', '#$0, (a0)'), (translator, '48e00000', '#$0, -(a0)'),
+                                           (unchecked, '4c980000', '(a0)+, #$0'),
+                                           (unchecked, '4cb000000000', '(a0,d0.w), #$0')):
             raw = bytes.fromhex(hexcode)
             with self.subTest(hexcode=hexcode):
-                code = '\n'.join(translator.translate_instruction(0x200, 'movem.w', operands, raw, 0x200, 0x200 + len(raw)))
+                code = '\n'.join(emitter.translate_instruction(0x200, 'movem.w', operands, raw, 0x200, 0x200 + len(raw)))
                 self.assertIn('zero register transfers', code)
                 self.assertNotIn('bus_', code)
                 self.assertNotIn('g_m68k', code)
+        # A checked load keeps only the odd-EA check: no bus access and no register or An update.
+        for hexcode, operands in (('4c980000', '(a0)+, #$0'), ('4cb000000000', '(a0,d0.w), #$0')):
+            raw = bytes.fromhex(hexcode)
+            with self.subTest(load=hexcode):
+                code = '\n'.join(translator.translate_instruction(0x200, 'movem.w', operands, raw, 0x200, 0x200 + len(raw)))
+                self.assertIn('m68k_address_error(', code)
+                self.assertNotIn('bus_', code)
+                self.assertNotRegex(code, r'g_m68k\.[ad]\[\d\]\s*[-+]?=[^=]')
         # A nonzero mask with the same store operands still transfers registers.
         code = '\n'.join(translator.translate_instruction(0x200, 'movem.w', 'd0, (a0)', bytes.fromhex('48900001'),
                                                          0x200, 0x204))
@@ -1937,6 +1962,7 @@ int main(void) {
         source = '''#include <genrecomp/m68k.h>
 #include <genrecomp/func_table.h>
 #include <genrecomp/bus.h>
+#include <genrecomp/address_error.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -2101,10 +2127,10 @@ int main(void) {
 
     # ---------------- address-error (vector 3) integration ----------------
 
-    def _translate_raw(self, raw_hex, address, checked=True):
+    def _translate_raw(self, raw_hex, address, checked=True, timed=False):
         from capstone import Cs, CS_ARCH_M68K, CS_MODE_M68K_000
         from analyze import decode_instruction
-        translator = M68KTranslator(None, {})
+        translator = M68KTranslator(None, {}, instrument_call_timing=timed)
         translator.checked_access = checked
         raw = bytes.fromhex(raw_hex)
         mnemonic, operands, size = decode_instruction(Cs(CS_ARCH_M68K, CS_MODE_M68K_000), raw, address)[:3]
@@ -2136,9 +2162,10 @@ int main(void) {
             ('c1e80004', 2, 'm68k_read16('), ('c1f00004', 2, 'm68k_read16('),
             ('c1f82001', 4, 'm68k_read16('), ('c1f900002001', 6, 'm68k_read16('),
             ('c1fa0001', 2, 'm68k_read16_program('), ('c1fb0001', 2, 'm68k_read16_program('),
-            ('4e50fff8', 0, 'm68k_address_error('), ('4e58', 4, 'm68k_read32('),
+            ('4e50fff8', 6, 'm68k_address_error('), ('4e58', 4, 'm68k_read32('),
             ('4e77', 2, 'm68k_read16_postinc(7)'),
-            ('4850', 0, 'm68k_write32_predec('), ('48782004', 0, 'm68k_write32_predec('),
+            ('4850', 4, 'm68k_write32_predec('), ('48680004', 6, 'm68k_write32_predec('),
+            ('48782004', 4, 'm68k_write32_predec('), ('487900002004', 6, 'm68k_write32_predec('),
             ('d050', 2, 'm68k_read16('), ('d090', 2, 'm68k_read32('), ('d0a0', 2, 'm68k_read32_predec('),
             ('06500001', 4, 'm68k_read16('), ('069000000001', 6, 'm68k_read32('),
             ('5250', 2, 'm68k_read16('), ('5290', 2, 'm68k_read32('),
@@ -2158,6 +2185,17 @@ int main(void) {
             ('3100', 4, 'm68k_write16_predec('), ('2100', 4, 'm68k_address_error('),
             ('48900003', 6, 'm68k_address_error('), ('4cd80003', 6, 'm68k_address_error('),
             ('48e0c000', 6, 'm68k_address_error('), ('4cf9000300002001', 10, 'm68k_address_error('),
+            # Zero-mask MOVEM loads.
+            ('4c900000', 6, 'm68k_address_error('), ('4cd80000', 6, 'm68k_address_error('),
+            ('4ca800000004', 8, 'm68k_address_error('), ('4cb000000004', 8, 'm68k_address_error('),
+            ('4cb800002001', 8, 'm68k_address_error('), ('4cf9000000002001', 10, 'm68k_address_error('),
+            ('4cba00000001', 8, 'm68k_address_error('), ('4cfb00000001', 8, 'm68k_address_error('),
+            # JSR (every EA: stacked PC = return address), BSR.B/.W and RTS on an odd A7.
+            ('4e90', 2, 'm68k_address_error('), ('4ea80004', 4, 'm68k_address_error('),
+            ('4eb00004', 4, 'm68k_address_error('), ('4eb82000', 4, 'm68k_address_error('),
+            ('4eb900002000', 6, 'm68k_address_error('), ('4eba0010', 4, 'm68k_address_error('),
+            ('4ebb0010', 4, 'm68k_address_error('), ('6104', 2, 'm68k_address_error('),
+            ('61000010', 2, 'm68k_address_error('), ('4e75', 2, 'm68k_address_error('),
         ]
         for raw, offset, accessor in wired:
             with self.subTest(raw=raw):
@@ -2196,7 +2234,8 @@ int main(void) {
                       'func_table_logical_pc(0x00000802u))', self._translate_raw('4e40', 0x800))
         self.assertIn('m68k_sync_exception(4, func_table_logical_pc(0x00000800u), '
                       'func_table_logical_pc(0x00000802u))', self._translate_raw('4afc', 0x800))
-        self.assertIn('{ func_table_rts(); return; }', self._translate_raw('4e75', 0x800))
+        self.assertIn('func_table_rts(); return; }', self._translate_raw('4e75', 0x800))
+        self.assertIn('{ func_table_rts(); return; }', self._translate_raw('4e75', 0x800, checked=False))
 
     def test_address_error_instruction_forms_execute_through_the_runtime(self):
         compiler = shutil.which('gcc') or shutil.which('clang')
@@ -2206,11 +2245,18 @@ int main(void) {
         idx = 0x2001 + 4 + 0x3344   # d8/d16 + sign-extended D0.w (D0 = $11223344)
         # zero: the source word at the odd EA is $0000, so a missed fault would take vector 5 instead.
         def spec(name, raw, a0, offset, a0_fault=None, address=None, rw='r', program=False, user=False,
-                 ccr=0x1F, sccr=None, fault=True, zero=False, checked=True, usp=0x3000, usp_fault=None):
+                 ccr=0x1F, sccr=None, fault=True, zero=False, checked=True, usp=0x3000, usp_fault=None,
+                 timed=False):
             return dict(name=name, raw=raw, a0=a0, offset=offset, rw=rw, program=program, user=user, ccr=ccr,
                         a0_fault=a0 if a0_fault is None else a0_fault, address=a0 if address is None else address,
                         sccr=ccr if sccr is None else sccr, fault=fault, zero=zero, checked=checked,
-                        usp=usp, usp_fault=usp if usp_fault is None else usp_fault)
+                        usp=usp, usp_fault=usp if usp_fault is None else usp_fault, timed=timed)
+        # Odd user stack: a push faults at A7-4 with A7 already moved; a pop faults at A7 and leaves it.
+        def push(name, raw, offset, timed=False):
+            return spec(name, raw, 0x2000, offset, address=0x2FFD, rw='w', user=True, usp=0x3001,
+                        usp_fault=0x2FFD, timed=timed)
+        def pop(name, timed=False):
+            return spec(name, '4e75', 0x2000, 2, address=0x2001, user=True, usp=0x2001, timed=timed)
         cases = [
             spec('asl (a0)', 'e1d0', 0x2001, 2), spec('asl (a0)+', 'e1d8', 0x2001, 2, 0x2001),
             spec('asl -(a0)', 'e1e0', 0x2003, 4, 0x2001, 0x2001), spec('asl d16', 'e1e80004', 0x2001, 2, address=0x2005),
@@ -2273,10 +2319,12 @@ int main(void) {
             spec('unlk a0 user', '4e58', 0x2001, 4, address=0x2001, user=True),
             spec('unlk a7 user', '4e5f', 0x2000, 4, address=0x3001, user=True, usp=0x3001, usp_fault=0x3001),
             spec('rtr odd user sp', '4e77', 0x2000, 2, address=0x2001, user=True, usp=0x2001),
-            spec('link a0 user', '4e50fff8', 0x2000, 0, a0_fault=0x2FFD, address=0x2FFD, rw='w', user=True, usp=0x3001, usp_fault=0x3001),
-            spec('link a7 user', '4e57fff8', 0x2000, 0, address=0x2FFD, rw='w', user=True, usp=0x3001, usp_fault=0x2FFD),
-            spec('pea (a0) user', '4850', 0x2000, 0, address=0x2FFD, rw='w', user=True, usp=0x3001, usp_fault=0x2FFD),
-            spec('pea abs.w user', '48782004', 0x2000, 0, address=0x2FFD, rw='w', user=True, usp=0x3001, usp_fault=0x2FFD),
+            spec('link a0 user', '4e50fff8', 0x2000, 6, a0_fault=0x2FFD, address=0x2FFD, rw='w', user=True, usp=0x3001, usp_fault=0x3001),
+            spec('link a7 user', '4e57fff8', 0x2000, 6, address=0x2FFD, rw='w', user=True, usp=0x3001, usp_fault=0x2FFD),
+            spec('pea (a0) user', '4850', 0x2000, 4, address=0x2FFD, rw='w', user=True, usp=0x3001, usp_fault=0x2FFD),
+            spec('pea d16(a0) user', '48680004', 0x2000, 6, address=0x2FFD, rw='w', user=True, usp=0x3001, usp_fault=0x2FFD),
+            spec('pea abs.w user', '48782004', 0x2000, 4, address=0x2FFD, rw='w', user=True, usp=0x3001, usp_fault=0x2FFD),
+            spec('pea abs.l user', '487900002004', 0x2000, 6, address=0x2FFD, rw='w', user=True, usp=0x3001, usp_fault=0x2FFD),
             # Milestone C2: arithmetic, logic, RMW, compare, CHK, MOVE SR.
             spec('add.w (a0),d0', 'd050', 0x2001, 2), spec('add.w (a0)+,d0', 'd058', 0x2001, 2, 0x2001),
             spec('add.l (a0)+,d0', 'd098', 0x2001, 2, 0x2001), spec('add.l -(a0),d0', 'd0a0', 0x2005, 2, 0x2001, 0x2001),
@@ -2310,16 +2358,37 @@ int main(void) {
             spec('control mulu (a0) unchecked', 'c0d0', 0x2001, 2, fault=False, checked=False),
             spec('control lsl (a0) unchecked', 'e3d0', 0x2001, 2, fault=False, checked=False),
             spec('control unlk a0 unchecked', '4e58', 0x2001, 4, fault=False, checked=False),
+            # JSR/BSR/RTS on an odd user stack, including the timed variants (no interval may open).
+            push('jsr (a0)', '4e90', 2), push('jsr d16', '4ea80004', 4), push('jsr idx', '4eb00004', 4),
+            push('jsr abs.w', '4eb82000', 4), push('jsr abs.l', '4eb900002000', 6),
+            push('jsr d16(pc)', '4eba0010', 4), push('jsr d8(pc,xn)', '4ebb0010', 4),
+            push('bsr.b', '6104', 2), push('bsr.w', '61000010', 2), pop('rts'),
+            push('jsr abs.l timed', '4eb900002000', 6, timed=True), push('bsr.b timed', '6104', 2, timed=True),
+            push('bsr.w timed', '61000010', 2, timed=True), pop('rts timed', timed=True),
+            # Zero-mask MOVEM loads still check the EA; (An)+ leaves An unchanged.
+            spec('movem.w (a0),none', '4c900000', 0x2001, 6), spec('movem.l (a0)+,none', '4cd80000', 0x2001, 6),
+            spec('movem.w d16,none', '4ca800000004', 0x2001, 8, address=0x2005),
+            spec('movem.l idx,none', '4cf000000004', 0x2001, 8, address=idx),
+            spec('movem.w abs.w,none', '4cb800002001', 0x2000, 8, address=0x2001),
+            spec('movem.l abs.l,none', '4cf9000000002001', 0x2000, 10, address=0x2001),
+            spec('movem.w d16(pc),none', '4cba00000001', 0x2000, 8, address='movem-pc', program=True),
+            spec('movem.l d8(pc,xn),none', '4cfb00000001', 0x2000, 8, address='movem-pc+d0', program=True),
+            spec('movem.w user (a0),none', '4c900000', 0x2001, 6, user=True),
+            spec('movem.w user d16(pc),none', '4cba00000001', 0x2000, 8, address='movem-pc', program=True, user=True),
+            *(spec(f'aligned movem none {raw}', raw, 0x2000, 6, fault=False)
+              for raw in ('4c900000', '4cd00000', '4c980000', '4cd80000')),
         ]
         rows, bodies = [], []
         for i, case in enumerate(cases):
             entry = 0x1000 + 0x40 * i
-            code = self._translate_raw(case['raw'], entry, case['checked'])
+            code = self._translate_raw(case['raw'], entry, case['checked'], case['timed'])
             bodies.append(f'static void case_{i}(void) {{\n{code}\n'
                           '    g_m68k.d[6] = 0x5A5A;\n}')
             address = case['address']
-            if isinstance(address, str):   # PC-relative: EA = (instruction + 2) + 1 [+ D0.w], odd
-                address = entry + 3 + (0x3344 if address.endswith('d0') else 0)
+            if isinstance(address, str):   # PC-relative: EA = extension word address + 1 [+ D0.w], odd
+                # MOVEM has the register mask before the extension word, so its PC base is 2 higher.
+                base = 5 if address.startswith('movem') else 3
+                address = entry + base + (0x3344 if address.endswith('d0') else 0)
             fc = (0 if case['user'] else 4) | (2 if case['program'] else 1)
             ssw = (int(case['raw'][:4], 16) & 0xFFE0) | (0x10 if case['rw'] == 'r' else 0) | fc
             rows.append('{' + f'0x{entry:X},0x{case["a0"]:X},0x{case["a0_fault"]:X},{int(case["user"])},'
@@ -2345,6 +2414,127 @@ int main(void) {
         self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
         run = subprocess.run([str(executable)], capture_output=True, text=True, timeout=15)
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+
+    def test_call_and_return_stack_checks_execute_through_the_runtime(self):
+        """Checked JSR/BSR/RTS, timed and not: an even stack pushes, calls and returns; an odd user stack
+        stacks the logical (aliased) PC without entering the callee; an odd supervisor stack is a double
+        fault, because the vector-3 frame would be built on it."""
+        compiler = shutil.which('gcc') or shutil.which('clang')
+        if compiler is None:
+            self.skipTest('Call/return execution regression requires GCC or Clang')
+        root = Path(__file__).resolve().parents[2]
+        bodies, registrations, rows = [], [], []
+        # (raw, timed): JSR abs.l (patched to its callee), JSR (A0), BSR.W to entry + $100.
+        forms = (('4eb900000000', False), ('4eb900000000', True), ('4e90', False),
+                 ('610000fe', False), ('610000fe', True))
+        for i, (raw, timed) in enumerate(forms):
+            entry = 0x1000 + 0x200 * i
+            callee = entry + 0x100 if raw.startswith('61') else 0x900 + 0x10 * i
+            if raw.startswith('4eb9'):
+                raw = f'4eb9{callee:08x}'
+            bodies.append(f'static void caller_{i}(void) {{\n{self._translate_raw(raw, entry, timed=timed)}\n'
+                          '    g_m68k.d[6] = 0x5A5A;\n}\n'
+                          f'static void callee_{i}(void) {{\n    callee_runs++; pushed = bus_read32(g_m68k.a[7]);\n'
+                          f'{self._translate_raw("4e75", callee, timed=timed)}\n}}')
+            registrations.append(f'func_table_register(0x{entry:X}, caller_{i}); '
+                                 f'func_table_register(0x{callee:X}, callee_{i});')
+            # length, which is also the stacked-PC offset: BSR.W stacks +2, not its length.
+            length = len(raw) // 2
+            offset = 2 if raw.startswith('61') else length
+            rows.append(f'{{0x{entry:X}, 0x{callee:X}, {length}, {offset}, {2 if timed else 0}}}')
+        for i, timed in enumerate((False, True)):
+            entry = 0x2000 + 0x40 * i
+            bodies.append(f'static void lone_rts_{i}(void) {{\n{self._translate_raw("4e75", entry, timed=timed)}\n}}')
+            registrations.append(f'func_table_register(0x{entry:X}, lone_rts_{i});')
+        harness = r'''#include <genrecomp/genrecomp.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+M68kContext g_m68k;
+static uint8_t memory[0x10000];
+static unsigned begins, ends, callee_runs, faults, current;
+static uint32_t pushed, seen_pc, seen_address, seen_usp;
+static uint16_t seen_ssw;
+#define CHECK(c) do { if (!(c)) { fprintf(stderr, "case=%u line=%d: %s\n", current, __LINE__, #c); return 1; } } while (0)
+uint8_t bus_read8(uint32_t a) { return memory[a & 0xFFFF]; }
+void bus_write8(uint32_t a, uint8_t v) { memory[a & 0xFFFF] = v; }
+uint16_t bus_read16(uint32_t a) { return (uint16_t)(memory[a & 0xFFFF] << 8 | memory[(a + 1) & 0xFFFF]); }
+void bus_write16(uint32_t a, uint16_t v) { memory[a & 0xFFFF] = v >> 8; memory[(a + 1) & 0xFFFF] = (uint8_t)v; }
+uint32_t bus_read32(uint32_t a) { return (uint32_t)bus_read16(a) << 16 | bus_read16(a + 2); }
+void bus_write32(uint32_t a, uint32_t v) { bus_write16(a, v >> 16); bus_write16(a + 2, (uint16_t)v); }
+void bus_insn_begin(uint32_t pc) { (void)pc; begins++; }
+void bus_insn_end(uint32_t pc, unsigned extra) { (void)pc; (void)extra; ends++; }
+@BODIES@
+static void handler(void) {
+    uint32_t sp = g_m68k.a[7];
+    faults++; seen_ssw = bus_read16(sp); seen_address = bus_read32(sp + 2); seen_pc = bus_read32(sp + 10);
+    seen_usp = g_m68k.usp;
+    g_m68k.a[7] += 8; bus_write32(g_m68k.a[7] + 2, 0x800); m68k_rte();
+}
+static void resume(void) {}
+typedef struct { uint32_t entry, callee, length, offset, boundaries; } Case;
+static const Case cases[] = {@ROWS@};
+static void reset(uint16_t sr, uint32_t stack) {
+    func_table_init(); m68k_address_error_reset();
+    @REGISTRATIONS@
+    func_table_register(0x700, handler); func_table_register(0x800, resume);
+    memset(memory, 0, sizeof(memory)); bus_write32(12, 0x700);
+    memset(&g_m68k, 0, sizeof(g_m68k)); m68k_set_sr(sr);
+    g_m68k.usp = stack; g_m68k.ssp = (sr & 0x2000) ? stack : 0x7000; g_m68k.a[7] = stack;
+    begins = ends = callee_runs = faults = 0; pushed = 0;
+}
+int main(int argc, char **argv) {
+    const uint32_t bias = 0xAB000000u;
+    if (argc > 1) {   /* supervisor mode with an odd SSP: must not return */
+        reset(0x2700, 0x3001);
+        func_table_call(!strcmp(argv[1], "rts") ? 0x2000 : cases[0].entry);
+        return 0;
+    }
+    for (current = 0; current < sizeof(cases) / sizeof(cases[0]); current++) {
+        const Case *c = &cases[current];
+        reset(0x0000, 0x3000);
+        g_m68k.a[0] = bias | c->callee;       /* JSR (A0) replaces the logical PC with the raw A0 */
+        CHECK(func_table_call(bias | c->entry));
+        CHECK(!faults && callee_runs == 1 && g_m68k.d[6] == 0x5A5A);
+        CHECK(pushed == (bias | (c->entry + c->length)) && g_m68k.a[7] == 0x3000);
+        CHECK(begins == c->boundaries && ends == c->boundaries);
+        reset(0x0000, 0x3001);
+        g_m68k.a[0] = bias | c->callee;
+        CHECK(func_table_call(bias | c->entry));
+        CHECK(faults == 1 && !callee_runs && !g_m68k.d[6] && !begins && !ends);
+        CHECK(seen_pc == (bias | (c->entry + c->offset)) && seen_address == 0x2FFD && seen_usp == 0x2FFD);
+        CHECK((seen_ssw & 0x1F) == 0x01 && g_m68k.a[7] == 0x2FFD);
+        CHECK(bus_read32(0x2FFC) == 0 && bus_read32(0x3000) == 0);     /* nothing was pushed */
+    }
+    for (current = 0; current < 2; current++) {
+        uint32_t entry = 0x2000 + 0x40 * current;
+        reset(0x0000, 0x3001);
+        CHECK(func_table_call(bias | entry));
+        CHECK(faults == 1 && !begins && !ends);
+        CHECK(seen_pc == (bias | (entry + 2)) && seen_address == 0x3001 && seen_usp == 0x3001);
+        CHECK((seen_ssw & 0x1F) == 0x11 && g_m68k.a[7] == 0x3001);
+    }
+    return 0;
+}
+'''
+        for marker, text in (('@BODIES@', '\n'.join(bodies)), ('@ROWS@', ',\n'.join(rows)),
+                             ('@REGISTRATIONS@', ' '.join(registrations))):
+            harness = harness.replace(marker, text)
+        source = self.root / 'call_stack.c'
+        executable = self.root / ('call_stack.exe' if sys.platform == 'win32' else 'call_stack')
+        source.write_text(harness, encoding='utf-8')
+        build = subprocess.run([compiler, '-std=c17', '-O2', '-I', str(root / 'include'), str(source),
+                                str(root / 'src/func_table.c'), str(root / 'src/address_error.c'),
+                                '-o', str(executable)], capture_output=True, text=True, timeout=120)
+        self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
+        run = subprocess.run([str(executable)], capture_output=True, text=True, timeout=15)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        for which, fault_sp in (('jsr', 0x2FFD), ('rts', 0x3001)):
+            with self.subTest(double_fault=which):
+                run = subprocess.run([str(executable), which], capture_output=True, text=True, timeout=15)
+                self.assertNotEqual(run.returncode, 0)
+                self.assertIn(f'double fault: odd SSP while stacking the address-error frame (value ${fault_sp:08X})',
+                              run.stderr)
 
     def test_absolute_short_addresses_are_sign_extended(self):
         translator = M68KTranslator(None, {})
@@ -3017,13 +3207,15 @@ int main(void) {
              'func_table_logical_pc(0x000202), ' + pc + ', 10u);'),
             ('bsr.w', '$212', bytes.fromhex('61000010'), 'func_table_jsr_timed(func_table_logical_pc(0x00000212u), '
              'func_table_logical_pc(0x000204), ' + pc + ', 10u);'),
-            ('rts', '', bytes.fromhex('4e75'), '{ func_table_rts_timed(' + pc + ', 8u); return; }'),
+            ('rts', '', bytes.fromhex('4e75'), 'func_table_rts_timed(' + pc + ', 8u); return; }'),
         )
         for mnemonic, operands, raw, expected in cases:
             with self.subTest(mnemonic=mnemonic):
                 timed = translated(mnemonic, operands, raw, instrument_call_timing=True)
                 self.assertIn(expected, timed)
                 self.assertNotIn('bus_insn', timed)   # the helpers own begin/end
+                # An odd-A7 fault is raised before the helper opens its interval.
+                self.assertLess(timed.index('m68k_address_error('), timed.index('_timed('))
                 legacy = translated(mnemonic, operands, raw)
                 self.assertNotIn('_timed', legacy)
                 self.assertNotIn('bus_insn', legacy)

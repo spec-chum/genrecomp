@@ -97,6 +97,7 @@ static void rte_vector3(void) {
     uint16_t sr = bus_read16(sp);
     uint32_t pc = bus_read32(sp + 2);
     g_m68k.int_mask = saved_mask;
+    if (pc & 1u) fatal("odd address-error RTE continuation", pc);
     if (!func_table_lookup(pc))
         fatal("RTE continuation has no registered entry", pc);
 

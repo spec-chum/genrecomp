@@ -5,10 +5,13 @@
  * 68000 address-error (vector 3) runtime, stage 2: checked word/long accessors,
  * the per-instruction metadata seam, vector-3 delivery and the RTE seam.
  *
- * Nothing here is wired into generated code yet. Generated code will, before an
- * access that can fault, call m68k_insn_meta() and then use these accessors
- * instead of bus_read16/32 and bus_write16/32 (raw bus stays the backend/host
- * interface: it keeps accepting odd addresses).
+ * Generated code uses this for the forms in the support matrix of
+ * docs/recompiler.md: before an access that can fault it calls
+ * m68k_insn_meta_phys() and then either uses these accessors or tests the address
+ * and calls m68k_address_error() itself. Every other access still goes through
+ * bus_read16/32 and bus_write16/32 (raw bus stays the backend/host interface: it
+ * keeps accepting odd addresses, as do func_table_jsr() and func_table_rts()
+ * when called by hand-written code).
  *
  * An odd word/long access is rejected BEFORE the backend and before the bus
  * clock tick, then delivers vector 3 through the raw bus:

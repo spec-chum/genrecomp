@@ -1,4 +1,4 @@
-/* Executes generated ASL.W/DIVS/DIVU/MOVE code through the production dispatcher and address-error
+/* Executes generated vector-3 instruction forms through the production dispatcher and address-error
  * runtime. forms_cases.h is produced by test_generate.py (bodies, generated vector-3 handler,
  * expected rows); this file holds only the stub bus and the checks. Build: see test_generate.py. */
 #include <genrecomp/genrecomp.h>
@@ -9,7 +9,7 @@
 
 M68kContext g_m68k;
 static uint8_t memory[0x10000];
-static unsigned odd_beats, current;
+static unsigned odd_beats, boundaries, current;
 #define CHECK(c) do { if (!(c)) { fprintf(stderr, "case=%u line=%d: %s\n", current, __LINE__, #c); return 1; } } while (0)
 
 /* Any byte/word beat at an odd address of the $2000 window counts: a faulting access must never
@@ -20,8 +20,8 @@ void bus_write8(uint32_t a, uint8_t v) { beat(a); memory[a & 0xFFFF] = v; }
 uint16_t bus_read16(uint32_t a) { if (a & 1) odd_beats++; return (uint16_t)(memory[a & 0xFFFF] << 8 | memory[(a + 1) & 0xFFFF]); }
 void bus_write16(uint32_t a, uint16_t v) { if (a & 1) odd_beats++; memory[a & 0xFFFF] = v >> 8; memory[(a + 1) & 0xFFFF] = (uint8_t)v; }
 uint32_t bus_read32(uint32_t a) { return (uint32_t)bus_read16(a) << 16 | bus_read16(a + 2); }
-void bus_insn_begin(uint32_t pc) { (void)pc; }
-void bus_insn_end(uint32_t pc, unsigned extra) { (void)pc; (void)extra; }
+void bus_insn_begin(uint32_t pc) { (void)pc; boundaries++; }
+void bus_insn_end(uint32_t pc, unsigned extra) { (void)pc; (void)extra; boundaries++; }
 void bus_write32(uint32_t a, uint32_t v) { bus_write16(a, v >> 16); bus_write16(a + 2, (uint16_t)v); }
 _Noreturn void recomp_m68k_privilege_violation(uint32_t pc) { fprintf(stderr, "privilege %06X\n", pc); exit(3); }
 
@@ -66,7 +66,7 @@ int main(void) {
         for (unsigned n = 2; n < 8; n++) g_m68k.d[n] = 0x01010101u * n;
         g_m68k.d[5] = 0; g_m68k.d[6] = 0;
         uint8_t before[16]; memcpy(before, memory + 0x2000, 16);
-        handler_calls = 0; odd_beats = 0;
+        handler_calls = 0; odd_beats = 0; boundaries = 0;
         CHECK(func_table_call(c->entry));
         if (!c->fault) {   /* control: no exception, instruction completes */
             CHECK(handler_calls == 0 && g_m68k.d[6] == 0x5A5A);
@@ -75,6 +75,7 @@ int main(void) {
             continue;
         }
         CHECK(handler_calls == 1);
+        CHECK(boundaries == 0);                                          /* no timed interval opened */
         CHECK(seen.ssw == c->ssw && seen.opcode == c->opcode);
         CHECK(seen.address == c->address && seen.pc == c->stacked_pc);
         CHECK(seen.sr == (uint16_t)((c->user ? 0x0000 : 0x2000) | 0x0300 | c->sccr));

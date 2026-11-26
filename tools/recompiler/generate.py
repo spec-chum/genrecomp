@@ -93,10 +93,13 @@ class M68KTranslator:
     #   * MOVE.W/L (all memory source and destination EAs), MOVEA.W/L (all 9 memory EAs), and
     #     MOVEM.W/L (store and load, failing before any partial write or register load).
     #   * LINK An,#d16, UNLK An, PEA <ea> (long stack push/pop).
+    #   * JSR, BSR (long push), RTS, RTR (pop) on an odd A7.
     # Stacked-PC offsets are verified against SingleStepTests (MAME microcoded 68000: ASL.w,
     # DIVS, DIVU, MULU, MULS, LSL.w, ADD.w/ADDI.w, ADD.l/ADDI.l, NEG.w, CLR.w, TST.w, CHK,
     # ADDX.w, MOVEfromSR, MOVEtoSR, MOVE.w, MOVE.l, MOVEA.w, MOVEA.l, MOVEM.w, MOVEM.l, UNLINK)
-    # and WinUAE cycle-exact 68000 (cputester). Known disputes are documented in docs/recompiler.md.
+    # and WinUAE cycle-exact 68000 (cputester). LINK/PEA/JSR/BSR/RTS/RTR odd A7 has no
+    # SingleStepTests vectors: it follows current WinUAE generator and MAME microcode sources.
+    # Known disputes are documented in docs/recompiler.md.
     # ----------------------------------------------------------------
     ADDRESS_ERROR_PC_OFFSET = {
         # (mode, register-if-mode-7): stacked PC minus instruction address (16-bit operands)
@@ -116,7 +119,8 @@ class M68KTranslator:
     }
     ADDRESS_ERROR_PROGRAM_EA = ((7, 2), (7, 3))
     ADDRESS_ERROR_UNLK_PC_OFFSET = 4
-    ADDRESS_ERROR_STACK_PUSH_PC_OFFSET = 0   # LINK and PEA
+    ADDRESS_ERROR_LINK_PC_OFFSET = 6
+    ADDRESS_ERROR_BSR_RTS_PC_OFFSET = 2      # BSR.B/.W and RTS; JSR stacks its return address
     # Memory shift/rotate: (type bits 10-9, direction bit 8) -> macro family.
     SHIFT_MEMORY_OPS = (('ASR', 'ASL'), ('LSR', 'LSL'), ('ROXR', 'ROXL'), ('ROR', 'ROL'))
 
@@ -133,6 +137,24 @@ class M68KTranslator:
     def _address_error_meta(addr, opcode, offset):
         """Per-access metadata: raw logical stacked PC (physical + bias) and opcode."""
         return f'm68k_insn_meta_phys(0x{(addr + offset) & 0xFFFFFFFF:06X}u, 0x{opcode:04X}u);'
+
+    def _call_stack_guard(self, addr, raw_bytes, pc_offset):
+        """Odd-A7 check placed before JSR/BSR, outside any timed interval.
+
+        The 68000 faults on the first push write with A7 already A7-4, which is also the
+        fault address. Nothing is written."""
+        if not self.checked_access or addr is None or len(raw_bytes) < 2:
+            return ''
+        meta = self._address_error_meta(addr, int.from_bytes(raw_bytes[:2], 'big'), pc_offset)
+        return f'if (g_m68k.a[7] & 1u) {{ {meta} g_m68k.a[7] -= 4u; m68k_address_error(g_m68k.a[7], false, false); }} '
+
+    def _return_stack_guard(self, addr, raw_bytes):
+        """Odd-A7 check placed before RTS: a data read fault at A7, with A7 unchanged."""
+        if not self.checked_access or addr is None or len(raw_bytes) < 2:
+            return ''
+        meta = self._address_error_meta(addr, int.from_bytes(raw_bytes[:2], 'big'),
+                                        self.ADDRESS_ERROR_BSR_RTS_PC_OFFSET)
+        return f'if (g_m68k.a[7] & 1u) {{ {meta} m68k_address_error(g_m68k.a[7], true, false); }} '
 
     def translate_instruction(self, addr, mnemonic, op_str, raw_bytes, func_start, func_end=0):
         """Translate one M68K instruction to C code. Returns list of C lines."""
@@ -376,11 +398,12 @@ class M68KTranslator:
         if base == 'jsr':
             return self._gen_jsr(ops, addr, raw_bytes)
         if mnemonic == 'rts':
+            guard = self._return_stack_guard(addr, raw_bytes)
             if self.instrument_call_timing:
                 # 16 cycles total; the 2 stack-pop beats (8) are charged by the bus.
-                return (f'{{ func_table_rts_timed({self._logical_pc(f"0x{addr:06X}u")}, '
+                return (f'{{ {guard}func_table_rts_timed({self._logical_pc(f"0x{addr:06X}u")}, '
                         f'{self.RTS_CYCLES - 8}u); return; }}')
-            return '{ func_table_rts(); return; }'
+            return f'{{ {guard}func_table_rts(); return; }}'
         if mnemonic == 'rte':
             # One seam for every RTE; m68k_rte() decides by activation (func_table.h). A vector-3
             # handler owner resumes its faulting dispatch frame. Consuming a return anchor returns
@@ -862,9 +885,11 @@ class M68KTranslator:
     def _gen_movem(self, ops, mnemonic, size, addr=0, raw_bytes=b''):
         byte_size = size // 8  # 2 for .w, 4 for .l
         # The zero register list is recognised from the raw mask word, never from operand text. It is
-        # zero register transfers: no register is written and no An is updated. This makes no claim about
-        # bus accesses (pinned GPGX also performs an extra read on a zero-mask load).
-        if self._movem_mask(raw_bytes) == 0:
+        # zero register transfers: no register is written and no An is updated. A 68000 load still reads
+        # a word at the EA, so a checked load keeps the odd-EA check below (opcode bit 10 = load). That
+        # extra read is not emitted on an even EA, as for any other MOVEM load.
+        zero_mask = self._movem_mask(raw_bytes) == 0
+        if zero_mask and not (self.checked_access and addr is not None and raw_bytes[0] & 0x04):
             return '{ /* MOVEM with a zero register mask: zero register transfers */ }'
         read_fn = f'bus_read{size}'
         write_fn = f'bus_write{size}'
@@ -954,7 +979,7 @@ class M68KTranslator:
 
         else:
             # Load: movem <ea>, <reglist>
-            reglist = self._parse_reglist(ops[1])
+            reglist = [] if zero_mask else self._parse_reglist(ops[1])
             ea = ops[0].strip()
 
             # (An)+ postincrement
@@ -1143,9 +1168,12 @@ class M68KTranslator:
     def _gen_pea(self, ops, addr=None, raw_bytes=b''):
         addr_expr = self._ea_addr(ops[0])
         # A7 may be the EA's base or index: evaluate it before pushing.
-        if self.checked_access and addr is not None and len(raw_bytes) >= 2:
-            opcode = int.from_bytes(raw_bytes[:2], 'big')
-            meta = self._address_error_meta(addr, opcode, self.ADDRESS_ERROR_STACK_PUSH_PC_OFFSET)
+        # Stacked PC on odd-A7 write fault: instruction length for abs.w/abs.l, length + 2 otherwise.
+        fields = self._opcode_ea(raw_bytes)
+        if self.checked_access and addr is not None and fields is not None:
+            opcode, mode, register = fields
+            pc_offset = len(raw_bytes) + (0 if (mode, register) in ((7, 0), (7, 1)) else 2)
+            meta = self._address_error_meta(addr, opcode, pc_offset)
             return f'{{ uint32_t _pea_address = {addr_expr}; {meta} m68k_write32_predec(7, _pea_address); }}'
         return f'{{ uint32_t _pea_address = {addr_expr}; g_m68k.a[7] -= 4; bus_write32(g_m68k.a[7], _pea_address); }}'
 
@@ -1295,7 +1323,7 @@ class M68KTranslator:
             # An is captured before SP moves, so LINK A7 pushes the original A7.
             if self.checked_access and addr is not None and len(raw_bytes) >= 2:
                 opcode = int.from_bytes(raw_bytes[:2], 'big')
-                meta = self._address_error_meta(addr, opcode, self.ADDRESS_ERROR_STACK_PUSH_PC_OFFSET)
+                meta = self._address_error_meta(addr, opcode, self.ADDRESS_ERROR_LINK_PC_OFFSET)
                 return (f'{{ uint32_t _link_value = {r}; uint32_t _link_sp = g_m68k.a[7] - 4u; '
                         f'if (_link_sp & 1u) {{ {meta} {r} = _link_sp; m68k_address_error(_link_sp, false, false); }} '
                         f'g_m68k.a[7] = _link_sp; bus_write32(_link_sp, _link_value); {r} = _link_sp; '
@@ -1722,11 +1750,12 @@ class M68KTranslator:
         label = self.labels.get(target, f'sub_{target:06X}')
         ret = self._logical_pc(f"0x{self._ret:06X}")
         opcode = int.from_bytes(raw_bytes[:2], 'big')
+        guard = self._call_stack_guard(addr, raw_bytes, self.ADDRESS_ERROR_BSR_RTS_PC_OFFSET)
         # BSR.B (len 2, disp != 0) and BSR.W (len 4, disp == 0); 0xFF is the 68020 long form.
         if self.instrument_call_timing and (opcode & 0xFF) != 0xFF and len(raw_bytes) in (2, 4):
-            return (f'func_table_jsr_timed({expression}, {ret}, '
+            return (f'{guard}func_table_jsr_timed({expression}, {ret}, '
                     f'{self._logical_pc(f"0x{addr:06X}u")}, {self.BSR_CYCLES - 8}u); /* {label} */')
-        return f'func_table_jsr({expression}, {ret}); /* {label} */'
+        return f'{guard}func_table_jsr({expression}, {ret}); /* {label} */'
 
     def _gen_jmp(self, ops, addr, raw_bytes):
         control = self._control(raw_bytes, addr)
@@ -1759,6 +1788,8 @@ class M68KTranslator:
         return f'{{ func_table_call({ea_addr}); return; }} /* JMP indirect via {ops[0]} */'
 
     def _gen_jsr(self, ops, addr, raw_bytes):
+        # An odd-A7 fault stacks the return address (instruction + length) for every JSR EA.
+        guard = self._call_stack_guard(addr, raw_bytes, len(raw_bytes))
         control = self._control(raw_bytes, addr)
         if control is not None:
             target, expression, _, _ = control
@@ -1766,12 +1797,12 @@ class M68KTranslator:
             ret = self._logical_pc(f"0x{self._ret:06X}")
             # Only JSR (xxx).L (opcode $4EB9, 6 bytes) is timed; every other form keeps legacy emission.
             if self.instrument_call_timing and raw_bytes[:2] == bytes.fromhex('4eb9') and len(raw_bytes) == 6:
-                return (f'func_table_jsr_timed({expression}, {ret}, '
+                return (f'{guard}func_table_jsr_timed({expression}, {ret}, '
                         f'{self._logical_pc(f"0x{addr:06X}u")}, {self.JSR_ABS_L_CYCLES - 8}u); /* {label} */')
-            return f'func_table_jsr({expression}, {ret}); /* {label} */'
+            return f'{guard}func_table_jsr({expression}, {ret}); /* {label} */'
         # True indirect JSR through register/EA: evaluate the EA before the push
         ea_addr = self._ea_addr(ops[0])
-        return f'{{ uint32_t _t = {ea_addr}; func_table_jsr(_t, {self._logical_pc(f"0x{self._ret:06X}")}); }} /* JSR indirect via {ops[0]} */'
+        return f'{{ uint32_t _t = {ea_addr}; {guard}func_table_jsr(_t, {self._logical_pc(f"0x{self._ret:06X}")}); }} /* JSR indirect via {ops[0]} */'
 
     def _gen_bcc(self, cc_macro, ops, addr, raw_bytes):
         control = self._control(raw_bytes, addr)

@@ -170,9 +170,10 @@ a normal RTS resumes the caller at its bias plus (popped raw - expected raw), so
 return restores it and a same-physical alias rebases it. Relative control targets keep the
 unmasked 32-bit physical sum until the bias is added. Entry, tail, interrupt/exception handler
 calls and switch cases derive it from the raw target. Dispatch keys, labels and
-shadow-stack entries stay canonical 24-bit. Not covered: odd-word faults,
-exact prefetch/exception PCs (`g_m68k.pc` is still not maintained per
-instruction), executable banking, timing, and an RTE that returns to a C adapter
+shadow-stack entries stay canonical 24-bit. Not covered: odd instruction-fetch faults,
+vector-3 faults outside the matrix in `docs/recompiler.md`, exact prefetch/exception PCs
+(`g_m68k.pc` is still not maintained per instruction), executable banking, timing, and an RTE
+that returns to a C adapter
 (the adapter, not the dispatcher, applies the popped PC and its bias).
 
 ## Tail jumps (`src/func_table.c`, `func_table_tail`)
