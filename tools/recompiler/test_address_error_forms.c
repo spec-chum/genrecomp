@@ -26,6 +26,7 @@ void bus_write32(uint32_t a, uint32_t v) { bus_write16(a, v >> 16); bus_write16(
 _Noreturn void recomp_m68k_privilege_violation(uint32_t pc) { fprintf(stderr, "privilege %06X\n", pc); exit(3); }
 
 typedef void (*fn)(void);
+/* a0_fault: A0 at the vector-3 handler, or A0 afterwards for an aligned (no fault) control. */
 typedef struct { uint32_t entry, a0, a0_fault; unsigned user, fault; uint32_t stacked_pc, address;
                  uint16_t ssw, opcode, ccr, sccr; unsigned zero; uint32_t usp, usp_fault; } Case;
 #include "forms_cases.h"   /* case_N() bodies, generated_handler(), functions[], cases[] */
@@ -67,8 +68,10 @@ int main(void) {
         uint8_t before[16]; memcpy(before, memory + 0x2000, 16);
         handler_calls = 0; odd_beats = 0;
         CHECK(func_table_call(c->entry));
-        if (!c->fault) {   /* control: not in the support matrix, raw odd access, instruction completes */
-            CHECK(handler_calls == 0 && g_m68k.d[6] == 0x5A5A && odd_beats != 0);
+        if (!c->fault) {   /* control: no exception, instruction completes */
+            CHECK(handler_calls == 0 && g_m68k.d[6] == 0x5A5A);
+            if (c->a0 & 1u) CHECK(odd_beats != 0);                        /* unchecked: raw odd access */
+            else CHECK(odd_beats == 0 && g_m68k.a[0] == c->a0_fault);     /* aligned: A0 afterwards */
             continue;
         }
         CHECK(handler_calls == 1);
@@ -76,7 +79,7 @@ int main(void) {
         CHECK(seen.address == c->address && seen.pc == c->stacked_pc);
         CHECK(seen.sr == (uint16_t)((c->user ? 0x0000 : 0x2000) | 0x0300 | c->sccr));
         CHECK(seen.a7 == 0x7000u - 14 && seen.supervisor);
-        CHECK(seen.a0 == c->a0_fault);                                   /* EA side effect applied */
+        CHECK(seen.a0 == c->a0_fault);                                   /* A0 as the handler sees it */
         CHECK(seen.d[0] == 0x11223344u && seen.d[1] == 0x00010000u);     /* destination untouched */
         CHECK(odd_beats == 0 && !memcmp(before, memory + 0x2000, 16));   /* no backend access/write */
         CHECK(g_m68k.d[6] == 0 && g_m68k.d[5] == 0x7777);                /* abandoned; $900 resumed */

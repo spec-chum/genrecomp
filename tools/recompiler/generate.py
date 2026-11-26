@@ -1086,23 +1086,25 @@ class M68KTranslator:
         accessor = f'm68k_read{size}_program(' if key in self.ADDRESS_ERROR_PROGRAM_EA else f'm68k_read{size}('
         return meta, accessor + source[len(prefix):]
 
-    def _checked_rmw_read(self, operand, size, addr, raw_bytes, imm_bytes=0):
-        """(meta, pre_read, read_expr) for a word/long memory RMW whose EA is in opcode bits 5:0."""
+    def _checked_rmw_read(self, size, addr, raw_bytes, imm_bytes=0):
+        """(meta, read_expr) for a word/long memory RMW whose EA is in opcode bits 5:0.
+
+        An (An)+ destination is incremented after the read, so a faulting read leaves An unchanged."""
         fields = self._opcode_ea(raw_bytes)
         if not self.checked_access or addr is None or size not in (16, 32) or fields is None:
-            return '', '', f'bus_read{size}(_ea)'
+            return '', f'bus_read{size}(_ea)'
         opcode, mode, register = fields
         key = (mode, register)
         offsets = self.ADDRESS_ERROR_PC_OFFSET if size == 16 else self.ADDRESS_ERROR_PC_OFFSET_LONG
         if key not in offsets:
-            return '', '', f'bus_read{size}(_ea)'
+            return '', f'bus_read{size}(_ea)'
         meta = self._address_error_meta(addr, opcode, offsets[key] + imm_bytes) + ' '
-        pi_reg = self._postinc(operand) if size == 16 else None
-        pre_read = f'if (_ea & 1u) g_m68k.a[{pi_reg}] += 2; ' if (mode == 3 and pi_reg is not None) else ''
-        return meta, pre_read, f'm68k_read{size}(_ea)'
+        return meta, f'm68k_read{size}(_ea)'
 
     def _checked_dummy_read_guard(self, size, addr, raw_bytes):
-        """Guard for CLR.W/L and MOVE SR,<ea>: 68000 faults as a read on odd EA without extra aligned bus cycles."""
+        """Guard for CLR.W/L and MOVE SR,<ea>: 68000 faults as a read on odd EA without extra aligned bus cycles.
+
+        The guard runs before any (An)+ increment, so a faulting access leaves An unchanged."""
         fields = self._opcode_ea(raw_bytes)
         if not self.checked_access or addr is None or size not in (16, 32) or fields is None:
             return ''
@@ -1112,8 +1114,7 @@ class M68KTranslator:
         if key not in offsets:
             return ''
         meta = self._address_error_meta(addr, opcode, offsets[key])
-        pre_read = f'g_m68k.a[{opcode & 7}] += 2; ' if (size == 16 and mode == 3) else ''
-        return f'if (_ea & 1u) {{ {meta} {pre_read}m68k_address_error(_ea, true, false); }} '
+        return f'if (_ea & 1u) {{ {meta} m68k_address_error(_ea, true, false); }} '
 
     def _gen_clr(self, ops, size, addr=None, raw_bytes=b''):
         if len(ops) != 1:
@@ -1184,6 +1185,7 @@ class M68KTranslator:
         The read and the write both use the captured address. Every other operand form, size or ALU operation keeps
         the generic memory-destination path unchanged (see _gen_arith/_gen_logic); _ea_addr() is deliberately not
         given this side effect because it also serves address-only callers (LEA, PEA, JMP, ...).
+        With checked access an odd EA faults before the increment, leaving An unchanged.
         Returns None when the operands are not exactly that form."""
         if (op, size) not in (('OR', 16), ('ADD', 32)) or len(ops) != 2:
             return None
@@ -1348,8 +1350,8 @@ class M68KTranslator:
         if special:
             return special
         before, ea_addr, after_read = self._rmw_memory_address(ops[1], size)
-        meta, pre_read, read_expr = self._checked_rmw_read(ops[1], size, addr, raw_bytes, imm_bytes)
-        return (f'{{ {before}uint32_t _ea = {ea_addr}; {meta}{pre_read}uint{size}_t _tmp = {read_expr};'
+        meta, read_expr = self._checked_rmw_read(size, addr, raw_bytes, imm_bytes)
+        return (f'{{ {before}uint32_t _ea = {ea_addr}; {meta}uint{size}_t _tmp = {read_expr};'
                 f'{after_read} M68K_{op}{size}(_tmp, {src}); bus_write{size}(_ea, _tmp); }}')
 
     def _gen_adda(self, ops, size, addr=None, raw_bytes=b''):
@@ -1388,8 +1390,8 @@ class M68KTranslator:
         # Predecrement before capturing the EA; postincrement after reading.
         # Both accesses must use the same saved RMW address.
         before, ea_addr, after_read = self._rmw_memory_address(ops[1], size)
-        meta, pre_read, read_expr = self._checked_rmw_read(ops[1], size, addr, raw_bytes)
-        return (f'{{ {before}uint32_t _ea = {ea_addr}; {meta}{pre_read}uint{size}_t _tmp = {read_expr};'
+        meta, read_expr = self._checked_rmw_read(size, addr, raw_bytes)
+        return (f'{{ {before}uint32_t _ea = {ea_addr}; {meta}uint{size}_t _tmp = {read_expr};'
                 f'{after_read} M68K_ADD{size}(_tmp, {imm}); bus_write{size}(_ea, _tmp); }}')
 
     def _gen_subq(self, ops, size, addr=None, raw_bytes=b''):
@@ -1404,8 +1406,8 @@ class M68KTranslator:
         # Predecrement before capturing the EA; postincrement after reading.
         # Both accesses must use the same saved RMW address.
         before, ea_addr, after_read = self._rmw_memory_address(ops[1], size)
-        meta, pre_read, read_expr = self._checked_rmw_read(ops[1], size, addr, raw_bytes)
-        return (f'{{ {before}uint32_t _ea = {ea_addr}; {meta}{pre_read}uint{size}_t _tmp = {read_expr};'
+        meta, read_expr = self._checked_rmw_read(size, addr, raw_bytes)
+        return (f'{{ {before}uint32_t _ea = {ea_addr}; {meta}uint{size}_t _tmp = {read_expr};'
                 f'{after_read} M68K_SUB{size}(_tmp, {imm}); bus_write{size}(_ea, _tmp); }}')
 
     def _gen_cmp(self, ops, size, addr=None, raw_bytes=b'', imm_bytes=0):
@@ -1465,8 +1467,8 @@ class M68KTranslator:
             return f'M68K_{op}{size}({r});'
         # Memory destination
         before, ea_addr, after_read = self._rmw_memory_address(ops[0], size)
-        meta, pre_read, read_expr = self._checked_rmw_read(ops[0], size, addr, raw_bytes)
-        return (f'{{ {before}uint32_t _ea = {ea_addr}; {meta}{pre_read}uint{size}_t _tmp = {read_expr};'
+        meta, read_expr = self._checked_rmw_read(size, addr, raw_bytes)
+        return (f'{{ {before}uint32_t _ea = {ea_addr}; {meta}uint{size}_t _tmp = {read_expr};'
                 f'{after_read} M68K_{op}{size}(_tmp); bus_write{size}(_ea, _tmp); }}')
 
     def _gen_mul(self, op, ops, addr=None, raw_bytes=b''):
@@ -1534,8 +1536,8 @@ class M68KTranslator:
             return f'M68K_{op}{size}({r});'
         # Memory destination
         before, ea_addr, after_read = self._rmw_memory_address(ops[0], size)
-        meta, pre_read, read_expr = self._checked_rmw_read(ops[0], size, addr, raw_bytes)
-        return (f'{{ {before}uint32_t _ea = {ea_addr}; {meta}{pre_read}uint{size}_t _tmp = {read_expr};'
+        meta, read_expr = self._checked_rmw_read(size, addr, raw_bytes)
+        return (f'{{ {before}uint32_t _ea = {ea_addr}; {meta}uint{size}_t _tmp = {read_expr};'
                 f'{after_read} M68K_{op}{size}(_tmp); bus_write{size}(_ea, _tmp); }}')
 
     def _gen_tst(self, ops, size, addr=None, raw_bytes=b''):
@@ -1630,16 +1632,15 @@ class M68KTranslator:
             ea = f'0x{address:08X}u'
         else:
             return None
-        meta, read, pre_read = '', 'bus_read16(_ea)', ''
+        meta, read = '', 'bus_read16(_ea)'
         if self.checked_access and addr is not None:
-            # Every mode accepted above is in the SST-verified shift/rotate matrix. Only the read
-            # can fault (the write has the same address and is never reached after a fault).
+            # Every mode accepted above is in the verified shift/rotate matrix. Only the read can
+            # fault (the write has the same address and is never reached after a fault). (An)+
+            # increments after the read, so a faulting access leaves An unchanged.
             meta = self._address_error_meta(
                 addr, opcode, self.ADDRESS_ERROR_PC_OFFSET[(mode, register if mode == 7 else 0)]) + ' '
             read = 'm68k_read16(_ea)'
-            if mode == 3:   # SST: An is already +2 at the fault; aligned path still adds it after the read
-                pre_read = f'if (_ea & 1u) g_m68k.a[{register}] += 2; '
-        return (f'{{ {before}uint32_t _ea = {ea}; {meta}{pre_read}uint16_t _tmp = {read};'
+        return (f'{{ {before}uint32_t _ea = {ea}; {meta}uint16_t _tmp = {read};'
                 f'{after_read} M68K_{op}16(_tmp, 1); bus_write16(_ea, _tmp); }}')
 
     _gen_asl_memory = _gen_shift_memory

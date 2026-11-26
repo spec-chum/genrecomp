@@ -1256,6 +1256,7 @@ int main(void) {
         self.assertIn('uint32_t _ea = g_m68k.a[1];', fixed)
         self.assertIn('g_m68k.a[1] += 2; uint16_t _tmp = bus_read16(_ea);', fixed)
         self.assertEqual(emit('add.l', 'd0, (a1)+').count('g_m68k.a[1] += 4'), 1)
+        self.assertEqual(fixed.count('g_m68k.a[1] +='), 1)
         # Generic postincrement forms read the original EA and then step once before writeback.
         for mnemonic, operands, bits in (('or.b', 'd1, (a1)+', 8), ('or.l', 'd1, (a1)+', 32),
                                          ('add.w', 'd0, (a1)+', 16), ('add.b', 'd0, (a1)+', 8),
@@ -1266,7 +1267,7 @@ int main(void) {
                 code = emit(mnemonic, operands)
                 read = 'bus_read8' if bits == 8 else f'm68k_read{bits}'
                 self.assertIn(f'{read}(_ea); g_m68k.a[1] += {bits // 8};', code)
-                self.assertEqual(code.count('g_m68k.a[1] +='), 2 if bits == 16 else 1)
+                self.assertEqual(code.count('g_m68k.a[1] +='), 1)   # none before a faulting read
         self.assertIn('g_m68k.a[1] -= 2; uint32_t _ea = g_m68k.a[1];', emit('or.w', 'd1, -(a1)'))
         self.assertNotIn('g_m68k.a[1] +=', emit('or.w', 'd1, (a1)'))
 
@@ -1825,8 +1826,6 @@ uint16_t bus_read16(uint32_t a) { (void)a; CHECK(0); return 0; }
 void bus_write16(uint32_t a, uint16_t v) { (void)a; (void)v; CHECK(0); }
 uint8_t bus_read8(uint32_t a) { (void)a; CHECK(0); return 0; }
 void bus_write8(uint32_t a, uint8_t v) { (void)a; (void)v; CHECK(0); }
-#include <stdlib.h>
-_Noreturn void m68k_address_error(uint32_t a, bool r, bool p) { (void)a; (void)r; (void)p; abort(); }
 ''']
         for address, body in functions.items():
             source.append(f'static void f{address:03X}(void) {{\n    {body}\n}}')
@@ -2211,11 +2210,11 @@ int main(void) {
                         sccr=ccr if sccr is None else sccr, fault=fault, zero=zero, checked=checked,
                         usp=usp, usp_fault=usp if usp_fault is None else usp_fault)
         cases = [
-            spec('asl (a0)', 'e1d0', 0x2001, 2), spec('asl (a0)+', 'e1d8', 0x2001, 2, 0x2003),
+            spec('asl (a0)', 'e1d0', 0x2001, 2), spec('asl (a0)+', 'e1d8', 0x2001, 2, 0x2001),
             spec('asl -(a0)', 'e1e0', 0x2003, 4, 0x2001, 0x2001), spec('asl d16', 'e1e80004', 0x2001, 2, address=0x2005),
             spec('asl idx', 'e1f00004', 0x2001, 2, address=idx), spec('asl abs.w', 'e1f82001', 0x2000, 4, address=0x2001),
             spec('asl abs.l', 'e1f900002001', 0x2000, 6, address=0x2001),
-            spec('divs (a0)', '83d0', 0x2001, 2), spec('divs (a0)+', '83d8', 0x2001, 2, 0x2003),
+            spec('divs (a0)', '83d0', 0x2001, 2), spec('divs (a0)+', '83d8', 0x2001, 2, 0x2001),
             spec('divs -(a0)', '83e0', 0x2003, 4, 0x2001, 0x2001), spec('divs d16', '83e80004', 0x2001, 2, address=0x2005),
             spec('divs idx', '83f00004', 0x2001, 2, address=idx), spec('divs abs.w', '83f82001', 0x2000, 4, address=0x2001),
             spec('divs abs.l', '83f900002001', 0x2000, 6, address=0x2001),
@@ -2223,7 +2222,7 @@ int main(void) {
             spec('divs d8(pc,xn)', '83fb0001', 0x2000, 2, address='pc+d0', program=True),
             spec('divs user (a0)', '83d0', 0x2001, 2, user=True),
             spec('divs user d16(pc)', '83fa0001', 0x2000, 2, address='pc', program=True, user=True),
-            spec('divu (a0)', '82d0', 0x2001, 2), spec('divu (a0)+', '82d8', 0x2001, 2, 0x2003),
+            spec('divu (a0)', '82d0', 0x2001, 2), spec('divu (a0)+', '82d8', 0x2001, 2, 0x2001),
             spec('divu -(a0)', '82e0', 0x2003, 4, 0x2001, 0x2001), spec('divu d16', '82e80004', 0x2001, 2, address=0x2005),
             spec('divu idx', '82f00004', 0x2001, 2, address=idx), spec('divu abs.w', '82f82001', 0x2000, 4, address=0x2001),
             spec('divu abs.l', '82f900002001', 0x2000, 6, address=0x2001),
@@ -2233,13 +2232,13 @@ int main(void) {
             spec('divu user d16(pc)', '82fa0001', 0x2000, 2, address='pc', program=True, user=True),
             # Odd EA holding $0000: vector 3 wins over divide-by-zero, D0/D1, CCR and memory untouched.
             spec('divu (a0),d0 zero', '80d0', 0x2001, 2, zero=True),
-            spec('divu (a0)+ zero', '82d8', 0x2001, 2, 0x2003, zero=True),
+            spec('divu (a0)+ zero', '82d8', 0x2001, 2, 0x2001, zero=True),
             spec('divu -(a0) zero', '82e0', 0x2003, 4, 0x2001, 0x2001, zero=True),
             spec('divu abs.l zero', '82f900002001', 0x2000, 6, address=0x2001, zero=True),
             spec('divu user (a0) zero', '82d0', 0x2001, 2, user=True, zero=True),
             spec('divs (a0) zero', '83d0', 0x2001, 2, zero=True),
             spec('move.w (a0),d0', '3010', 0x2001, 2), spec('move.l (a0),d0', '2010', 0x2001, 2),
-            spec('move.w (a0)+,d0', '3018', 0x2001, 2, 0x2003), spec('move.l (a0)+,d0', '2018', 0x2001, 2, 0x2001),
+            spec('move.w (a0)+,d0', '3018', 0x2001, 2, 0x2001), spec('move.l (a0)+,d0', '2018', 0x2001, 2, 0x2001),
             spec('move.w -(a0),d0', '3020', 0x2003, 4, 0x2001, 0x2001), spec('move.l -(a0),d0', '2020', 0x2005, 2, 0x2001, 0x2001),
             spec('move.w d0,(a0)', '3080', 0x2001, 4, rw='w', sccr=0x10),
             spec('move.l d0,(a0)', '2080', 0x2001, 4, rw='w', sccr=0x1F),
@@ -2247,7 +2246,7 @@ int main(void) {
             spec('move.l d0,(a0)+', '20c0', 0x2001, 4, 0x2001, rw='w', sccr=0x1F),
             spec('move.w d0,-(a0)', '3100', 0x2003, 4, 0x2001, 0x2001, rw='w', sccr=0x10),
             spec('move.l d0,-(a0)', '2100', 0x2005, 4, 0x2005, 0x2003, rw='w', sccr=0x10),
-            spec('movea.w (a0)+,a1', '3258', 0x2001, 2, 0x2003), spec('movea.l (a0)+,a1', '2258', 0x2001, 2, 0x2001),
+            spec('movea.w (a0)+,a1', '3258', 0x2001, 2, 0x2001), spec('movea.l (a0)+,a1', '2258', 0x2001, 2, 0x2001),
             spec('movea.l -(a0),a1', '2260', 0x2005, 2, 0x2001, 0x2001),
             spec('movem.w d0-d1,(a0)', '48900003', 0x2001, 6, rw='w'),
             spec('movem.l d0-d1,-(a0)', '48e0c000', 0x2005, 6, 0x2005, 0x2001, rw='w'),
@@ -2255,16 +2254,16 @@ int main(void) {
             spec('movem.l abs.l,d0-d1', '4cf9000300002001', 0x2000, 10, address=0x2001),
             spec('move.w user (a0),d0', '3010', 0x2001, 2, user=True),
             # Milestone C1: MULU/MULS (all 9 EAs + user), all 7 remaining memory shifts/rotates, LINK/UNLK/PEA.
-            spec('mulu (a0)', 'c0d0', 0x2001, 2), spec('mulu (a0)+', 'c0d8', 0x2001, 2, 0x2003),
+            spec('mulu (a0)', 'c0d0', 0x2001, 2), spec('mulu (a0)+', 'c0d8', 0x2001, 2, 0x2001),
             spec('mulu -(a0)', 'c0e0', 0x2003, 4, 0x2001, 0x2001), spec('mulu d16', 'c0e80004', 0x2001, 2, address=0x2005),
             spec('mulu idx', 'c0f00004', 0x2001, 2, address=idx), spec('mulu abs.w', 'c0f82001', 0x2000, 4, address=0x2001),
             spec('mulu abs.l', 'c0f900002001', 0x2000, 6, address=0x2001),
             spec('mulu d16(pc)', 'c0fa0001', 0x2000, 2, address='pc', program=True),
             spec('mulu d8(pc,xn)', 'c0fb0001', 0x2000, 2, address='pc+d0', program=True),
-            spec('muls (a0)', 'c1d0', 0x2001, 2), spec('muls (a0)+', 'c1d8', 0x2001, 2, 0x2003),
+            spec('muls (a0)', 'c1d0', 0x2001, 2), spec('muls (a0)+', 'c1d8', 0x2001, 2, 0x2001),
             spec('muls -(a0)', 'c1e0', 0x2003, 4, 0x2001, 0x2001), spec('muls abs.l', 'c1f900002001', 0x2000, 6, address=0x2001),
             spec('muls user d16(pc)', 'c1fa0001', 0x2000, 2, address='pc', program=True, user=True),
-            spec('asr (a0)', 'e0d0', 0x2001, 2), spec('lsr (a0)+', 'e2d8', 0x2001, 2, 0x2003),
+            spec('asr (a0)', 'e0d0', 0x2001, 2), spec('lsr (a0)+', 'e2d8', 0x2001, 2, 0x2001),
             spec('lsl -(a0)', 'e3e0', 0x2003, 4, 0x2001, 0x2001), spec('roxr d16', 'e4e80004', 0x2001, 2, address=0x2005),
             spec('roxl idx', 'e5f00004', 0x2001, 2, address=idx), spec('ror abs.w', 'e6f82001', 0x2000, 4, address=0x2001),
             spec('rol abs.l', 'e7f900002001', 0x2000, 6, address=0x2001),
@@ -2276,23 +2275,31 @@ int main(void) {
             spec('pea (a0) user', '4850', 0x2000, 0, address=0x2FFD, rw='w', user=True, usp=0x3001, usp_fault=0x2FFD),
             spec('pea abs.w user', '48782004', 0x2000, 0, address=0x2FFD, rw='w', user=True, usp=0x3001, usp_fault=0x2FFD),
             # Milestone C2: arithmetic, logic, RMW, compare, CHK, MOVE SR.
-            spec('add.w (a0),d0', 'd050', 0x2001, 2), spec('add.w (a0)+,d0', 'd058', 0x2001, 2, 0x2003),
+            spec('add.w (a0),d0', 'd050', 0x2001, 2), spec('add.w (a0)+,d0', 'd058', 0x2001, 2, 0x2001),
             spec('add.l (a0)+,d0', 'd098', 0x2001, 2, 0x2001), spec('add.l -(a0),d0', 'd0a0', 0x2005, 2, 0x2001, 0x2001),
             spec('addi.w #1,(a0)', '06500001', 0x2001, 4), spec('addi.l #1,(a0)', '069000000001', 0x2001, 6),
             spec('addq.w #1,(a0)', '5250', 0x2001, 2), spec('addq.l #1,-(a0)', '52a0', 0x2005, 2, 0x2001, 0x2001),
-            spec('adda.w (a0)+,a1', 'd2d8', 0x2001, 2, 0x2003), spec('adda.l (a0)+,a1', 'd3d8', 0x2001, 2, 0x2001),
+            spec('adda.w (a0)+,a1', 'd2d8', 0x2001, 2, 0x2001), spec('adda.l (a0)+,a1', 'd3d8', 0x2001, 2, 0x2001),
             spec('cmp.w (a0),d0', 'b050', 0x2001, 2), spec('cmpi.w #1,(a0)', '0c500001', 0x2001, 4),
             spec('cmpa.l -(a0),a1', 'b3e0', 0x2005, 2, 0x2001, 0x2001),
-            spec('cmpm.w (a0)+,(a1)+', 'b348', 0x2001, 2, 0x2003),
+            spec('cmpm.w (a0)+,(a1)+', 'b348', 0x2001, 2, 0x2001),
             spec('addx.w -(a0),-(a1)', 'd348', 0x2003, 4, 0x2001, 0x2001),
-            spec('and.w (a0),d0', 'c050', 0x2001, 2), spec('or.w d0,(a0)+', '8158', 0x2001, 2, 0x2003),
+            spec('and.w (a0),d0', 'c050', 0x2001, 2), spec('or.w d0,(a0)+', '8158', 0x2001, 2, 0x2001),
             spec('add.l d0,(a0)+', 'd198', 0x2001, 2, 0x2001),
             spec('neg.w (a0)', '4450', 0x2001, 2), spec('not.l (a0)', '4690', 0x2001, 2),
-            spec('clr.w (a0)+', '4258', 0x2001, 2, 0x2003), spec('clr.l (a0)+', '4298', 0x2001, 2, 0x2001),
+            spec('clr.w (a0)+', '4258', 0x2001, 2, 0x2001), spec('clr.l (a0)+', '4298', 0x2001, 2, 0x2001),
             spec('tst.w (a0)', '4a50', 0x2001, 2),
             spec('chk.w (a0),d0', '4190', 0x2001, 2, zero=True),
-            spec('move sr,(a0)+', '40d8', 0x2001, 2, 0x2003),
+            spec('move sr,(a0)+', '40d8', 0x2001, 2, 0x2001),
             spec('move (a0),sr', '46d0', 0x2001, 2),
+            # Aligned checked (An)+: no exception, A0 advances by 2 exactly once. One row per emission
+            # path: source helpers, shift/rotate, generic and special RMW, and the dummy-read guard.
+            *(spec(f'aligned {name} (a0)+', raw, 0x2000, 2, 0x2002, fault=False) for name, raw in (
+                ('asl', 'e1d8'), ('lsr', 'e2d8'), ('divs', '83d8'), ('divu', '82d8'), ('mulu', 'c0d8'),
+                ('muls', 'c1d8'), ('move.w', '3018'), ('movea.w', '3258'), ('add.w src', 'd058'),
+                ('adda.w', 'd2d8'), ('cmpm.w', 'b348'), ('add.w dst', 'd158'), ('or.w dst', '8158'),
+                ('neg.w', '4458'), ('not.w', '4658'), ('addq.w', '5258'), ('subq.w', '5358'),
+                ('clr.w', '4258'), ('move sr', '40d8'))),
             # The checked_access opt-out keeps the raw odd reads/writes.
             spec('control move.w (a0)+,d0 unchecked', '3018', 0x2001, 2, fault=False, checked=False),
             spec('control add.w (a0),d0 unchecked', 'd050', 0x2001, 2, fault=False, checked=False),

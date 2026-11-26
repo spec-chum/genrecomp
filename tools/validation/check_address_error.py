@@ -87,7 +87,8 @@ def main():
         if run.returncode not in (0, 1) or not run.stdout:
             raise RuntimeError(f'{family}: runner aborted ({run.returncode}): {run.stderr}')
         result = json.loads(run.stdout)
-        if result['passed'] + result['failed'] != len(rows) or bool(run.returncode) != bool(result['failed']):
+        counted = result['passed'] + result['known_sst_postinc_disagreements'] + result['failed']
+        if counted != len(rows) or bool(run.returncode) != bool(result['failed']):
             raise RuntimeError(f'{family}: runner counts/status inconsistent')
         result.update(family=family, selected=len(rows), non_address_error=count - len(rows))
         (output / 'summary.json').write_text(json.dumps(result, indent=2) + '\n', encoding='utf-8')

@@ -493,10 +493,11 @@ static void fn_sync_rte_odd(void) { store(g_m68k.a[7] + 2, 4, 0x1901); m68k_rte(
 static void fn_sync_rte_via_jsr(void) { func_table_jsr(0x0900, 0x0B06); }
 
 /* (An)+ / -(An) helpers on A2: fault address, An at the fault, and the aligned path.
- * an_fault is relative to the starting An (SST word (An)+ read: +2; long and write (An)+: 0). */
+ * an_fault is relative to the starting An: every (An)+ leaves it unchanged (rules and evidence in
+ * address_error.h), every -(An) has already decremented it. */
 enum { H_R16PI, H_R16PD, H_R32PI, H_R32PD, H_W16PI, H_W16PD, H_W32PI, H_W32PD, HELPERS };
 static const struct { bool read; unsigned bytes; int step, an_fault; } helpers[HELPERS] = {
-    { true,  2, +2, +2 }, { true,  2, -2, -2 }, { true,  4, +4, 0 }, { true,  4, -4, -4 },
+    { true,  2, +2, 0 },  { true,  2, -2, -2 }, { true,  4, +4, 0 }, { true,  4, -4, -4 },
     { false, 2, +2, 0 },  { false, 2, -2, -2 }, { false, 4, +4, 0 }, { false, 4, -4, -4 },
 };
 static unsigned helper_kind, helper_done;
@@ -537,6 +538,13 @@ static void check_an_side_effect_helpers(void) {
         CHECK(g_m68k.a[2] == s->a2);                      /* nothing rewinds it after the handler */
         CHECK(s->log_n == 6 && s->raw_reads == pre_reads + 1 && s->raw_writes == pre_writes + 5);
         for (unsigned i = 0; i < 0x10; i++) CHECK(memory[0x2000 + i] == 0x77);
+        /* Exception frame state, and the interrupted mode after the handler's RTE. The JSR to the
+         * helper pushed its return address on the active stack. */
+        const uint32_t frame_base = (user ? 0x7000u : 0x6FFCu) - 14;
+        CHECK(s->a7 == frame_base && s->ssp == frame_base && s->usp == (user ? 0x2FFCu : 0x3000u));
+        CHECK(s->sr == (user ? 0x8315 : 0xA315) && s->S && !s->T && s->mask == 3);
+        CHECK(m68k_get_sr() == (user ? 0x8315 : 0xA315) && g_m68k.a[7] == (user ? 0x3000u : 0x7000u));
+        CHECK(user ? g_m68k.ssp == 0x7000 : g_m68k.usp == 0x3000);
 
         /* Aligned: one backend access at the right address, An updated once, after the access. */
         reset_world(); enter_mode(user, 0x15);
