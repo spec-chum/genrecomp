@@ -1288,14 +1288,16 @@ class M68KTranslator:
         r = self._reg(ops[0])
         imm = self._imm(ops[1])
         if r and imm:
+            # An is captured before SP moves, so LINK A7 pushes the original A7.
             if self.checked_access and addr is not None and len(raw_bytes) >= 2:
                 opcode = int.from_bytes(raw_bytes[:2], 'big')
                 meta = self._address_error_meta(addr, opcode, self.ADDRESS_ERROR_STACK_PUSH_PC_OFFSET)
-                return (f'{{ uint32_t _link_sp = g_m68k.a[7] - 4u; '
+                return (f'{{ uint32_t _link_value = {r}; uint32_t _link_sp = g_m68k.a[7] - 4u; '
                         f'if (_link_sp & 1u) {{ {meta} {r} = _link_sp; m68k_address_error(_link_sp, false, false); }} '
-                        f'g_m68k.a[7] = _link_sp; bus_write32(_link_sp, {r}); {r} = _link_sp; '
+                        f'g_m68k.a[7] = _link_sp; bus_write32(_link_sp, _link_value); {r} = _link_sp; '
                         f'g_m68k.a[7] += (int16_t)({imm}); }}')
-            return f'g_m68k.a[7] -= 4; bus_write32(g_m68k.a[7], {r}); {r} = g_m68k.a[7]; g_m68k.a[7] += (int16_t)({imm});'
+            return (f'{{ uint32_t _link_value = {r}; g_m68k.a[7] -= 4; bus_write32(g_m68k.a[7], _link_value); '
+                    f'{r} = g_m68k.a[7]; g_m68k.a[7] += (int16_t)({imm}); }}')
         return None
 
     def _gen_unlk(self, ops, addr=None, raw_bytes=b''):

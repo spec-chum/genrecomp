@@ -2665,6 +2665,65 @@ int main(void) {
                 self.assertEqual(analyzer.instructions[0x200][:3], (mnemonic, operands, 4))
                 self.assertEqual(analyzer.instructions[0x204][0], 'rts')
 
+    def test_link_pushes_the_original_register_like_the_68000(self):
+        """LINK pushes An as it was before SP moves (so LINK A7 pushes the original A7), checked and not."""
+        compiler = shutil.which('gcc') or shutil.which('clang')
+        if not compiler:
+            self.skipTest('compiled emitted-C check requires GCC or Clang')
+        bodies, rows = [], []
+        for reg, opcode in ((7, '4e57'), (6, '4e56')):
+            for displacement in (0x20, -8, 0):
+                for checked in (True, False):
+                    name = f'link_{len(rows)}'
+                    raw = opcode + f'{displacement & 0xFFFF:04x}'
+                    code = self._translate_raw(raw, 0x200, checked).strip()
+                    self.assertEqual('m68k_address_error(' in code, checked)
+                    bodies.append(f'static void {name}(void) {{ {code} }}')
+                    rows.append(f'{{ {name}, "a{reg} #{displacement} checked={int(checked)}", '
+                                f'{reg}, {displacement} }}')
+        generator = self.generator({})
+        generator._generate_registration([])
+        (self.root / 'recomp_funcs.h').write_text(generator.sources['recomp_funcs.h'], encoding='utf-8')
+        source = r'''#include "recomp_funcs.h"
+#include <stdio.h>
+#include <stdlib.h>
+#define CHECK(c) do { if (!(c)) { fprintf(stderr, "case=%s line=%d: %s\n", current, __LINE__, #c); exit(2); } } while (0)
+M68kContext g_m68k;
+static const char *current = "";
+static uint32_t written_at, written; static unsigned writes;
+void bus_write32(uint32_t a, uint32_t v) { writes++; written_at = a; written = v; }
+uint32_t func_table_logical_pc(uint32_t p) { return p; }
+_Noreturn void m68k_address_error(uint32_t a, bool r, bool p) { (void)a; (void)r; (void)p; CHECK(0); exit(3); }
+''' + '\n'.join(bodies) + '''
+static const struct { void (*fn)(void); const char *name; unsigned reg; int displacement; } cases[] = {
+''' + ',\n'.join(rows) + r'''
+};
+int main(void) {
+    for (unsigned i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        const uint32_t sp = 0x00FF8100u, a6 = 0x12345678u;
+        current = cases[i].name; writes = 0;
+        g_m68k.a[6] = a6; g_m68k.a[7] = sp;
+        cases[i].fn();
+        CHECK(writes == 1 && written_at == sp - 4u);
+        CHECK(written == (cases[i].reg == 7 ? sp : a6));
+        CHECK(g_m68k.a[7] == sp - 4u + (uint32_t)cases[i].displacement);
+        CHECK(g_m68k.a[6] == (cases[i].reg == 6 ? sp - 4u : a6));
+    }
+    return 0;
+}
+'''
+        c_file = self.root / 'link.c'
+        exe = self.root / ('link.exe' if sys.platform == 'win32' else 'link')
+        c_file.write_text(source, encoding='utf-8')
+        repo = Path(__file__).resolve().parents[2]
+        build = subprocess.run([compiler, '-std=c17', '-O2', '-Wall', '-Wextra', '-fsanitize=undefined',
+                                '-fsanitize-undefined-trap-on-error', '-I', str(repo / 'include'), '-I', str(self.root),
+                                str(c_file), '-o', str(exe)],
+                               capture_output=True, text=True, timeout=60)
+        self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
+        run = subprocess.run([str(exe)], capture_output=True, text=True, timeout=15)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+
     # (name, raw opcode) for the UNLK / NBCD / ADDA / SUBA / MOVEP sequencing regressions.
     SEQUENCING_CASES = (
         ('unlk_a6', '4e5e'), ('unlk_a7', '4e5f'),
