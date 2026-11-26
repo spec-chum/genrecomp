@@ -55,6 +55,8 @@ int main(int argc, char *argv[]) {
         /* In a real recomp project, you'd call recompiled functions here:
          *   func_table_call(0x000200);  // call the function at M68K $000200
          *   func_table_call(0x001234);  // etc.
+         * func_table_call is for routines that return to the host. A title's
+         * reset entry never does: pass it to func_table_enter instead.
          */
 
         if (frame == 0) {

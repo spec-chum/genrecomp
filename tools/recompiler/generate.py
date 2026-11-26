@@ -364,9 +364,10 @@ class M68KTranslator:
                         f'{self.RTS_CYCLES - 8}u); return; }}')
             return '{ func_table_rts(); return; }'
         if mnemonic == 'rte':
-            # One seam for every RTE: a vector-3 handler owner pops its frame and resumes the
-            # faulting dispatch frame; legacy IRQ/TRAP handler activations fall straight back
-            # to `return` (their adapter pops its own frame). Subroutine/outside is fatal.
+            # One seam for every RTE; m68k_rte() decides by activation (func_table.h). A vector-3
+            # handler owner resumes its faulting dispatch frame. Consuming a return anchor returns
+            # (or unwinds) to that activation's C caller; a subroutine's expected return does too.
+            # Any other RTE pops SR/PC and tails there. Unresolved or unsafe cases are fatal.
             return self._privilege_guard(addr, '{ m68k_rte(); return; }') + ' /* RTE */'
         if mnemonic == 'rtr':
             return '{ uint16_t _sr = bus_read16(g_m68k.a[7]); g_m68k.a[7] += 2; m68k_set_ccr((uint8_t)_sr); func_table_rts(); return; }'

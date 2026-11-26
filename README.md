@@ -115,10 +115,11 @@ Usual trip-ups:
 
 A title keeps a small `recomp.json` (seeds and dispatch tables, no code),
 generates its C from the user's ROM with `tools/recompiler/generate.py`, links
-`genrecomp`, and hands control to the generated code through
-`func_table_call`, with `genrecomp_vblank_irq()` from its VBlank callback. Pigskin's
-[`src/main.c`](https://github.com/sp00nznet/pigskin) is the working example;
-[`examples/minimal`](examples/minimal/main.c) is the smallest skeleton.
+`genrecomp`, and hands control to the generated reset code through
+`func_table_enter` (which never returns), with `genrecomp_vblank_irq()` from its
+VBlank callback. Use `func_table_call` only for routines that return to the host.
+Pigskin's [`src/main.c`](https://github.com/sp00nznet/pigskin) is the working
+example; [`examples/minimal`](examples/minimal/main.c) is the smallest skeleton.
 
 Every title and the reference runner take the same flags:
 

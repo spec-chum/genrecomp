@@ -57,6 +57,9 @@ frame is driven from inside bus accesses, not from an outer loop.
 - **Big-endian bus semantics.** `bus_read16` returns the 68K's view. GPGX
   stores work RAM byte-swapped on little-endian hosts; `bus.c` hides that,
   and `--ram-dump` files keep GPGX's layout (XOR an address with 1).
-- **Everything a title calls goes through `func_table_call`**, including its
-  entry point and VBlank handler, so tail jumps (`func_table_tail`) and the
-  shadow call stack stay consistent.
+- **All guest code a title runs goes through the dispatcher**, so tail jumps
+  (`func_table_tail`) and the shadow call stack stay consistent. The reset
+  entry goes through `func_table_enter`, which never returns: RTS/RTR/RTE with
+  no JSR/BSR frame follows the guest stack. A routine that returns to the host
+  goes through `func_table_call`. See
+  [return ownership](recomp-runtime.md#returns-from-activations-without-a-frame).

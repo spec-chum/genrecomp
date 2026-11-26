@@ -11,8 +11,10 @@ import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
+from unittest import mock
+import warnings
 
-from generate import CodeGenerator, GenerationError, M68KTranslator, TranslationError
+from generate import CodeGenerator, GenerationError, M68KTranslator, TranslationError, main as generate_main
 from analyze import GenesisROM, M68KAnalyzer, decode_control_operand, decode_control_target
 
 
@@ -196,6 +198,141 @@ int main(void) {
     return 0;
 }
 '''
+
+# Flat-bus host for whole synthetic ROMs: one binary holds every case, selected by argv[1].
+# Ports: write16 $FFFFFC = request an IRQ level, write16 $FFFFFE = done (dump state, exit 0).
+OWNERSHIP_C_SOURCE = r'''#include <genrecomp/genrecomp.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+@DECLARATIONS@
+static void (*const cases[])(void) = { @CASES@ };
+static uint8_t rom[0x10000], ram[0x10000];
+static void dump(const char *why) {
+    printf("%s SR=%04X SSP=%08X MARK=", why, (unsigned)m68k_get_sr(),
+           (unsigned)(g_m68k.flag_S ? g_m68k.a[7] : g_m68k.ssp));
+    for (int i = 0; i < 16; i++) printf("%02X", ram[i]);
+    printf("\n"); fflush(stdout);
+}
+uint8_t bus_read8(uint32_t a) { a &= 0xFFFFFF; return a >= 0xFF0000 ? ram[a & 0xFFFF] : (a < 0x10000 ? rom[a] : 0); }
+uint16_t bus_read16(uint32_t a) { return (uint16_t)(bus_read8(a) << 8 | bus_read8(a + 1)); }
+uint32_t bus_read32(uint32_t a) { return (uint32_t)bus_read16(a) << 16 | bus_read16(a + 2); }
+void bus_write8(uint32_t a, uint8_t v) { a &= 0xFFFFFF; if (a >= 0xFF0000) ram[a & 0xFFFF] = v; }
+void bus_write16(uint32_t a, uint16_t v) {
+    a &= 0xFFFFFF;
+    if (a == 0xFFFFFE) { dump("DONE"); exit(0); }
+    if (a == 0xFFFFFC) { recomp_m68k_interrupt((uint8_t)v); return; }
+    bus_write8(a, (uint8_t)(v >> 8)); bus_write8(a + 1, (uint8_t)v);
+}
+void bus_write32(uint32_t a, uint32_t v) { bus_write16(a, (uint16_t)(v >> 16)); bus_write16(a + 2, (uint16_t)v); }
+void bus_insn_begin(uint32_t pc) { (void)pc; }
+void bus_insn_end(uint32_t pc, unsigned extra) { (void)pc; (void)extra; }
+int main(int argc, char **argv) {
+    if (argc != 4) return 2;
+    FILE *file = fopen(argv[2], "rb");
+    if (!file || !fread(rom, 1, sizeof rom, file)) return 2;
+    fclose(file);
+    func_table_init(); m68k_address_error_reset();
+    cases[atoi(argv[1])]();
+    recomp_m68k_reset();
+    if (!strcmp(argv[3], "enter")) func_table_enter(g_m68k.pc);
+    func_table_call(g_m68k.pc);
+    dump("RETURNED_TO_HOST");
+    return 3;
+}
+'''
+
+
+def _code(*words):
+    return bytes.fromhex(''.join(words))
+
+
+def _mark(offset, value):
+    return _code(f'33FC {value:04X} 00FF {offset:04X}')   # move.w #value,$FF00xx.l
+
+
+_DONE = _code('33FC 0001 00FF FFFE', '60FE')              # move.w #1,$FFFFFE.l ; bra *
+_IRQ6 = _code('33FC 0006 00FF FFFC')                      # request IRQ level 6
+# Address error in the reset activation; the vector-3 handler skips the extra 8 bytes and THEN takes a
+# level-6 IRQ, so the interrupt activation is entered at exactly the A7 the vector-3 RTE is about to use.
+_V3_THEN_IRQ = {0x200: _code('46FC 2000', '41F9 00FF 0001', '3010'), 0x20C: _mark(2, 0x5678) + _DONE,
+                0x2E0: _code('508F') + _IRQ6 + _code('4E73')}
+# BSR to a shared exit that drops its own return word and RTEs through the exception frame.
+_SHARED_EXIT = _code('6100 0006', '4E71', '4E71', '588F', '4E73')
+
+# Whole-ROM return-ownership cases (reset PC $200). `expect` is (SR, SSP, MARK words at $FF0000) as left
+# by the unmodified Genesis Plus GX Musashi core running the same ROM; `fatal` cases are guest programs
+# the dispatcher must refuse. Case numbers follow the return-ownership design probes.
+OWNERSHIP_CASES = {
+    'T1 boot push + JMP + RTS': dict(
+        code={0x200: _code('2F3C 0000 0220', '4EF9 0000 0230'), 0x220: _mark(0, 0x1234) + _DONE,
+              0x230: _mark(2, 0x5678) + _code('4E75')},
+        seeds={'0x220': 'stage2'}, expect=('2700', '00FF8000', '12345678000000000000000000000000')),
+    'T1r boot push + RTR': dict(
+        code={0x200: _code('2F3C 0000 0220', '3F3C 0000', '4E77'), 0x220: _mark(0, 0x1234) + _DONE},
+        seeds={'0x220': 'stage2'}, expect=('2700', '00FF8000', '12340000000000000000000000000000')),
+    'T2 IRQ push + RTS': dict(
+        code={0x200: _code('46FC 2000') + _IRQ6 + _DONE, 0x240: _code('2F3C 0000 0250', '4E75'),
+              0x250: _mark(4, 0x1234) + _code('4E73')},
+        vectors={30: 0x240}, seeds={'0x250': 'irq_cont'},
+        expect=('2000', '00FF8000', '00000000123400000000000000000000')),
+    'T3 TRAP push + RTS': dict(
+        code={0x200: _code('4E40') + _DONE, 0x260: _code('2F3C 0000 0270', '4E75'),
+              0x270: _mark(6, 0x1234) + _code('4E73')},
+        vectors={32: 0x260}, seeds={'0x270': 'trap_cont'},
+        expect=('2700', '00FF8000', '00000000000012340000000000000000')),
+    'T4 boot RTE as set-SR-and-jump': dict(
+        code={0x200: _code('2F3C 0000 0280', '3F3C 2700', '4E73'), 0x280: _mark(8, 0x1234) + _DONE},
+        seeds={'0x280': 'after_rte'}, expect=('2700', '00FF8000', '00000000000000001234000000000000')),
+    'T11 boot SP reload above the entry A7': dict(
+        code={0x200: _code('4FF9 00FF 9000', '2F3C 0000 0220', '4EF9 0000 0230'),
+              0x220: _mark(0, 0x1234) + _DONE, 0x230: _mark(2, 0x5678) + _code('4E75')},
+        seeds={'0x220': 'stage2'}, expect=('2700', '00FF9000', '12345678000000000000000000000000')),
+    'T12 boot push of an unregistered continuation': dict(
+        code={0x200: _code('2F3C 0000 0300', '4EF9 0000 0230'), 0x230: _mark(2, 0x5678) + _code('4E75')},
+        fatal='unresolved RTS continuation'),
+    'T13 IRQ inner RTE': dict(
+        code={0x200: _code('46FC 2000') + _IRQ6 + _DONE,
+              0x240: _code('2F3C 0000 0250', '3F3C 2600', '4E73'), 0x250: _mark(4, 0x1234) + _code('4E73')},
+        vectors={30: 0x240}, seeds={'0x250': 'irq_cont'},
+        expect=('2000', '00FF8000', '00000000123400000000000000000000')),
+    'T14 IRQ bare RTS': dict(
+        code={0x200: _code('46FC 2000') + _IRQ6 + _DONE, 0x240: _mark(4, 0x1234) + _code('4E75')},
+        vectors={30: 0x240}, fatal='RTS popped the interrupt/exception entry stack'),
+    'T16 A7 alias pivot, push + RTS': dict(
+        ssp=0xFFFF8000,
+        code={0x200: _code('4FF9 00FF 7F00', '2F3C 0000 0220', '4EF9 0000 0230'),
+              0x220: _mark(0, 0x1234) + _DONE, 0x230: _mark(2, 0x5678) + _code('4E75')},
+        seeds={'0x220': 'stage2'}, expect=('2700', '00FF7F00', '12345678000000000000000000000000')),
+    'T17 IRQ stack switch across A7 aliases': dict(
+        code={0x200: _code('4FF9 FFFF 8000', '46FC 2000') + _IRQ6 + _mark(2, 0x5678) + _DONE,
+              0x240: _code('23CF 00FF 0100', '4FF9 00FF 6000', '2F3C 0000 0260', '3F3C 2600', '4E73'),
+              0x260: _mark(4, 0x1234) + _code('2E79 00FF 0100', '4E73')},
+        vectors={30: 0x240}, seeds={'0x260': 'irq_cont'},
+        expect=('2000', 'FFFF8000', '00005678123400000000000000000000')),
+    'T18 subroutine RTE returns with SR': dict(
+        code={0x200: _code('4EB9 0000 02A0'), 0x206: _mark(0, 0x1234) + _DONE, 0x2A0: _code('3F3C 2300', '4E73')},
+        expect=('2300', '00FF8000', '12340000000000000000000000000000')),
+    'T19 subroutine RTE as a jump': dict(
+        code={0x200: _code('4EB9 0000 02A0') + _DONE, 0x2A0: _code('2F3C 0000 02C0', '3F3C 2700', '4E73'),
+              0x2C0: _mark(0, 0x1234) + _DONE},
+        seeds={'0x2C0': 'after_rte'}, expect=('2700', '00FF7FFC', '12340000000000000000000000000000')),
+    'T20 IRQ leaves through a BSR shared exit': dict(
+        code={0x200: _code('46FC 2000') + _IRQ6 + _mark(2, 0x5678) + _DONE,
+              0x240: _mark(4, 0x1234) + _SHARED_EXIT},
+        vectors={30: 0x240}, expect=('2000', '00FF8000', '00005678123400000000000000000000')),
+    'T21 TRAP leaves through a BSR shared exit': dict(
+        code={0x200: _code('4E40') + _mark(2, 0x5678) + _DONE, 0x260: _mark(6, 0x1234) + _SHARED_EXIT},
+        vectors={32: 0x260}, expect=('2700', '00FF8000', '00005678000012340000000000000000')),
+    'T22 IRQ at the A7 of a pending vector-3 RTE': dict(
+        code={**_V3_THEN_IRQ, 0x240: _mark(4, 0x1234) + _code('4E73')},
+        vectors={30: 0x240, 3: 0x2E0}, seeds={'0x20C': 'after_fault'},
+        expect=('2000', '00FF8000', '00005678123400000000000000000000')),
+    'T23 IRQ shared exit at the A7 of a pending vector-3 RTE': dict(
+        code={**_V3_THEN_IRQ, 0x240: _mark(4, 0x1234) + _SHARED_EXIT},
+        vectors={30: 0x240, 3: 0x2E0}, seeds={'0x20C': 'after_fault'},
+        expect=('2000', '00FF8000', '00005678123400000000000000000000')),
+}
 
 
 class GenerationTests(unittest.TestCase):
@@ -2118,6 +2255,64 @@ int main(void) {
         self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
         run = subprocess.run([str(exe)], capture_output=True, text=True, timeout=15)
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+
+    def test_return_ownership_roms_execute_through_the_runtime(self):
+        """RTS/RTR/RTE ownership from generator CLI to runtime, entered by call and by enter."""
+        compiler = shutil.which('gcc') or shutil.which('clang')
+        if compiler is None:
+            self.skipTest('Return-ownership execution regression requires GCC or Clang')
+        roms, units = [], []
+        for index, case in enumerate(OWNERSHIP_CASES.values()):
+            rom = bytearray(0x1000)
+            struct.pack_into('>II', rom, 0, case.get('ssp', 0x00FF8000), 0x200)
+            for number, target in case.get('vectors', {}).items():
+                struct.pack_into('>I', rom, number * 4, target)
+            for address, raw in case['code'].items():
+                rom[address:address + len(raw)] = raw
+            roms.append(self.root / f'ownership{index}.bin')
+            roms[-1].write_bytes(rom)
+            config = self.root / f'ownership{index}.json'
+            config.write_text(json.dumps({'seeds': case.get('seeds', {}), 'code_ranges': [
+                [hex(a), hex(a + len(raw))] for a, raw in sorted(case['code'].items())]}))
+            output = self.root / f'ownership{index}'
+            # The real CLI entry point, in process: an interpreter per case dominates the test time.
+            argv = ['generate.py', str(roms[-1]), '-o', str(output), '-c', str(config)]
+            with mock.patch.object(sys, 'argv', argv), contextlib.redirect_stdout(io.StringIO()),                     warnings.catch_warnings():
+                warnings.simplefilter('ignore', ResourceWarning)   # main() does not close its config file
+                generate_main()
+            # Cases reuse function names, so each gets a translation unit with prefixed symbols.
+            names = re.findall(r'func_table_register\(0x\w+, (\w+)\)', (output / 'recomp_funcs.h').read_text())
+            unit = output / 'case_unit.c'
+            unit.write_text('#include <genrecomp/genrecomp.h>\n'
+                            + ''.join(f'#define {name} case{index}_{name}\n' for name in names)
+                            + ''.join(f'#include "{p.name}"\n' for p in sorted(output.glob('recomp_*.c')))
+                            + f'void register_case{index}(void) {{ recomp_register_all(); }}\n', encoding='utf-8')
+            units.append(str(unit))
+        source = self.root / 'ownership.c'
+        exe = self.root / ('ownership.exe' if sys.platform == 'win32' else 'ownership')
+        source.write_text(OWNERSHIP_C_SOURCE
+                          .replace('@DECLARATIONS@', ''.join(f'void register_case{i}(void);\n'
+                                                             for i in range(len(units))))
+                          .replace('@CASES@', ', '.join(f'register_case{i}' for i in range(len(units)))),
+                          encoding='utf-8')
+        repo = Path(__file__).resolve().parents[2]
+        build = subprocess.run([compiler, '-std=c17', '-O1', '-I', str(repo / 'include'), str(source), *units,
+                                str(repo / 'src/m68k.c'), str(repo / 'src/func_table.c'),
+                                str(repo / 'src/address_error.c'), '-o', str(exe)],
+                               capture_output=True, text=True, timeout=120)
+        self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
+        for index, (name, case) in enumerate(OWNERSHIP_CASES.items()):
+            for entry in ('call', 'enter'):
+                with self.subTest(name, entry=entry):
+                    run = subprocess.run([str(exe), str(index), str(roms[index]), entry],
+                                         capture_output=True, text=True, timeout=15)
+                    if 'fatal' in case:
+                        self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
+                        self.assertIn(f'genrecomp: fatal dispatch error: {case["fatal"]}', run.stderr)
+                    else:
+                        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+                        self.assertEqual(run.stdout.strip(),
+                                         'DONE SR={} SSP={} MARK={}'.format(*case['expect']))
 
     def test_chk_emits_a_synchronous_vector_6_with_signed_compare_and_single_bound_read(self):
         post = self._translate_raw('4198', 0x1000)   # CHK.W (A0)+,D0

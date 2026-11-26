@@ -269,12 +269,32 @@ taken, D registers and CCR unchanged, and no RMW write. For `(An)+` the aligned 
 after the read. A faulting MOVE write stacks the CCR already updated from the source
 (GPGX-observed); a faulting read leaves registers and flags untouched.
 
-`RTE` is emitted as the privilege guard plus one seam, `{ m68k_rte(); return; }`: the owner of a
-pending vector-3 frame pops it and resumes the same dispatch frame at the stacked PC (which must be a
-registered entry); a `func_table_call`-entered activation that owns nothing (the legacy IRQ/TRAP
-adapters' handler activations) behaves exactly like the old `return;`; a JSR/BSR subroutine or
-code outside dispatch is fatal. See `include/genrecomp/address_error.h` for frame layout and
-lifecycle. Not claimed: frame-write bus order or SSW details beyond the local evidence.
+`RTE` is emitted as the privilege guard plus one seam, `{ m68k_rte(); return; }`. The generator
+does not decide what the `RTE` means; the runtime does, by dispatch activation:
+
+- **Vector-3 owner.** The activation owning a pending vector-3 frame pops it and resumes the same
+  dispatch frame at the stacked PC, which must be a registered entry.
+- **Exact return anchors.** Every other activation returns to C code only when a pop consumes its
+  anchor: one stack slot, compared as a 24-bit address plus supervisor/user bank, never by address
+  range. A `func_table_call` activation or a legacy interrupt adapter returns on an `RTE` with A7
+  exactly at its entry A7, and a synchronous exception handler on an `RTE` at or above its frame.
+  None of these reads the frame there: the host keeps SR and A7, and an adapter restores its own.
+- **Subroutines.** In a JSR/BSR activation, an `RTE` whose popped PC is the expected return goes
+  back to the caller with the popped SR (`move.w #sr,-(sp) ; rte`). An `RTE` that consumes an older
+  activation's anchor unwinds to it, which covers a handler leaving through a BSR'd shared exit.
+- **Transfers.** Any other `RTE` (a `func_table_enter` activation has no anchor of its own) is the
+  architectural instruction: pop SR and PC, save SSP, apply SR and continue at PC in the same
+  activation.
+- **Fail closed:** `RTE` outside dispatch; user mode or an odd stack on a path that reads the frame;
+  an odd or unregistered continuation; a frame overlapping a host, interrupt or exception anchor; an
+  unwind across host/adapter C code or a pending vector-3 frame; and a pending vector-3 frame
+  returned by an activation that does not own it, unless that A7 is the entry anchor of a younger
+  activation (an interrupt taken after the handler skipped the extra 8 bytes).
+
+The full `RTS`/`RTR`/`RTE` rules and known limits are in
+[recomp-runtime.md](recomp-runtime.md#returns-from-activations-without-a-frame). See
+`include/genrecomp/address_error.h` for the vector-3 frame layout and lifecycle. Not claimed:
+frame-write bus order or SSW details beyond the local evidence.
 
 ## Synchronous exceptions: supported set and limits
 
@@ -297,8 +317,10 @@ through the stacked PC and the redirect.
 
 Fail-closed (stderr diagnostic, exit 1; covered by the `sync_exception_*` CTest cases): no dispatch
 activation or an unwind barrier, odd SSP, odd or unregistered handler vector, a handler that returns
-without `RTE`, an odd or unregistered `RTE` continuation, and `RTE` inside a JSR/BSR subroutine
-activation. Nested exceptions, a handler that JSRs into code that traps, a tail-jumping handler, a
+without `RTE`, and an odd or unregistered `RTE` continuation. An `RTS` that pops at or above the
+exception frame and an `RTE` overlapping it from below are also fatal (`return_ownership_*` CTest
+cases). `RTE` inside a JSR/BSR subroutine is not refused as such: it follows the ownership rules
+above. Nested exceptions, a handler that JSRs into code that traps, a tail-jumping handler, a
 TRAP inside an IRQ handler activation, an address error inside a sync handler, a sync exception
 inside a vector-3 handler and a handler that edits the stacked SR were probed with the runtime and
 behaved correctly (probes in the Scratch investigation, not all promoted to tests).
