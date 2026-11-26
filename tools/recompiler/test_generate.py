@@ -279,8 +279,9 @@ OWNERSHIP_CASES = {
               0x230: _mark(2, 0x5678) + _code('4E75')},
         seeds={'0x220': 'stage2'}, expect=('2700', '00FF8000', '12345678000000000000000000000000')),
     'T1r boot push + RTR': dict(
-        code={0x200: _code('2F3C 0000 0220', '3F3C 0000', '4E77'), 0x220: _mark(0, 0x1234) + _DONE},
-        seeds={'0x220': 'stage2'}, expect=('2700', '00FF8000', '12340000000000000000000000000000')),
+        code={0x200: _code('2F3C 0000 0220', '3F3C A515', '4E77'),
+              0x220: _code('40F9 00FF 0002') + _mark(0, 0x1234) + _DONE},  # Capture SR before MOVE changes CCR.
+        seeds={'0x220': 'stage2'}, expect=('2710', '00FF8000', '12342715000000000000000000000000')),
     'T2 IRQ push + RTS': dict(
         code={0x200: _code('46FC 2000') + _IRQ6 + _DONE, 0x240: _code('2F3C 0000 0250', '4E75'),
               0x250: _mark(4, 0x1234) + _code('4E73')},
@@ -2136,6 +2137,7 @@ int main(void) {
             ('c1f82001', 4, 'm68k_read16('), ('c1f900002001', 6, 'm68k_read16('),
             ('c1fa0001', 2, 'm68k_read16_program('), ('c1fb0001', 2, 'm68k_read16_program('),
             ('4e50fff8', 0, 'm68k_address_error('), ('4e58', 4, 'm68k_read32('),
+            ('4e77', 2, 'm68k_read16_postinc(7)'),
             ('4850', 0, 'm68k_write32_predec('), ('48782004', 0, 'm68k_write32_predec('),
             ('d050', 2, 'm68k_read16('), ('d090', 2, 'm68k_read32('), ('d0a0', 2, 'm68k_read32_predec('),
             ('06500001', 4, 'm68k_read16('), ('069000000001', 6, 'm68k_read32('),
@@ -2270,6 +2272,7 @@ int main(void) {
             spec('unlk a0 sup', '4e58', 0x2001, 4, address=0x2001),
             spec('unlk a0 user', '4e58', 0x2001, 4, address=0x2001, user=True),
             spec('unlk a7 user', '4e5f', 0x2000, 4, address=0x3001, user=True, usp=0x3001, usp_fault=0x3001),
+            spec('rtr odd user sp', '4e77', 0x2000, 2, address=0x2001, user=True, usp=0x2001),
             spec('link a0 user', '4e50fff8', 0x2000, 0, a0_fault=0x2FFD, address=0x2FFD, rw='w', user=True, usp=0x3001, usp_fault=0x3001),
             spec('link a7 user', '4e57fff8', 0x2000, 0, address=0x2FFD, rw='w', user=True, usp=0x3001, usp_fault=0x2FFD),
             spec('pea (a0) user', '4850', 0x2000, 0, address=0x2FFD, rw='w', user=True, usp=0x3001, usp_fault=0x2FFD),

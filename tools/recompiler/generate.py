@@ -388,6 +388,10 @@ class M68KTranslator:
             # Any other RTE pops SR/PC and tails there. Unresolved or unsafe cases are fatal.
             return self._privilege_guard(addr, '{ m68k_rte(); return; }') + ' /* RTE */'
         if mnemonic == 'rtr':
+            if self.checked_access and addr is not None:
+                meta = self._address_error_meta(addr, 0x4E77, 2)
+                return (f'{{ {meta} uint16_t _sr = m68k_read16_postinc(7); '
+                        'm68k_set_ccr((uint8_t)_sr); func_table_rts(); return; }')
             return '{ uint16_t _sr = bus_read16(g_m68k.a[7]); g_m68k.a[7] += 2; m68k_set_ccr((uint8_t)_sr); func_table_rts(); return; }'
 
         # Conditional branches
