@@ -1,133 +1,137 @@
 # genrecomp
 
-A static recompiler and runtime for Sega Mega Drive / Genesis games.
+A static recompiler for Sega Mega Drive / Genesis games.
 
-Instead of emulating the 68000 CPU at runtime, `genrecomp` disassembles a ROM's 68000 machine code ahead of time and translates it into native C. That generated C is compiled and linked against `genrecomp`, which provides the rest of the console (VDP, YM2612/PSG sound, Z80, controllers, windowing, and headless recording) via [Genesis Plus GX](https://github.com/ekeeke/Genesis-Plus-GX).
+Instead of emulating the Motorola 68000 CPU while a game is running, `genrecomp` translates the game's machine code into C ahead of time. That C is then compiled into a native executable.
 
-This is [spec-chum's fork](https://github.com/spec-chum/genrecomp) of [sp00nznet/genrecomp](https://github.com/sp00nznet/genrecomp) (original upstream README preserved at [docs/README-upstream.md](docs/README-upstream.md)). No ROMs, game assets, or generated game source are included in this repository — you supply your own ROM locally.
+The rest of the Mega Drive hardware, including graphics, sound, Z80 and controllers, is handled by [Genesis Plus GX](https://github.com/ekeeke/Genesis-Plus-GX).
 
-## What works
+This is my fork of [sp00nznet/genrecomp](https://github.com/sp00nznet/genrecomp). The original README is available in [docs/README-upstream.md](docs/README-upstream.md).
 
-- **Verified Mega Drive games on this fork:**
-  - **Altered Beast** — boots, plays, and passes scripted replay verification, including guarded RAM-resident DMA code.
-  - **Fire Shark (USA)** — boots, plays, and passes multi-thousand-frame scripted replay verification.
-  - **Sonic the Hedgehog** — reaches gameplay including Labyrinth Zone with live audio and mid-screen H-interrupt underwater palette splits.
-- **Upstream titles** (verified on [sp00nznet/genrecomp](https://github.com/sp00nznet/genrecomp), not yet re-verified on this fork): **Jerry Glanville's Pigskin Footbrawl** and **General Chaos**.
-- **Core capabilities:** 68000-to-C translation with fail-fast diagnostics, RAM-code support with runtime guards, synchronous exceptions and operand-side address errors, level-4 H-interrupts with opt-in per-line rendering, SDL2 window/gamepad/audio output, and an interpreter-backed reference runner (`genrecomp_ref`) for comparison.
+**Development is AI-driven**, with AI coding agents handling much of the implementation, testing and code review. The project is developed iteratively, with changes checked against Genesis Plus GX, WinUAE and other 68000 test suites, as well as real game testing.
 
-## Prerequisites
+## What works?
 
-- **Runtime & reference runner:** Git, CMake 3.16+, a C17 compiler (Visual Studio 2022 or MSYS2 UCRT64 GCC on Windows; GCC or Clang on Linux), and SDL2 2.x (`vcpkg` on Windows, `libsdl2-dev` on Linux).
-- **Recompiler (`tools/recompiler/`):** Python 3.10+ with Capstone 5.0.6 patched with `tools/recompiler/capstone-5.0.6-btst.patch` (see [docs/recompiler.md](docs/recompiler.md)).
-- **Optional:** `ffmpeg` on `PATH` for `--record`.
-- **Your own Mega Drive / Genesis ROM.**
+The following games have been tested on this fork:
 
-## Build
+- **Altered Beast** — Boots and plays, including RAM-resident DMA code.
+- **Fire Shark (USA)** — Boots and plays, with extended replay testing.
+- **Sonic the Hedgehog** — Tested using a patched ROM through Labyrinth Zone, including audio and H-interrupt palette effects.
 
-Clone with the Genesis Plus GX submodule:
+The original project also supports **Jerry Glanville's Pigskin Footbrawl** and **General Chaos**, although I haven't re-tested those on this fork.
+
+There's also a reference runner that uses Genesis Plus GX's original 68000 emulator, which is useful for comparing behaviour against the recompiled games.
+
+## Building
+
+You'll need:
+
+- Git, CMake 3.16+ and a C17 compiler.
+- SDL2 development libraries.
+- Python 3.10+ and a patched Capstone 5.0.6 for recompiling ROMs.
+- Your own Mega Drive ROM files.
+
+The Capstone patch is included in `tools/recompiler/`. See [docs/recompiler.md](docs/recompiler.md) for setup details.
+
+Clone the repository, including its submodules:
 
 ```bash
 git clone --recursive https://github.com/spec-chum/genrecomp.git
 cd genrecomp
 ```
 
-If you already cloned without `--recursive`, run `git submodule update --init`.
+### Windows
 
-### Quick setup scripts
+Run `Setup.cmd` for guided setup, or build manually using Visual Studio 2022 with SDL2 installed through vcpkg.
 
-- **Windows:** double-click `Setup.cmd` (checks prerequisites, asks before installing anything, builds, and runs tests).
-- **Linux:** `./setup.sh` (or `./setup.sh --yes path/to/rom.gen`).
-
-### Manual build
-
-**Windows (MSVC + vcpkg):**
-
-```pwsh
-C:\vcpkg\vcpkg.exe install sdl2:x64-windows
-cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DCMAKE_TOOLCHAIN_FILE=C:/vcpkg/scripts/buildsystems/vcpkg.cmake
-cmake --build build --config Release
-ctest --test-dir build -C Release --output-on-failure
-```
-
-**Windows (MSYS2 UCRT64 + Ninja, from Git Bash):**
+For an MSYS2 UCRT64 build, use:
 
 ```bash
 UCRT64_BIN=/c/msys64/ucrt64/bin bash build-local.sh
 ```
 
-**Linux:**
+### Linux
+
+Install the required build packages (Debian/Ubuntu example):
 
 ```bash
-sudo apt-get install -y build-essential cmake libsdl2-dev
+sudo apt-get install build-essential cmake libsdl2-dev
+```
+
+Then build:
+
+```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
 ctest --test-dir build --output-on-failure
 ```
 
-## Usage
+You can also use `./setup.sh` for guided setup.
 
-### Reference runner
+## Running a ROM
 
-Run a ROM on the interpreter-backed reference runner (useful as a baseline when bringing up a title):
-
-```bash
-# Windowed
-./build/genrecomp_ref path/to/your.bin
-
-# Headless smoke test with video recording
-./build/genrecomp_ref --headless --frames 600 --record smoke.mp4 path/to/your.bin
-```
-
-On Windows MSVC builds, the executable is `build\Release\genrecomp_ref.exe` (or `build\local\genrecomp_ref.exe` with `build-local.sh`).
-
-### Generating C from a ROM
+The simplest way to try a game is with the reference runner:
 
 ```bash
-python tools/recompiler/generate.py path/to/your.bin -o build/my-game -c path/to/recomp.json
+./build/genrecomp_ref path/to/game.bin
 ```
 
-Link the generated C files and a small host `main.c` against `genrecomp` (see [examples/minimal/main.c](examples/minimal/main.c) and [docs/recompiler.md](docs/recompiler.md)).
+For a headless test:
 
-### Common runtime flags
-
-Both `genrecomp_ref` and recompiled title binaries accept:
-
-```text
---headless              no window, audio device, or frame pacing
---record out.mp4        pipe video frames to ffmpeg
---frames N              exit after N frames
---press F:BTN[:LEN]     hold BTN (e.g. START, A+RIGHT) from frame F for LEN frames
---ram-dump DIR[:N]      dump RAM and VDP state every N frames
+```bash
+./build/genrecomp_ref --headless --frames 600 path/to/game.bin
 ```
 
-## Limitations
+On Windows, the executable location depends on your build configuration, typically `build/Release/genrecomp_ref.exe` or `build/local/genrecomp_ref.exe`.
 
-- **Not zero-config:** Every title still needs a small `recomp.json` config for indirect jump tables, unreached entry points, and any RAM-resident code.
-- **Approximate timing:** Instruction timing is estimated from bus accesses and DMA completes immediately. Cycle-exact DMA and mid-frame raster tricks that depend on exact bus timing are not modelled.
-- **Unsupported rare 68000 features:** `STOP`, `TAS`, `TRAPV`, `RESET`, Trace mode, bus errors (vector 2), and odd instruction-fetch faults are not implemented. Cooperative task switchers that `RTS` into unregistered mid-function addresses fail closed.
-- **Recording is video-only:** Live audio plays in windowed runs, but `--record` only writes video.
-- **No 68000 interpreter fallback:** Recompiled titles run generated C only.
+### Recompiling a game
+
+Once you've prepared a configuration for a ROM, generate the C code with:
+
+```bash
+python tools/recompiler/generate.py path/to/game.bin -o build/my-game -c path/to/recomp.json
+```
+
+The generated files can then be compiled and linked against the `genrecomp` runtime.
+
+See [docs/recompiler.md](docs/recompiler.md) and [examples/minimal/main.c](examples/minimal/main.c) for more details.
+
+**This isn't a drop-in solution for every Mega Drive game.** Each game currently needs some configuration to identify indirect code entry points and other things that can't reliably be discovered through static analysis.
+
+## Current limitations
+
+There's still work to do:
+
+- Timing isn't cycle-perfect, particularly around DMA and certain raster effects.
+- Some unusual 68000 features and exception cases aren't supported.
+- Games using complex dynamic code or task switching may need additional work.
+- Recording currently captures video only, although live audio works.
+- Recompiled games don't fall back to a 68000 interpreter when they encounter unsupported code.
+
+The aim is to improve compatibility as more games are tested, rather than claim that every Mega Drive ROM will work.
+
+See [ROADMAP.md](ROADMAP.md) for what's planned.
 
 ## Documentation
 
-- [docs/architecture.md](docs/architecture.md) — system layout and frame data flow
-- [docs/recompiler.md](docs/recompiler.md) — recompiler usage, Capstone patch setup, title configs, and exception/address-error matrix
-- [docs/recomp-runtime.md](docs/recomp-runtime.md) — runtime behaviour, H-interrupts, line rendering, and timing notes
-- [docs/memory_map.md](docs/memory_map.md) — Mega Drive 68000 address space
-- [docs/cpu-validation.md](docs/cpu-validation.md) — native regressions and external 68000 test vector runners
-- [ROADMAP.md](ROADMAP.md) — upcoming work and deferred items
+More technical information is available in:
 
-## License
+- [Architecture](docs/architecture.md)
+- [Recompiler setup and usage](docs/recompiler.md)
+- [Runtime behaviour](docs/recomp-runtime.md)
+- [Mega Drive memory map](docs/memory_map.md)
+- [CPU validation](docs/cpu-validation.md)
 
-`genrecomp`'s own code is [MIT](LICENSE) licensed. It links against Genesis Plus GX, whose licence forbids selling or commercial use, so **any binary built with `genrecomp` is non-commercial**. See [NOTICE](NOTICE) for full third-party licence details.
+## Licence and credits
 
-## Credits
+The original `genrecomp` code is MIT licensed. It uses Genesis Plus GX, which has non-commercial licensing restrictions. See [LICENSE](LICENSE) and [NOTICE](NOTICE) for the relevant terms.
 
-- **Original project:** [sp00nznet/genrecomp](https://github.com/sp00nznet/genrecomp)
+Thanks to the original [genrecomp](https://github.com/sp00nznet/genrecomp) author and the developers of the following projects:
+
 - **Genesis Plus GX:** Charles MacDonald, Eke-Eke, and contributors
 - **Musashi 68000 core** (reference runner / validation): Karl Stenerud
 - **Nuked OPN2** (YM2612, inside Genesis Plus GX): Alexey Khokholov
-- **WinUAE** (68000 cycle-exact reference & `cputester` used for CPU validation): Toni Wilen and contributors
+- **WinUAE** (68000 cycle-exact reference and `cputester` used for CPU validation): Toni Wilen and contributors
 - **SingleStepTests/m68000** (external 68000 instruction test vectors): [SingleStepTests/m68000](https://github.com/SingleStepTests/m68000)
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for contribution guidelines.
+No ROMs or commercial game assets are included. You'll need to supply your own.
