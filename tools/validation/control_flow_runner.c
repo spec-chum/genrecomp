@@ -1,0 +1,378 @@
+/* Sparse, isolated architectural bus and control-transfer probes for generated
+ * SingleStepTests control-flow cases. No Mega Drive hardware, instruction
+ * interpreter or expected-value reads during execution. cf-cases.h is generated
+ * under build/validation by check_control_flow.py.
+ *
+ * Generated code never reaches real targets. The harness defines the transfer
+ * entry points it calls and records where execution would continue:
+ *   func_table_tail / func_table_call   record the target only (no state effect).
+ *   func_table_jsr / func_table_rts /
+ *   m68k_rte / m68k_sync_exception      record, register a probe at the destination,
+ *                                       then run the PRODUCTION implementation, so
+ *                                       pushes, pops, SR/bank changes and exception
+ *                                       frames are genrecomp's own.
+ * src/func_table.c and src/address_error.c are compiled with those names prefixed
+ * rt_ (see check_control_flow.py). The destination is read back from the probe the
+ * production dispatcher actually enters.
+ *
+ * Usage: cf-vectors [failures.jsonl]
+ * stdout: one JSON summary. failures.jsonl: observed state of every failing case.
+ * Exit: 0 all passed, 1 failures, 2 harness error. A fatal runtime diagnostic
+ * exits through the runtime; the atexit hook names the case.
+ */
+#include <genrecomp/m68k.h>
+#include <genrecomp/bus.h>
+#include <genrecomp/func_table.h>
+#include <genrecomp/address_error.h>
+#include <setjmp.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+M68kContext g_m68k;
+
+/* Production implementations, renamed at compile time. */
+uint32_t rt_func_table_logical_pc(uint32_t physical);
+bool rt_func_table_jsr(uint32_t m68k_addr, uint32_t ret);
+void rt_func_table_rts(void);
+void rt_m68k_rte(void);
+bool rt_m68k_sync_exception(uint8_t vector, uint32_t stacked_pc, uint32_t inline_pc);
+
+enum { ROUTE_TAIL = 1, ROUTE_CALL = 2, ROUTE_LOCAL = 4, ROUTE_FALL = 8,
+       ROUTE_JSR = 16, ROUTE_RTS = 32, ROUTE_RTE = 64, ROUTE_EXCEPTION = 128 };
+
+typedef struct {
+    uint32_t address;
+    uint8_t value, after, initialized;
+    uint8_t mask;             /* Defined bits of the resulting byte. */
+    unsigned reads, writes;   /* Architectural operand access counts. */
+} Cell;
+typedef struct {
+    uint32_t before[16], after[16];
+    uint16_t sr_before, sr_after, flag_mask, opcode;
+    unsigned index, variant, operation, offset, count;
+    uint32_t usp, ssp, usp_after, ssp_after;
+    uint32_t entry;           /* Raw logical instruction address. */
+    uint32_t next_pc;         /* Expected raw logical continuation. */
+    unsigned vector;          /* Expected exception vector, 0 if none. */
+    uint32_t stacked_pc;      /* Expected inline continuation of that exception. */
+    unsigned routes;          /* Allowed ROUTE_* bits. */
+} Case;
+
+/* What the emitted code did. */
+static struct {
+    unsigned transfers, routes, vector;
+    uint32_t next_pc, stacked_pc, inline_pc;
+    bool have_next, dispatch_expected;
+} seen;
+
+enum { ESCAPE_DONE = 1, ESCAPE_FAULT = 2 };
+static jmp_buf escape;
+static char raised[96];
+static uint32_t probe_key;
+
+static _Noreturn void fault(const char *what, uint32_t value) {
+    snprintf(raised, sizeof(raised), "%s %08X", what, (unsigned)value);
+    longjmp(escape, ESCAPE_FAULT);
+}
+
+static void note(unsigned route) { seen.transfers++; seen.routes |= route; }
+static void note_target(unsigned route, uint32_t target) {
+    note(route);
+    seen.next_pc = target;
+    seen.have_next = true;
+}
+
+/* Entered by the production dispatcher: it has set the logical-PC bias. */
+static void probe(void) {
+    seen.next_pc = rt_func_table_logical_pc(probe_key);
+    seen.have_next = true;
+    longjmp(escape, ESCAPE_DONE);
+}
+static void expect_dispatch(uint32_t raw) {
+    probe_key = raw & 0xFFFFFFu;
+    func_table_register(probe_key, probe);
+    seen.dispatch_expected = true;
+}
+
+/* --- Stubs for the entry points generated code calls ------------------------ */
+uint32_t func_table_logical_pc(uint32_t physical) { return rt_func_table_logical_pc(physical); }
+void func_table_tail(uint32_t m68k_addr) { note_target(ROUTE_TAIL, m68k_addr); }
+bool func_table_call(uint32_t m68k_addr) { note_target(ROUTE_CALL, m68k_addr); return true; }
+
+static uint32_t peek32(uint32_t address);
+
+bool func_table_jsr(uint32_t m68k_addr, uint32_t ret) {
+    note(ROUTE_JSR);
+    expect_dispatch(m68k_addr);
+    return rt_func_table_jsr(m68k_addr, ret);
+}
+void func_table_rts(void) {
+    note(ROUTE_RTS);
+    expect_dispatch(peek32(g_m68k.a[7]));
+    rt_func_table_rts();
+}
+void m68k_rte(void) {
+    note(ROUTE_RTE);
+    /* Conditions the runtime treats as fatal: report them per case instead. */
+    if (!g_m68k.flag_S) fault("RTE reached the runtime in user mode, A7", g_m68k.a[7]);
+    if (g_m68k.a[7] & 1u) fault("RTE reached the runtime with odd A7", g_m68k.a[7]);
+    uint32_t target = peek32(g_m68k.a[7] + 2u);
+    if (target & 1u) fault("RTE popped an odd PC", target);
+    expect_dispatch(target);
+    rt_m68k_rte();
+}
+bool m68k_sync_exception(uint8_t vector, uint32_t stacked_pc, uint32_t inline_pc) {
+    note(ROUTE_EXCEPTION);
+    seen.vector = vector;
+    seen.stacked_pc = stacked_pc;
+    seen.inline_pc = inline_pc;
+    uint32_t sp = g_m68k.flag_S ? g_m68k.a[7] : g_m68k.ssp;
+    if (sp & 1u) fault("exception entry with odd SSP", sp);
+    uint32_t handler = peek32((uint32_t)vector * 4u);
+    if (handler & 1u) fault("odd exception handler", handler);
+    expect_dispatch(handler);
+    return rt_m68k_sync_exception(vector, stacked_pc, inline_pc);
+}
+/* check_control_flow.py skips reference address errors, so reaching this is a failure. */
+_Noreturn void m68k_address_error(uint32_t a, bool read, bool program) {
+    snprintf(raised, sizeof(raised), "address error %s %08X%s", read ? "read" : "write",
+             (unsigned)a, program ? " (program)" : "");
+    longjmp(escape, ESCAPE_FAULT);
+}
+/* Timed emission is not enabled. */
+void bus_insn_begin(uint32_t pc) { fault("unexpected bus_insn_begin", pc); }
+void bus_insn_end(uint32_t pc, unsigned extra) { (void)extra; fault("unexpected bus_insn_end", pc); }
+
+/* --- Markers used by the local-goto variant --------------------------------- */
+static void cf_fallthrough(uint32_t physical) {
+    note_target(ROUTE_FALL, rt_func_table_logical_pc(physical));
+}
+static void cf_local(uint32_t key) { note_target(ROUTE_LOCAL, rt_func_table_logical_pc(key)); }
+
+#define READ_HELPERS(bits, bytes) \
+static inline uint##bits##_t _postinc##bits(int n) { \
+    uint##bits##_t v = bus_read##bits(g_m68k.a[n]); \
+    g_m68k.a[n] += (bytes == 1 && n == 7) ? 2 : bytes; return v; \
+} \
+static inline uint##bits##_t _predec##bits(int n) { \
+    g_m68k.a[n] -= (bytes == 1 && n == 7) ? 2 : bytes; \
+    return bus_read##bits(g_m68k.a[n]); \
+}
+READ_HELPERS(8, 1)
+READ_HELPERS(16, 2)
+READ_HELPERS(32, 4)
+
+#include "cf-cases.h"
+
+/* --- Sparse bus ------------------------------------------------------------- */
+static Cell *memory;
+static unsigned *read_counts, *write_counts;
+static unsigned cell_count, bus_errors;
+#define STRAY_LIMIT 8
+static struct { uint32_t address; const char *kind; } stray[STRAY_LIMIT];
+
+static void bus_error(uint32_t address, const char *kind) {
+    if (bus_errors < STRAY_LIMIT) { stray[bus_errors].address = address; stray[bus_errors].kind = kind; }
+    bus_errors++;
+}
+static int lookup_cell(uint32_t address) {
+    address &= 0xFFFFFF;
+    for (unsigned i = 0; i < cell_count; i++)
+        if (memory[i].address == address) return (int)i;
+    return -1;
+}
+/* Harness-only look-ahead to place a probe: not counted, never changes state.
+ * A wrong address yields zero here and is reported by the real access. */
+static uint32_t peek32(uint32_t address) {
+    uint32_t value = 0;
+    for (unsigned n = 0; n < 4; n++) {
+        int cell = lookup_cell(address + n);
+        value = (value << 8) | (cell < 0 || !memory[cell].initialized ? 0u : memory[cell].value);
+    }
+    return value;
+}
+uint8_t bus_read8(uint32_t address) {
+    int cell = lookup_cell(address);
+    if (cell < 0) { bus_error(address & 0xFFFFFF, "unmapped read"); return 0; }
+    read_counts[cell]++;
+    if (!memory[cell].initialized) bus_error(address & 0xFFFFFF, "uninitialised read");
+    return memory[cell].value;
+}
+uint16_t bus_read16(uint32_t address) {
+    if (address & 1) bus_error(address & 0xFFFFFF, "odd word read");
+    uint16_t high = bus_read8(address);
+    return (uint16_t)((high << 8) | bus_read8(address + 1));
+}
+uint32_t bus_read32(uint32_t address) {
+    uint32_t high = bus_read16(address);
+    return (high << 16) | bus_read16(address + 2);
+}
+void bus_write8(uint32_t address, uint8_t value) {
+    int cell = lookup_cell(address);
+    if (cell < 0) { bus_error(address & 0xFFFFFF, "unmapped write"); return; }
+    write_counts[cell]++;
+    memory[cell].value = value;
+    memory[cell].initialized = 1;
+}
+void bus_write16(uint32_t address, uint16_t value) {
+    if (address & 1) bus_error(address & 0xFFFFFF, "odd word write");
+    bus_write8(address, (uint8_t)(value >> 8));
+    bus_write8(address + 1, (uint8_t)value);
+}
+void bus_write32(uint32_t address, uint32_t value) {
+    bus_write16(address, (uint16_t)(value >> 16));
+    bus_write16(address + 2, (uint16_t)value);
+}
+
+/* --- Execution -------------------------------------------------------------- */
+static const Case *current;
+
+static void report_exit(void) {
+    if (current)
+        fprintf(stderr, "runner exited inside case index=%u variant=%u opcode=%04X\n",
+                current->index, current->variant, current->opcode);
+}
+
+static void activation(void) {
+    execute(current->operation);
+    /* RTS/RTE leave a tail target for the production dispatcher, which then enters
+     * the probe. Everything else ends the case here. */
+    if (seen.dispatch_expected) return;
+    longjmp(escape, ESCAPE_DONE);
+}
+
+/* False if the emitted code or a runtime precondition faulted. The activation is
+ * a frameless top-level one, so every pop is a guest transfer. */
+static bool run(void) {
+    int code = setjmp(escape);
+    if (code) return code == ESCAPE_DONE;
+    func_table_init();
+    func_table_register(current->entry, activation);
+    func_table_enter(current->entry);
+}
+
+typedef struct { int next_pc, route, registers, stacks, flags, memory, access, exception; } Verdict;
+#define CATEGORIES 8
+static const char *const category_names[CATEGORIES] = {
+    "next_pc", "route", "registers", "stack_pointers", "flags", "memory", "access", "exception"};
+
+static void record(FILE *out, const Case *test, const int *set, uint32_t usp, uint32_t ssp) {
+    fprintf(out, "{\"index\":%u,\"variant\":%u,\"categories\":[", test->index, test->variant);
+    for (unsigned n = 0, first = 1; n < CATEGORIES; n++)
+        if (set[n]) { fprintf(out, "%s\"%s\"", first ? "" : ",", category_names[n]); first = 0; }
+    fprintf(out, "],\"exception\":\"%s\",\"control\":{\"transfers\":%u,\"routes\":%u,\"allowed_routes\":%u,",
+            set[7] ? raised : "", seen.transfers, seen.routes, test->routes);
+    if (seen.have_next) fprintf(out, "\"next_pc\":%u,", (unsigned)seen.next_pc);
+    else fprintf(out, "\"next_pc\":null,");
+    fprintf(out, "\"expected_next_pc\":%u,\"vector\":%u,\"expected_vector\":%u,\"stacked_pc\":%u,"
+            "\"inline_pc\":%u,\"expected_stacked_pc\":%u},\"actual\":{",
+            (unsigned)test->next_pc, seen.vector, test->vector, (unsigned)seen.stacked_pc,
+            (unsigned)seen.inline_pc, (unsigned)test->stacked_pc);
+    for (int n = 0; n < 8; n++) fprintf(out, "\"d%d\":%u,", n, (unsigned)g_m68k.d[n]);
+    for (int n = 0; n < 8; n++) fprintf(out, "\"a%d\":%u,", n, (unsigned)g_m68k.a[n]);
+    fprintf(out, "\"usp\":%u,\"ssp\":%u,\"sr\":%u},\"memory\":[", (unsigned)usp, (unsigned)ssp,
+            (unsigned)m68k_get_sr());
+    for (unsigned n = 0, first = 1; n < cell_count; n++)
+        if ((memory[n].value ^ memory[n].after) & memory[n].mask) {
+            fprintf(out, "%s{\"address\":%u,\"actual\":%u,\"expected\":%u,\"mask\":%u}", first ? "" : ",",
+                    (unsigned)memory[n].address, memory[n].value, memory[n].after, memory[n].mask);
+            first = 0;
+        }
+    fprintf(out, "],\"access\":[");
+    for (unsigned n = 0, first = 1; n < cell_count; n++)
+        if (read_counts[n] != memory[n].reads || write_counts[n] != memory[n].writes) {
+            fprintf(out, "%s{\"address\":%u,\"reads\":%u,\"expected_reads\":%u,\"writes\":%u,"
+                    "\"expected_writes\":%u}", first ? "" : ",", (unsigned)memory[n].address,
+                    read_counts[n], memory[n].reads, write_counts[n], memory[n].writes);
+            first = 0;
+        }
+    fprintf(out, "],\"stray\":[");
+    for (unsigned n = 0; n < bus_errors && n < STRAY_LIMIT; n++)
+        fprintf(out, "%s{\"address\":%u,\"kind\":\"%s\"}", n ? "," : "",
+                (unsigned)stray[n].address, stray[n].kind);
+    fprintf(out, "]}\n");
+}
+
+int main(int argc, char **argv) {
+    static FILE *failures;
+    if (argc > 1 && !(failures = fopen(argv[1], "w"))) { perror(argv[1]); return 2; }
+    const unsigned total = sizeof(cases) / sizeof(cases[0]);
+    unsigned capacity = 0;
+    for (unsigned i = 0; i < total; i++)
+        if (cases[i].count > capacity) capacity = cases[i].count;
+    memory = malloc(capacity * sizeof(*memory));
+    read_counts = malloc(capacity * sizeof(*read_counts));
+    write_counts = malloc(capacity * sizeof(*write_counts));
+    if (capacity && (!memory || !read_counts || !write_counts)) return 2;
+    if (atexit(report_exit)) return 2;
+    static unsigned passed, failed, counts[CATEGORIES], flag_mask, undefined_flags, undefined_stacked;
+    static unsigned i;
+    for (i = 0; i < total; i++) {
+        const Case *test = &cases[i];
+        current = test;
+        memset(&g_m68k, 0, sizeof(g_m68k));
+        /* Select mode before restoring raw bank/register state: SR writes
+         * perform real A7 bank transitions rather than just setting S. */
+        m68k_set_sr(test->sr_before);
+        memcpy(g_m68k.d, test->before, sizeof(g_m68k.d));
+        memcpy(g_m68k.a, test->before + 8, sizeof(g_m68k.a));
+        /* A7 is canonical for the active bank and that bank's saved field may be stale,
+         * so poison it: code which relies on the stale copy must fail. */
+        g_m68k.usp = g_m68k.flag_S ? test->usp : 0xDEAD0001u;
+        g_m68k.ssp = g_m68k.flag_S ? 0xDEAD0001u : test->ssp;
+        cell_count = test->count;
+        memcpy(memory, initial_cells + test->offset, cell_count * sizeof(*memory));
+        memset(read_counts, 0, cell_count * sizeof(*read_counts));
+        memset(write_counts, 0, cell_count * sizeof(*write_counts));
+        memset(&seen, 0, sizeof(seen));
+        bus_errors = 0;
+        raised[0] = 0;
+        Verdict v = {0};
+        v.exception = !run();
+        uint32_t usp = g_m68k.flag_S ? g_m68k.usp : g_m68k.a[7];
+        uint32_t ssp = g_m68k.flag_S ? g_m68k.a[7] : g_m68k.ssp;
+        v.next_pc = !seen.have_next || seen.next_pc != test->next_pc;
+        v.route = seen.transfers != 1 || (seen.routes & ~test->routes) != 0
+               || seen.vector != test->vector
+               || (test->vector && (seen.stacked_pc != test->stacked_pc
+                                    || seen.inline_pc != test->stacked_pc));
+        v.registers = memcmp(g_m68k.d, test->after, sizeof(g_m68k.d)) != 0
+                   || memcmp(g_m68k.a, test->after + 8, sizeof(g_m68k.a)) != 0;
+        v.stacks = usp != test->usp_after || ssp != test->ssp_after;
+        unsigned difference = m68k_get_sr() ^ test->sr_after;
+        unsigned defined = difference & (test->flag_mask | 0xA700);
+        v.flags = defined != 0;
+        bool undefined_byte = false;
+        for (unsigned n = 0; n < cell_count; n++) {
+            unsigned delta = memory[n].value ^ memory[n].after;
+            v.memory |= (delta & memory[n].mask) != 0;
+            undefined_byte |= (delta & ~memory[n].mask & 0xFFu) != 0;
+            v.access |= read_counts[n] != memory[n].reads || write_counts[n] != memory[n].writes;
+        }
+        v.access |= bus_errors != 0;
+        undefined_flags += (difference & (0x1F & ~test->flag_mask)) != 0;
+        undefined_stacked += undefined_byte;
+        const int set[CATEGORIES] = {v.next_pc, v.route, v.registers, v.stacks, v.flags, v.memory,
+                                     v.access, v.exception};
+        int bad = 0;
+        for (unsigned n = 0; n < CATEGORIES; n++) { counts[n] += set[n]; bad |= set[n]; }
+        if (bad) {
+            if (failures) record(failures, test, set, usp, ssp);
+            failed++;
+            flag_mask |= defined;
+        } else {
+            passed++;
+        }
+    }
+    current = NULL;
+    printf("{\"cases_passed\":%u,\"cases_failed\":%u", passed, failed);
+    for (unsigned n = 0; n < CATEGORIES; n++)
+        printf(",\"%s_failures\":%u", category_names[n], counts[n]);
+    printf(",\"flag_difference_mask\":%u,\"undefined_flag_differences\":%u,"
+           "\"undefined_stacked_flag_differences\":%u}\n", flag_mask, undefined_flags,
+           undefined_stacked);
+    free(memory); free(read_counts); free(write_counts);
+    if (failures && fclose(failures)) return 2;
+    return failed ? 1 : 0;
+}

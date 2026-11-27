@@ -1,0 +1,538 @@
+"""SingleStepTests runner for the 68000 control-flow and trap families, using actual emitted C.
+
+Covers Bcc, DBcc, BSR, JMP, JSR, RTS, RTR, RTE, CHK and TRAP. Each vector is emitted
+by CodeGenerator as a one-instruction function (external targets: tail/call plus the
+fall-through tail). Bcc, DBcc and static JMP are also emitted with a local target
+(goto). A vector passes only if every emitted variant matches the next PC (final
+PC - 4), transfer route and exception vector, D/A registers, USP/SSP, defined flags
+and SR control bits, sparse memory including pushed words and exception frames, and
+per-byte operand access counts. Stack and exception effects come from the production
+src/func_table.c and src/address_error.c.
+
+Address errors, odd instruction targets, privilege violations and trace entry are
+out of scope and counted as skips. Prefetch state, access order and cycles are not
+compared; timed emission and analyzer-discovered jump tables are not exercised. All
+other decoding/translation/coverage failures are errors.
+
+The upstream DBcc file has no vector whose counter expires. Each DBcc vector which
+loops is therefore also run with Dn.w = 0 (expect Dn.w = $FFFF and fall-through).
+These synthetic cases are derived from the PRM, not the reference, and are reported
+separately from the vector counts.
+"""
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+import json
+import re
+import shutil
+import struct
+import subprocess
+import sys
+from types import SimpleNamespace
+
+from validation_common import EXE_SUFFIX, arguments, load_decoder
+
+CONDITIONS = ('hi', 'ls', 'cc', 'cs', 'ne', 'eq', 'vc', 'vs', 'pl', 'mi', 'ge', 'lt', 'gt', 'le')
+# SingleStepTests file name -> base mnemonics its vectors may decode to.
+FAMILIES = {
+    'Bcc': {f'b{cc}' for cc in CONDITIONS} | {'bra'},
+    'DBcc': {f'db{cc}' for cc in CONDITIONS + ('t', 'f', 'ra')},
+} | {name: {name.lower()} for name in ('BSR', 'JMP', 'JSR', 'RTS', 'RTR', 'RTE', 'CHK', 'TRAP')}
+# Families which may also be emitted as a goto inside one function.
+LOCAL_FAMILIES = {'Bcc', 'DBcc', 'JMP'}
+
+# Transfer routes, matching control_flow_runner.c.
+TAIL, CALL, LOCAL, FALL, JSR, RTS, RTE, EXCEPTION = (1 << n for n in range(8))
+DISPATCH_ROUTES = {'Bcc': TAIL, 'DBcc': TAIL, 'JMP': TAIL, 'BSR': JSR, 'JSR': JSR,
+                   'RTS': RTS, 'RTR': RTS, 'RTE': RTE, 'CHK': TAIL, 'TRAP': EXCEPTION}
+VARIANTS = ('dispatch', 'local')
+
+# Production translation units and the entry points the harness wraps.
+RUNTIME = {
+    'func_table.c': ('func_table_logical_pc', 'func_table_tail', 'func_table_call',
+                     'func_table_jsr', 'func_table_rts'),
+    'address_error.c': ('func_table_logical_pc', 'm68k_sync_exception', 'm68k_rte',
+                        'm68k_address_error'),
+}
+
+args = arguments(__doc__, 'control-flow', families=list(FAMILIES), jobs=True)
+from capstone import Cs, CS_ARCH_M68K, CS_MODE_M68K_000
+from generate import CodeGenerator, GenerationError, M68KTranslator
+from analyze import decode_control_operand, decode_instruction
+
+decoder = load_decoder(args.tests)
+
+
+def register_values(state):
+    return [state[f'd{i}'] for i in range(8)] + [state[f'a{i}'] for i in range(7)] + [
+        state['ssp'] if state['sr'] & 0x2000 else state['usp']]
+
+
+def integers(values):
+    return '{' + ','.join(f'0x{v:08X}u' for v in values) + '}'
+
+
+def transaction_bytes(tx):
+    address = tx[3] & 0xFFFFFF
+    if tx[4] == '.w':
+        return [address, (address + 1) & 0xFFFFFF]
+    if tx[4] == '.b' and tx[6] != tx[7]:
+        return [(address + (1 if tx[7] else 0)) & 0xFFFFFF]
+    raise ValueError(f'Unexpected transaction width/lanes: {tx}')
+
+
+def entered(test, vector):
+    """True if the reference took this exception: vector fetch, stacking and S set."""
+    reads = {tx[3] for tx in test['transactions']
+             if tx[0] == 'r' and tx[2] == 5 and tx[4] == '.w'}
+    return ({vector * 4, vector * 4 + 2} <= reads and bool(test['final']['sr'] & 0x2000)
+            and any(tx[0] == 'w' for tx in test['transactions']))
+
+
+def stacked_long(state, offset):
+    """Big-endian longword at SSP + offset in a reference state."""
+    ram = dict(state['ram'])
+    return int.from_bytes(bytes(ram[(state['ssp'] + offset + n) & 0xFFFFFF] for n in range(4)), 'big')
+
+
+def skip_reason(family, test):
+    """Name of the out-of-scope case the reference took, or None. Raises if unverifiable."""
+    initial = test['initial']
+    faults = [tx for tx in test['transactions'] if tx[0] in ('re', 'we')]
+    if faults:
+        # Verify against the reference's own vector-3 frame: SSW at +0, access address at +2.
+        if not entered(test, 3):
+            raise ValueError('address-error transaction without vector 3 entry')
+        address = stacked_long(test['final'], 2)
+        first = faults[0]
+        if not address & 1 or (address & 0xFFFFFE) != (first[3] & 0xFFFFFE):
+            raise ValueError(f'address-error frame ({address:08X}) does not match an odd access')
+        if first[2] not in (2, 6):
+            return 'address_error'
+        if first[0] != 're':
+            raise ValueError('program-space address error on a write')
+        # CHK reads PC-relative operands in program space; its only odd target is the handler.
+        if family == 'CHK' and not any(tx[0] == 'r' and tx[2] == 5 and tx[3] == 0x18
+                                       for tx in test['transactions']):
+            return 'address_error'
+        opcode = initial['prefetch'][0]
+        if family == 'DBcc':
+            register = initial[f'd{opcode & 7}']
+            if not condition(initial['sr'], (opcode >> 8) & 15) and not register & 0xFFFF:
+                # The 68000 prefetches the branch target before it sees the counter expire.
+                return 'odd_target_prefetch_on_dbcc_expiry'
+        return 'odd_instruction_target'
+    if family == 'RTE' and not initial['sr'] & 0x2000:
+        if not entered(test, 8):
+            raise ValueError('user-mode RTE without privilege violation')
+        return 'privilege_violation'
+    if initial['sr'] & 0x8000 and entered(test, 9):
+        return 'trace_exception'
+    return None
+
+
+def condition(sr, number):
+    """Reference 68000 condition code, used only to label skips and coverage."""
+    c, v, z, n = (bool(sr & bit) for bit in (1, 2, 4, 8))
+    return (True, False, not c and not z, c or z, not c, c, not z, z, not v, v, not n, n,
+            n == v, n != v, not z and n == v, z or n != v)[number]
+
+
+def operand_accesses(family, test, size, opcode, address):
+    """Per-byte operand (reads, writes) Counters from the reference bus log."""
+    initial, final = test['initial'], test['final']
+    target = (final['pc'] - 4) & 0xFFFFFF
+    # Instruction fetches allowed in program space: the instruction stream, the new
+    # prefetch queue and, for DBcc, the speculative fetch of the branch target.
+    fetch = Counter((initial['pc'] + n) & 0xFFFFFF for n in range(0, size, 2))
+    fetch.update([target, (target + 2) & 0xFFFFFF])
+    if family == 'DBcc':
+        displacement = int.from_bytes(initial['prefetch'][1].to_bytes(2, 'big'), 'big', signed=True)
+        fetch[(address + 2 + displacement) & 0xFFFFFF] += 1
+    pc_operand = family == 'CHK' and (opcode >> 3) & 7 == 7 and opcode & 7 in (2, 3)
+    reads, writes = Counter(), Counter()
+    program_operands = 0
+    for tx in test['transactions']:
+        if tx[0] == 'n':
+            continue
+        if tx[0] not in ('r', 'w'):
+            raise ValueError(f'unsupported bus transaction kind: {tx[0]}')
+        if tx[0] == 'r' and tx[2] in (2, 6):
+            if tx[4] == '.w' and fetch[tx[3]]:
+                fetch[tx[3]] -= 1
+                continue
+            program_operands += 1
+            if not pc_operand or program_operands > 1:
+                raise ValueError(f'unexplained program-space read at {tx[3]:06X}')
+        (reads if tx[0] == 'r' else writes).update(transaction_bytes(tx))
+    if pc_operand and program_operands != 1:
+        raise ValueError('PC-relative CHK operand read not identified')
+    return reads, writes
+
+
+def form_name(family, mnemonic, opcode):
+    if family in ('Bcc', 'DBcc', 'BSR'):
+        size = '' if family == 'DBcc' else ('.w' if not opcode & 0xFF else '.b')
+        return mnemonic.split('.')[0] + size
+    if family in ('JMP', 'JSR', 'CHK'):
+        mode, register = (opcode >> 3) & 7, opcode & 7
+        return f'ea_{mode}_{register if mode == 7 else "n"}'
+    return mnemonic
+
+
+def outcome(family, test, opcode, vector):
+    initial, final = test['initial'], test['final']
+    if family == 'Bcc':
+        return 'taken' if condition(initial['sr'], (opcode >> 8) & 15) else 'not_taken'
+    if family == 'DBcc':
+        if condition(initial['sr'], (opcode >> 8) & 15):
+            return 'condition_true'
+        return 'expired' if not initial[f'd{opcode & 7}'] & 0xFFFF else 'looped'
+    if family == 'CHK':
+        if not vector:
+            return 'in_bounds'
+        return 'trap_negative' if final['sr'] & 8 else 'trap_above'
+    if family == 'TRAP':
+        return f'vector_{vector}'
+    return 'executed'
+
+
+def emit(phys, decoded, variant):
+    """C body for one variant, or None if that variant does not exist for this instruction.
+
+    Translation happens at the 24-bit physical address, as in production; the harness
+    enters at the raw address so the dispatcher supplies the logical-PC bias."""
+    mnemonic, operands, size, raw = decoded
+    base = mnemonic.split('.')[0]
+    control = decode_control_operand(raw, phys)
+    target = None if control is None else control[1] & 0xFFFFFF
+    if variant == 'dispatch':
+        if target == phys and base not in ('bsr', 'jsr'):
+            return None  # A branch to itself is always a local goto.
+        labels = {}
+        analyzer = SimpleNamespace(instructions={phys: decoded}, labels=labels)
+        generator = CodeGenerator(None, analyzer, M68KTranslator(None, labels), None)
+        ends = base in ('rts', 'rtr', 'rte')
+        function = {'start': phys, 'end': phys + size, 'name': 'cf_operation', 'insn_addrs': [phys],
+                    'insn_count': 1, 'size': size, 'has_return': ends}
+        following = {'start': phys + size, 'name': 'cf_next'}
+        lines = generator._generate_function(function, following)
+        start = lines.index('void cf_operation(void) {')
+        return '\n'.join(lines[start + 1:-1])
+    if control is None:
+        return None
+    relative, unmasked = control
+    # A goto keeps the logical-PC bias: invalid for a relative target which wraps 24 bits.
+    if relative and unmasked != target:
+        return None
+    label = f'loc_{target:06X}'
+    labels = {target: label}
+    translator = M68KTranslator(None, labels)
+    translator.local_instructions = {phys, target}
+    lines = [line for line in translator.translate_instruction(
+        phys, mnemonic, operands, raw, phys, phys + size) if line != f'{label}:']
+    if f'goto {label};' not in '\n'.join(lines):
+        raise ValueError(f'local target was not emitted as a goto: {lines}')
+    return '\n'.join(lines + [f'    cf_fallthrough(0x{phys + size:06X}u);', '    return;',
+                              f'{label}:', f'    cf_local(0x{target:06X}u);'])
+
+
+def build_cases(family):
+    data = (args.tests / 'v1' / f'{family}.json.bin').read_bytes()
+    magic, total = struct.unpack_from('<II', data)
+    if magic != 0x1A3F5D71:
+        raise ValueError('Unrecognised SingleStep binary format')
+    cs = Cs(CS_ARCH_M68K, CS_MODE_M68K_000)
+    position = 8
+    built = SimpleNamespace(total=total, selected=0, skips=Counter(), forms=Counter(),
+                            outcomes=Counter(), variants=Counter(), errors=[], details={},
+                            cases=[], cells=[], operations={}, tests={}, synthetic={})
+    for index in range(total):
+        position, test = decoder.decode_test(data, position)
+        initial = test['initial']
+        opcode = initial['prefetch'][0]
+
+        def error(message):
+            built.errors.append({'index': index, 'name': test['name'], 'opcode': f'{opcode:04X}',
+                                 'prefetch': initial['prefetch'], 'error': message})
+
+        try:
+            reason = skip_reason(family, test)
+        except (KeyError, ValueError) as problem:
+            error(f'unverified exception case: {problem!r}')
+            continue
+        if reason:
+            built.skips[reason] += 1
+            continue
+        ram = dict(initial['ram'])
+        address = (initial['pc'] - 4) & 0xFFFFFFFF
+        phys = address & 0xFFFFFF
+        raw = struct.pack('>HH', *initial['prefetch']) + bytes(
+            ram.get((initial['pc'] + n) & 0xFFFFFF, 0) for n in range(8))
+        decoded = decode_instruction(cs, raw, phys)
+        if decoded is None:
+            error('68000 instruction does not decode')
+            continue
+        mnemonic, operands, size, instruction_bytes = decoded
+        if mnemonic.split('.')[0] not in FAMILIES[family]:
+            error(f'unexpected mnemonic: {mnemonic} {operands}')
+            continue
+        try:
+            vector = 0
+            if family == 'TRAP':
+                vector = 32 + (opcode & 15)
+                if not entered(test, vector):
+                    raise ValueError(f'reference did not enter TRAP vector {vector}')
+            elif family == 'CHK' and any(tx[0] == 'w' for tx in test['transactions']):
+                vector = 6
+                if not entered(test, vector):
+                    raise ValueError('reference CHK wrote memory without entering vector 6')
+            if vector:
+                stacked_long(test['final'], 2)  # the reference frame must be present
+            reads, writes = operand_accesses(family, test, size, opcode, address)
+            bodies = {}
+            for variant in VARIANTS if family in LOCAL_FAMILIES else VARIANTS[:1]:
+                body = emit(phys, decoded, variant)
+                if body is not None:
+                    bodies[variant] = body
+            if not bodies:
+                raise ValueError('no emitted variant for this instruction')
+        except (GenerationError, KeyError, ValueError) as problem:
+            error(str(problem))
+            continue
+
+        # CHK: X is unaffected and N defined only when it traps; Z, V and C are undefined.
+        mask = (0x18 if vector else 0x10) if family == 'CHK' else 0x1F
+        result = outcome(family, test, opcode, vector)
+        scenarios = [(test, reads, writes, result in ('taken', 'looped'), False)]
+        if result == 'looped':
+            built.synthetic[index] = expiry_test(test, f'd{opcode & 7}')
+            scenarios.append((built.synthetic[index], Counter(), Counter(), False, True))
+        for scenario, scenario_reads, scenario_writes, branched, synthetic in scenarios:
+            for variant, body in bodies.items():
+                if variant == 'dispatch':
+                    routes = EXCEPTION if vector else DISPATCH_ROUTES[family]
+                else:
+                    routes = LOCAL if family == 'JMP' or branched else FALL
+                operation = built.operations.setdefault(body, len(built.operations))
+                add_case(built, index, scenario, variant, operation, routes, mask,
+                         scenario_reads, scenario_writes, vector, synthetic)
+                if not synthetic:
+                    built.variants[variant] += 1
+        built.selected += 1
+        built.forms[form_name(family, mnemonic, opcode)] += 1
+        built.outcomes[result] += 1
+        built.details[index] = {'index': index, 'name': test['name'], 'mnemonic': mnemonic,
+                                'operands': operands, 'bytes': instruction_bytes.hex(),
+                                'address': address, 'flag_mask': mask, 'code': bodies}
+        built.tests[index] = test
+    if total != built.selected + sum(built.skips.values()) + len(built.errors):
+        raise RuntimeError(f'{family}: vector accounting does not add up')
+    return built
+
+
+def expiry_test(test, register):
+    """Synthetic DBcc case: the same looping vector with an exhausted word counter."""
+    initial = dict(test['initial'])
+    initial[register] &= 0xFFFF0000
+    final = dict(initial, pc=(initial['pc'] + 4) & 0xFFFFFFFF)
+    final[register] |= 0xFFFF
+    return {'name': f'{test["name"]} (synthetic expiry)', 'initial': initial, 'final': final,
+            'transactions': []}
+
+
+def add_case(built, index, test, variant, operation, routes, mask, reads, writes, vector,
+             synthetic):
+    """Append one runner case and its sparse memory cells."""
+    initial, final = test['initial'], test['final']
+    ram, after = dict(initial['ram']), dict(final['ram'])
+    address = (initial['pc'] - 4) & 0xFFFFFFFF
+    next_pc = (final['pc'] - 4) & 0xFFFFFFFF
+    stacked_pc = stacked_long(final, 2) if vector else 0
+    # A CHK trap's undefined flags also appear in the low byte of the SR it stacks.
+    masks = {(final['ssp'] + 1) & 0xFFFFFF: 0xE0 | mask} if vector == 6 else {}
+    addresses = sorted(set(ram) | set(after) | set(reads) | set(writes))
+    offset = len(built.cells)
+    for a in addresses:
+        built.cells.append('{' + f'{a}u,{ram.get(a, 0)},{after.get(a, ram.get(a, 0))},'
+                           f'{int(a in ram)},{masks.get(a, 0xFF)},{reads[a]},{writes[a]}' + '}')
+    number = VARIANTS.index(variant) + (len(VARIANTS) if synthetic else 0)
+    built.cases.append(
+        '{' + integers(register_values(initial)) + ',' + integers(register_values(final))
+        + f',{initial["sr"]},{final["sr"]},{mask},{initial["prefetch"][0]},{index},{number},'
+        f'{operation},{offset},{len(addresses)},{initial["usp"]}u,{initial["ssp"]}u,'
+        f'{final["usp"]}u,{final["ssp"]}u,{address}u,{next_pc}u,{vector},{stacked_pc}u,{routes}'
+        + '}')
+
+
+def cases_header(built):
+    functions = [f'static void cf_operation_{op}(void) {{\n{body}\n}}'
+                 for body, op in built.operations.items()]
+    table = ',\n'.join(f'cf_operation_{op}' for op in range(len(built.operations)))
+    return ('\n'.join(functions)
+            + '\nstatic void (*const operations[])(void) = {\n' + table + '\n};\n'
+            + 'static void execute(unsigned operation) { operations[operation](); }\n'
+            + 'static const Cell initial_cells[] = {\n' + ',\n'.join(built.cells) + '\n};\n'
+            + 'static const Case cases[] = {\n' + ',\n'.join(built.cases) + '\n};\n')
+
+
+def shape(mnemonic, operands):
+    """Instruction text with register numbers and constants removed, to group failures."""
+    text = re.sub(r'#-?\$?[0-9a-fA-F]+', '#imm', operands)
+    text = re.sub(r'-?\$[0-9a-fA-F]+', 'X', text)
+    text = re.sub(r'\b([ad])[0-7]\b', lambda m: m.group(1).upper() + 'n', text)
+    return f'{mnemonic} {text}'.strip()
+
+
+def describe_failures(built, path):
+    """Add instruction and reference state to the runner's records, and group them."""
+    records, groups = [], {}
+    for line in path.read_text(encoding='utf-8').splitlines():
+        observed = json.loads(line)
+        synthetic, number = divmod(observed['variant'], len(VARIANTS))
+        detail = built.details[observed['index']]
+        test = (built.synthetic if synthetic else built.tests)[observed['index']]
+        initial, final = test['initial'], test['final']
+        variant = VARIANTS[number]
+        expected = {k: v for k, v in final.items() if k not in ('ram', 'prefetch', 'pc')}
+        expected['a7'] = final['ssp' if final['sr'] & 0x2000 else 'usp']
+        record = detail | {
+            'opcode': f'{initial["prefetch"][0]:04X}', 'variant': variant,
+            'synthetic': bool(synthetic), 'name': test['name'],
+            'code': detail['code'][variant], 'categories': observed['categories'],
+            'exception': observed['exception'], 'control': observed['control'],
+            'initial': {k: v for k, v in initial.items() if k != 'prefetch'},
+            'differences': {k: {'actual': v, 'expected': expected[k]}
+                            for k, v in observed['actual'].items()
+                            if (v != expected[k] if k != 'sr'
+                                else (v ^ expected[k]) & (detail['flag_mask'] | 0xA700))},
+            'memory': observed['memory'], 'access': observed['access'], 'stray': observed['stray'],
+            'actual': observed['actual'], 'expected_ram': final['ram'],
+            'transactions': test['transactions'],
+        }
+        records.append(record)
+        key = (shape(detail['mnemonic'], detail['operands']),
+               f'{variant} synthetic' if synthetic else variant,
+               '+'.join(observed['categories']))
+        group = groups.setdefault(key, {'instruction': key[0], 'variant': key[1], 'categories': key[2],
+                                        'count': 0, 'example_index': detail['index']})
+        group['count'] += 1
+    path.write_text(''.join(json.dumps(r) + '\n' for r in records), encoding='utf-8')
+    failed, synthetic_failed = (len({r['index'] for r in records if r['synthetic'] == synthetic})
+                                for synthetic in (False, True))
+    return failed, synthetic_failed, sorted(groups.values(), key=lambda g: (-g['count'], g['instruction']))
+
+
+def compile_step(command, log):
+    done = subprocess.run(command, capture_output=True, text=True)
+    log.append(' '.join(command) + '\n' + done.stdout + done.stderr)
+    if done.returncode:
+        raise RuntimeError(f'compile failed, see compile.log: {done.stderr[:2000]}')
+
+
+def run_family(family):
+    output = args.output / family
+    output.mkdir(parents=True, exist_ok=True)
+    result = {'passed': 0, 'failed': 0, 'family': family, 'total': 0, 'selected': 0, 'forms': {},
+              'outcomes': {}, 'variants': {}, 'skipped': {}, 'coverage_errors': 0,
+              'synthetic_expiry': {'vectors': 0, 'failed': 0}, 'error_examples': [],
+              'family_error': None}
+    executable = output / f'cf-vectors{EXE_SUFFIX}'
+    # Never leave a previous run's evidence next to this run's summary.
+    for name in ('cases.json', 'errors.json', 'cf-cases.h', 'compile.log', 'failures.jsonl',
+                 'summary.json', executable.name, *(f'{Path(s).stem}.o' for s in RUNTIME)):
+        (output / name).unlink(missing_ok=True)
+    try:
+        built = build_cases(family)
+        (output / 'cases.json').write_text(
+            json.dumps(list(built.details.values()), indent=1) + '\n', encoding='utf-8')
+        (output / 'errors.json').write_text(json.dumps(built.errors, indent=2) + '\n', encoding='utf-8')
+        kinds = Counter(re.sub(r'^\$[0-9A-F]+: ', '', e['error']) for e in built.errors)
+        result.update(total=built.total, selected=built.selected, forms=dict(sorted(built.forms.items())),
+                      outcomes=dict(built.outcomes), variants=dict(built.variants),
+                      skipped=dict(built.skips), coverage_errors=len(built.errors),
+                      error_examples=built.errors[:10], distinct_errors=len(kinds))
+        if built.cases:
+            (output / 'cf-cases.h').write_text(cases_header(built), encoding='utf-8')
+            include = ['-I', str(args.genrecomp / 'include')]
+            log, objects = [], []
+            try:
+                for source, wrapped in RUNTIME.items():
+                    objects.append(str(output / f'{Path(source).stem}.o'))
+                    compile_step([args.cc, '-O1', '-std=c17', *include,
+                                  *(f'-D{name}=rt_{name}' for name in wrapped), '-c',
+                                  str(args.genrecomp / 'src' / source), '-o', objects[-1]], log)
+                compile_step([args.cc, '-O1', '-std=c17', *include, '-I', str(output),
+                              str(Path(__file__).with_name('control_flow_runner.c')), *objects,
+                              '-o', str(executable)], log)
+            finally:
+                (output / 'compile.log').write_text(''.join(log), encoding='utf-8')
+            records = output / 'failures.jsonl'
+            run = subprocess.run([str(executable), str(records)], capture_output=True, text=True,
+                                 timeout=120)
+            if run.returncode not in (0, 1) or not run.stdout.strip():
+                raise RuntimeError(f'runner crashed: {run.returncode}\n{run.stderr[-3000:]}')
+            counts = json.loads(run.stdout)
+            if counts['cases_passed'] + counts['cases_failed'] != len(built.cases):
+                raise RuntimeError('runner case accounting does not add up')
+            failed, synthetic_failed, groups = describe_failures(built, records)
+            result.update(counts, failed=failed, passed=built.selected - failed,
+                          synthetic_expiry={'vectors': len(built.synthetic),
+                                            'failed': synthetic_failed},
+                          failure_groups=groups)
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as problem:
+        result['family_error'] = f'{type(problem).__name__}: {problem}'
+    (output / 'summary.json').write_text(json.dumps(result, indent=2) + '\n', encoding='utf-8')
+    return result
+
+
+def report(results):
+    reasons = sorted({reason for r in results for reason in r['skipped']})
+    columns = ['Family', 'Total', 'Passed', 'Failed', *(f'Skip: {r}' for r in reasons),
+               'Coverage errors']
+    rows = [[r['family'], r['total'], r['passed'], r['failed'],
+             *(r['skipped'].get(reason, 0) for reason in reasons), r['coverage_errors']]
+            for r in results]
+    totals = ['**All**', *(sum(row[n] for row in rows) for n in range(1, len(columns)))]
+    lines = ['| ' + ' | '.join(map(str, row)) + ' |'
+             for row in [columns, ['---'] + ['---:'] * (len(columns) - 1), *rows, totals]]
+    lines += ['', 'Executed outcomes and emitted variants:', '']
+    lines += [f'- {r["family"]}: {json.dumps(r["outcomes"])}; variants {json.dumps(r["variants"])}'
+              for r in results]
+    synthetic = {key: sum(r['synthetic_expiry'][key] for r in results)
+                 for key in ('vectors', 'failed')}
+    if synthetic['vectors']:
+        lines += ['', 'Synthetic DBcc expiry cases (not reference vectors, not counted above): '
+                  f'{synthetic["vectors"]} run, {synthetic["failed"]} failed.']
+    broken = [f'- {r["family"]}: {r["family_error"]}' for r in results if r['family_error']]
+    if broken:
+        lines += ['', 'Families which did not run:', *broken]
+    return '\n'.join(lines) + '\n', {
+        'families': len(results), 'total': totals[1], 'passed': totals[2], 'failed': totals[3],
+        'skipped': {reason: totals[4 + n] for n, reason in enumerate(reasons)},
+        'coverage_errors': totals[-1], 'synthetic_expiry': synthetic,
+        'failing_families': [r['family'] for r in results if r['failed']],
+        'families_with_coverage_errors': [r['family'] for r in results if r['coverage_errors']],
+        'family_errors': [r['family'] for r in results if r['family_error']]}
+
+
+def main():
+    if not shutil.which(args.cc):
+        sys.exit(f'compiler not found: {args.cc} (see --cc)')
+    families = list(dict.fromkeys(args.families))
+    results = []
+    with ThreadPoolExecutor(max_workers=args.jobs) as pool:
+        for result in pool.map(run_family, families):
+            results.append(result)
+            line = {k: v for k, v in result.items() if k not in ('failure_groups', 'forms')}
+            print(json.dumps(line), flush=True)
+    table, totals = report(results)
+    (args.output / 'summary.json').write_text(json.dumps(results, indent=2) + '\n', encoding='utf-8')
+    (args.output / 'totals.json').write_text(json.dumps(totals, indent=2) + '\n', encoding='utf-8')
+    (args.output / 'report.md').write_text(table, encoding='utf-8')
+    print(f'totals: {json.dumps(totals)}', file=sys.stderr)
+    return 1 if any(r['failed'] or r['synthetic_expiry']['failed'] or r['coverage_errors']
+                    or r['family_error'] for r in results) else 0
+
+
+sys.exit(main())

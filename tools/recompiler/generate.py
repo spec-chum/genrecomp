@@ -428,6 +428,8 @@ class M68KTranslator:
 
         if mnemonic == 'dbra':
             return self._gen_dbcc('0', ops, addr, raw_bytes)  # DBRA = DBF
+        if mnemonic == 'dbt':
+            return self._gen_dbcc('M68K_CC_T', ops, addr, raw_bytes)
         if base == 'st' or mnemonic == 'st':
             return self._gen_st(ops)
         if base == 'sf' or mnemonic == 'sf':

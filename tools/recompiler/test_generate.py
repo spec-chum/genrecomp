@@ -3127,13 +3127,14 @@ int main(void) {
         self.assertIn('bus_insn_begin(func_table_logical_pc(512));', addq)
         self.assertIn('bus_insn_end(func_table_logical_pc(514), 4u);', addq)
 
-        # DBT and DBF are rejected outright by the fail-closed generator, so
-        # they can never leave a timing interval open either.
-        for raw in (bytes.fromhex('50c90002'), bytes.fromhex('51c90002')):
-            with self.subTest(mnemonic='dbt' if raw[:1] == b'\x50' else 'dbf'):
-                with self.assertRaises(TranslationError):
-                    translated('dbt' if raw[:1] == b'\x50' else 'dbf',
-                               'd1, $204', raw, True)
+        # DBT stays uninstrumented (like other conditional DBcc forms), and DBF
+        # (which Capstone decodes as dbra) is rejected, so neither can leave a
+        # timing interval open.
+        dbt = translated('dbt', 'd1, $204', bytes.fromhex('50c90002'), True)
+        self.assertNotIn('bus_insn_begin', dbt)
+        self.assertIn('M68K_CC_T', dbt)
+        with self.assertRaises(TranslationError):
+            translated('dbf', 'd1, $204', bytes.fromhex('51c90002'), True)
 
         # Emitted conditional DBcc variants and the unsupported ADDQ forms
         # emit byte-identical legacy output with no brackets.
