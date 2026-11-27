@@ -169,10 +169,10 @@ def _decode_span(span, rom, error):
             offset = addr - span.ram
             code = image[offset:offset + 10]
             decoded = decode_instruction(cs, code, addr)
-            if decoded is None:
+            if decoded is None or decoded[0] == 'dc.w':
                 # Only for the diagnostic: does it decode once the ROM bytes after the span are visible?
                 source = span.source_lo + offset
-                if decode_instruction(cs, bytes(rom.data[source:source + 10]), addr):
+                if decoded is None and decode_instruction(cs, bytes(rom.data[source:source + 10]), addr):
                     raise error(f'RAM code {span}: instruction at ${addr:06X} runs past the end of the span')
                 raise error(f'RAM code {span}: cannot decode an instruction at ${addr:06X} '
                             f'(ROM ${source:06X}): [{code[:4].hex(" ").upper()}]')
