@@ -4,7 +4,7 @@ A static recompiler and runtime for Sega Mega Drive / Genesis games.
 
 Instead of emulating the 68000 CPU at runtime, `genrecomp` disassembles a ROM's 68000 machine code ahead of time and translates it into native C. That generated C is compiled and linked against `genrecomp`, which provides the rest of the console (VDP, YM2612/PSG sound, Z80, controllers, windowing, and headless recording) via [Genesis Plus GX](https://github.com/ekeeke/Genesis-Plus-GX).
 
-This is [spec-chum's fork](https://github.com/spec-chum/genrecomp) of [sp00nznet/genrecomp](https://github.com/sp00nznet/genrecomp). No ROMs, game assets, or generated game source are included in this repository — you supply your own ROM locally.
+This is [spec-chum's fork](https://github.com/spec-chum/genrecomp) of [sp00nznet/genrecomp](https://github.com/sp00nznet/genrecomp) (original upstream README preserved at [docs/README-upstream.md](docs/README-upstream.md)). No ROMs, game assets, or generated game source are included in this repository — you supply your own ROM locally.
 
 ## What works
 
