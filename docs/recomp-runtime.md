@@ -3,8 +3,9 @@
 Recompiled 68K code never runs `m68k_run()` or `system_frame_gen()`, but every
 piece of Genesis Plus GX hardware it talks to was written assuming both do. This
 file is the list of places where that assumption broke a real title, what
-genrecomp does instead, and where the code is. Every item here was found on
-Pigskin Footbrawl (sp00nznet/pigskin) by diffing against the reference runner.
+genrecomp does instead, and where the code is. The original workarounds were
+found on Pigskin Footbrawl (sp00nznet/pigskin) by diffing against the reference
+runner.
 
 ## The clock (`src/bus.c`, `bus_tick_cycles`)
 
@@ -16,6 +17,8 @@ mirroring `system_frame_gen()`:
   68K's mailbox and plays;
 - at the first VBlank line the VBlank flag is set, the Z80 IRQ is raised for
   one line, and the recomp's VBlank callback is queued for delivery;
+- the VDP H-interrupt counter advances at scanline boundaries and can latch a
+  level-4 request;
 - at the end of the frame the sound chips are mixed (`audio_update`) and every
   counter is rebased: `m68k.cycles`, `Z80.cycles`, `mcycles_vdp`,
   `dma_endCycles`, `fifo_cycles[]`, and `input_end_frame()`.
@@ -23,9 +26,11 @@ mirroring `system_frame_gen()`:
 **Clock advance is separate from guest delivery.** The line loop (`bus_account_lines`) runs on
 every bus clock advance, including the accesses guest code makes inside a VBlank callback or IRQ
 handler, so `m68k.cycles` never runs more than a line ahead of `mcycles_vdp` and the FM/PSG buffers
-are flushed once per frame. Guest events (the queued VBlank callback, then a pending unmasked IRQ) are
-started only from `bus_deliver_queued`, outside the loop, and the clock never starts one while another
-delivery is running (`s_delivering`). That guard covers clock-driven delivery only: an explicit
+are flushed once per frame. A VBlank callback can raise level 6 before the clock
+delivers an HInt on the same scanline boundary. Delivery runs outside the
+accounting loop, at a bus tick or a timed
+instruction boundary. The clock never starts a delivery while another one is
+running (`s_delivering` or `s_insn_draining`). Those guards cover clock-driven delivery only: an explicit
 `recomp_m68k_interrupt()` call made by an untimed callback (for example through `genrecomp_vblank_irq()`)
 keeps its legacy behaviour. A VBlank that crosses while delivery is blocked (a callback or IRQ already running, a
 vector-3 critical section, or a live timed-instruction interval) is queued and coalesced: any number of
@@ -305,6 +310,32 @@ skewed RTE is fatal. `recomp_m68k_exception` does push a frame but follows the s
 rule, and pops that frame itself. `genrecomp_vblank_irq()` raises level 6 only if
 VDP register 1's IE0 bit is set. Titles call it from their VBlank callback
 instead of calling the handler directly.
+
+### Horizontal interrupt (level 4)
+
+The bus uses GPGX's HInt counter and keeps a separate latch for the recompiled
+CPU. On each active line, zero latches an HInt and reloads from VDP register 10.
+A nonzero counter decrements.
+The first VBlank line can latch one final request if the counter is zero.
+Counting then pauses and the counter reloads on the last blanking line, ready
+for line 0. A reload value of `$00` requests every active line, `$05` every six
+lines, and `$DF` first requests at line 223 of a 224-line display. A mid-frame
+`$8ADF` write takes effect at the next reload. An interval already loaded can
+still expire first.
+
+Register 0 bit 4 (IE1) gates delivery of the latched request. The latch can
+coalesce underflows while IE1 is clear, while SR masks level 4, or while dispatch
+is deferred. The bus selects the higher of the asserted HInt and the existing
+CPU request. A level-6 or level-7 delivery leaves the HInt latch intact.
+Level 4 acknowledges the latch before reading autovector 28 and uses the
+existing RTE return anchor. The generator seeds discovery from the vector.
+If the handler dispatches through a pointer, include its computed targets in
+the title's code ranges and seed them where required.
+
+Titles can enable `genrecomp_set_line_render(1)` to see CRAM changes made by a
+handler on subsequent scanlines. GPGX can also remap the current line for a
+CRAM write in its HBlank window. Interrupt scheduling is scanline-granular.
+Exact HBlank IRQ phase and hardware interrupt frame timing remain deferred.
 
 ## Tooling
 

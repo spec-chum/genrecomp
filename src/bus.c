@@ -56,6 +56,9 @@ static bool s_delivering = false;
  * counted: any number of crossings while blocked produce ONE callback, delivered at the first bus tick (or
  * timed-instruction boundary) at which delivery is allowed again. */
 static bool s_vblank_deferred;
+/* GPGX's own latch makes an IE1 write call its interpreter IRQ path. The
+ * recompiled CPU owns this latch and checks IE1 at its delivery boundaries. */
+static bool s_hint_pending;
 
 void bus_set_vblank_callback(bus_vblank_callback_t cb) {
     s_vblank_cb = cb;
@@ -71,32 +74,46 @@ static uint32_t s_boundary_pc;
 
 /* The bus clock may start a guest delivery only outside the accounting loop and only when none of these hold. */
 static bool bus_can_deliver(void) {
-    return !s_delivering && !g_m68k_bus_critical && !g_m68k.insn_live && !s_insn_draining;
+    return !s_delivering && !g_m68k_bus_critical && !g_m68k.insn_live && !g_m68k.irq_deferred && !s_insn_draining;
 }
 
-/* Clock-driven delivery: a queued VBlank callback, then (with_irq) a pending unmasked IRQ. The SR mask is
- * re-read after the callback so its own request is seen. The unwind barrier keeps vector-3 unwinds from
- * crossing the clock. Not reached for an explicit recomp_m68k_interrupt() call. */
-static void bus_deliver_queued(bool with_irq) {
-    if (s_delivering) return;
-    if (s_vblank_deferred && s_vblank_cb && bus_can_deliver()) {
-        s_vblank_deferred = false;
-        s_delivering = true;
-        int unwind_floor = func_table_barrier_enter();
-        M68kInsnMeta insn = g_m68k.insn; /* callback may run guest code mid-instruction */
-        s_vblank_cb();
-        g_m68k.insn = insn;
-        func_table_barrier_leave(unwind_floor);
-        s_delivering = false;
-    }
-    /* g_m68k_bus_critical: a half-built/popped exception frame; the request stays pending. */
-    if (with_irq && recomp_m68k_irq_eligible(g_m68k_irq_pending) && bus_can_deliver()) {
-        s_delivering = true;
-        int unwind_floor = func_table_barrier_enter();
-        recomp_m68k_interrupt(g_m68k_irq_pending);
-        func_table_barrier_leave(unwind_floor);
-        s_delivering = false;
-    }
+/* Keep the VDP latch separate from the CPU's highest queued request. IE1 gates the
+ * asserted level even after an underflow, and acknowledging a higher level leaves HInt pending. */
+static bool bus_hint_asserted(void) {
+    return s_hint_pending && (reg[0] & 0x10);
+}
+
+static uint8_t bus_pending_irq(void) {
+    uint8_t level = g_m68k_irq_pending;
+    if (level < 4 && bus_hint_asserted()) return 4;
+    return level;
+}
+
+static void bus_take_irq(uint8_t level) {
+    if (level == 4 && (reg[0] & 0x10)) s_hint_pending = false;
+    recomp_m68k_interrupt(level);
+}
+
+/* The unwind barrier keeps vector-3 unwinds from crossing the clock. */
+static void bus_deliver_vblank(void) {
+    if (!s_vblank_deferred || !s_vblank_cb || !bus_can_deliver()) return;
+    s_vblank_deferred = false;
+    s_delivering = true;
+    int unwind_floor = func_table_barrier_enter();
+    M68kInsnMeta insn = g_m68k.insn; /* callback may run guest code mid-instruction */
+    s_vblank_cb();
+    g_m68k.insn = insn;
+    func_table_barrier_leave(unwind_floor);
+    s_delivering = false;
+}
+
+static void bus_deliver_clock_irq(uint8_t level) {
+    if (!recomp_m68k_irq_eligible(level) || !bus_can_deliver()) return;
+    s_delivering = true;
+    int unwind_floor = func_table_barrier_enter();
+    bus_take_irq(level);
+    func_table_barrier_leave(unwind_floor);
+    s_delivering = false;
 }
 
 /* Apply a pending display-mode change at the frame boundary, as system_frame_gen() does at the top of every frame.
@@ -138,6 +155,23 @@ static void bus_apply_pending_viewport(void) {
 void genrecomp_capture_vblank(void);   /* genrecomp.c: opt-in line mode */
 void genrecomp_line_entered(int line); /* genrecomp.c: opt-in line mode */
 
+/* GPGX's Mode 5 frame loop clocks the counter on active lines, checks for
+ * a final underflow at VBlank entry, and reloads on the last blanking line. */
+static void bus_account_hint(int line, int vblank_line) {
+    if (line == lines_per_frame - 1) {
+        h_counter = reg[10];
+    } else if (line < vblank_line) {
+        if (h_counter == 0) {
+            h_counter = reg[10];
+            s_hint_pending = true;
+        } else {
+            h_counter--;
+        }
+    } else if (line == vblank_line && h_counter == 0) {
+        s_hint_pending = true;
+    }
+}
+
 static void bus_account_lines(void) {
     s_in_tick = true;
     while ((m68k.cycles - mcycles_vdp) >= MCYCLES_PER_LINE) {
@@ -174,8 +208,10 @@ static void bus_account_lines(void) {
             dma_endCycles = 0;
             fifo_cycles[0] = fifo_cycles[1] = fifo_cycles[2] = fifo_cycles[3] = 0;
             bus_apply_pending_viewport();   /* new frame: pending display change takes effect (see above) */
+            vblank_line = bitmap.viewport.h > 0 ? bitmap.viewport.h : 224;
         }
         genrecomp_line_entered(v_counter);                 /* the clock has entered this line */
+        bus_account_hint(v_counter, vblank_line);
     }
     s_in_tick = false;
 }
@@ -212,9 +248,17 @@ static void bus_clock(unsigned mclk, bool is_access) {
     /* The accounting loop is not re-entrant, and nothing it runs can reach the bus. */
     if (s_in_tick) return;
 
-    bus_deliver_queued(true);   /* events left pending by an earlier tick (VBlank deferral, masked IRQ) */
+    bus_deliver_vblank();  /* deferred from an earlier tick */
+    uint8_t level = bus_pending_irq();
+    if (level != 4 || !bus_hint_asserted() || m68k.cycles - mcycles_vdp < MCYCLES_PER_LINE)
+        bus_deliver_clock_irq(level);
+
+    bool line_due = m68k.cycles - mcycles_vdp >= MCYCLES_PER_LINE;
     bus_account_lines();
-    bus_deliver_queued(false);  /* a VBlank this very tick crossed */
+    bool hint = line_due && bus_hint_asserted();
+    bus_deliver_vblank();  /* an immediate level 6 wins over HInt on this crossing */
+    if (hint && bus_hint_asserted() && bus_pending_irq() == 4)
+        bus_deliver_clock_irq(4);
 }
 
 static void bus_tick_cycles(void) {
@@ -234,7 +278,7 @@ static _Noreturn void insn_fatal(const char *reason) {
  * mask is re-read, so the callback's own request is seen). Skipped inside a vector-3 critical
  * section (stays queued) and never recursive. Bracketed by an unwind barrier like the tick. */
 static void bus_insn_drain(void) {
-    if (s_insn_draining || s_in_tick || s_delivering || g_m68k_bus_critical) return;
+    if (s_in_tick || !bus_can_deliver()) return;
     s_insn_draining = true;
     int unwind_floor = func_table_barrier_enter();
     M68kInsnMeta insn = g_m68k.insn;
@@ -248,8 +292,8 @@ static void bus_insn_drain(void) {
         }
     }
     s_boundary_pc = pc;
-    if (recomp_m68k_irq_eligible(g_m68k_irq_pending))
-        recomp_m68k_interrupt(g_m68k_irq_pending);
+    uint8_t level = bus_pending_irq();
+    if (recomp_m68k_irq_eligible(level)) bus_take_irq(level);
     s_boundary_pc = pc;
     g_m68k.insn = insn;
     func_table_barrier_leave(unwind_floor);
@@ -276,7 +320,7 @@ bool bus_insn_active(void) { return g_m68k.insn_live; }
 uint32_t bus_insn_boundary_pc(void) { return s_boundary_pc; }
 void bus_insn_reset(void) {
     g_m68k.insn_live = g_m68k.irq_deferred = false;
-    s_insn_draining = s_vblank_deferred = false;
+    s_insn_draining = s_vblank_deferred = s_hint_pending = false;
     s_boundary_pc = 0;
 }
 

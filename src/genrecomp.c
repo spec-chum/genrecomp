@@ -6,6 +6,7 @@
  */
 
 #include "genrecomp/genrecomp.h"
+#include "genrecomp/bus.h"
 
 /* GenPlusGX headers */
 #include "shared.h"
@@ -84,6 +85,7 @@ bool genrecomp_load_rom(const char *path) {
 
     /* Hard reset everything */
     system_reset();
+    bus_insn_reset();
 
     /* Re-point bitmap after reset */
     bitmap.data = (uint8 *)s_bitmap_data;
@@ -134,6 +136,7 @@ void genrecomp_line_entered(int line) {
     if (!((reg[1] & 0x44) && vp_w > 0 && vp_w <= 320)) return;
     uint16_t saved_v = v_counter;
     v_counter = line;
+    if (line == 0 && (reg[1] & 0x40)) parse_satb(-1);
     render_line(line);
     v_counter = saved_v;
 }
@@ -188,6 +191,7 @@ void genrecomp_end_frame(void) {
      * - Viewport width must be valid */
     int vp_w = bitmap.viewport.w;
     if ((reg[1] & 0x44) && vp_w > 0 && vp_w <= 320) {
+        if (reg[1] & 0x40) parse_satb(-1);
         for (int line = 0; line < active_lines; line++) {
             v_counter = line;
             render_line(line);

@@ -103,11 +103,12 @@ void bus_set_vblank_callback(bus_vblank_callback_t cb);
  * a nested begin or an end without begin is fatal. A vector-3 fault aborts the live interval
  * without charging its extra cycles or delivering queued events. Completed bus beats still count.
  * After exception entry, the next safe bus tick or opted-in boundary can deliver queued work.
- * Not modelled: instruction fetch/prefetch beats, IRQ priorities beyond the highest pending level. */
+ * Not modelled: instruction fetch/prefetch beats or replay of lower generic IRQ requests. The VDP HInt
+ * has its own latch and survives higher levels. */
 void     bus_insn_begin(uint32_t logical_pc);
 void     bus_insn_end(uint32_t next_logical_pc, unsigned extra_cpu_cycles);
 bool     bus_insn_active(void);
 uint32_t bus_insn_boundary_pc(void);
-void     bus_insn_reset(void);   /* test/reset use */
+void     bus_insn_reset(void);   /* clear instruction intervals and latched bus events at reset */
 
 #endif /* GENRECOMP_BUS_H */

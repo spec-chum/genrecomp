@@ -18,13 +18,15 @@
   task's saved PC mid-function; those RTSes fall back to a plain return
   today. Making every call's return address an entry point would handle
   them, at a large cost in code size.
-- **H-interrupts.** The clock doesn't raise level-4 interrupts, so raster
-  splits (Pigskin's title screen) render wrong.
+- **Validate title raster splits.** The runtime delivers scanline-granular
+  level-4 H-interrupts, and the native suite checks a CRAM split in line-render
+  mode. Verify the effect during gameplay in titles that use it.
 
 ## Deferred
 
 - Timing-exact DMA and mid-frame raster effects that depend on it. DMA
   completes instantly today (see `docs/recomp-runtime.md`).
+- Exact HBlank IRQ phase and hardware interrupt frame timing.
 - Recompiling the Z80. It runs on GPGX's Z80 core; it only drives audio.
 - Linux and macOS as tested platforms. CI builds on Linux; no one has
   played a title there.
