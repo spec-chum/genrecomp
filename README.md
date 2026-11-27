@@ -127,5 +127,7 @@ Both `genrecomp_ref` and recompiled title binaries accept:
 - **Genesis Plus GX:** Charles MacDonald, Eke-Eke, and contributors
 - **Musashi 68000 core** (reference runner / validation): Karl Stenerud
 - **Nuked OPN2** (YM2612, inside Genesis Plus GX): Alexey Khokholov
+- **WinUAE** (68000 cycle-exact reference & `cputester` used for CPU validation): Toni Wilen and contributors
+- **SingleStepTests/m68000** (external 68000 instruction test vectors): [SingleStepTests/m68000](https://github.com/SingleStepTests/m68000)
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for contribution guidelines.
