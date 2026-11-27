@@ -1,187 +1,131 @@
 # genrecomp
 
-A toolkit for statically recompiling Sega Genesis / Mega Drive games to native
-code. A title's generator turns the game's 68000 machine code into C, and
-genrecomp supplies what that code talks to: the video and sound chips, the Z80,
-controllers, and a window or a headless recorder. The chips come from
-[Genesis Plus GX](https://github.com/ekeeke/Genesis-Plus-GX). The 68000 is never
-emulated; the game logic runs as compiled C.
+A static recompiler and runtime for Sega Mega Drive / Genesis games.
 
-This is [spec-chum's customised fork](https://github.com/spec-chum/genrecomp) of
-[sp00nznet/genrecomp](https://github.com/sp00nznet/genrecomp), originally part of
-the sp00nznet recomp family. It retains the original implementation wherever it
-works well, including the hardware backend, headless tooling and no-game-data policy.
+Instead of emulating the 68000 CPU at runtime, `genrecomp` disassembles a ROM's 68000 machine code ahead of time and translates it into native C. That generated C is compiled and linked against `genrecomp`, which provides the rest of the console (VDP, YM2612/PSG sound, Z80, controllers, windowing, and headless recording) via [Genesis Plus GX](https://github.com/ekeeke/Genesis-Plus-GX).
 
-## Fork direction
+This is [spec-chum's fork](https://github.com/spec-chum/genrecomp) of [sp00nznet/genrecomp](https://github.com/sp00nznet/genrecomp). No ROMs, game assets, or generated game source are included in this repository — you supply your own ROM locally.
 
-- Develop in one checkout. `origin` is our fork; `upstream` is the
-  original project, retained for selectively adopting useful improvements.
-- Optimise architecture, defaults and tools for our reverse-engineering workflow,
-  not automatic compatibility with upstream. Strict generation/dispatch diagnostics
-  remain the default; existing fixes and regression coverage must be preserved.
-- Avoid unnecessary divergence. Keep CPU fixes and their regression tests focused
-  and identifiable in history, without reorganising history or preparing branches
-  for hypothetical upstream contributions.
-- CPU correctness comes before diagnosing VDP/rendering differences. Coverage and
-  exclusions are recorded in [CPU validation](docs/cpu-validation.md).
+## What works
 
-## Status
+- **Verified Mega Drive games on this fork:**
+  - **Altered Beast** — boots, plays, and passes scripted replay verification, including guarded RAM-resident DMA code.
+  - **Fire Shark (USA)** — boots, plays, and passes multi-thousand-frame scripted replay verification.
+  - **Sonic the Hedgehog** — reaches gameplay including Labyrinth Zone with live audio and mid-screen H-interrupt underwater palette splits.
+- **Upstream titles** (verified on [sp00nznet/genrecomp](https://github.com/sp00nznet/genrecomp), not yet re-verified on this fork): **Jerry Glanville's Pigskin Footbrawl** and **General Chaos**.
+- **Core capabilities:** 68000-to-C translation with fail-fast diagnostics, RAM-code support with runtime guards, synchronous exceptions and operand-side address errors, level-4 H-interrupts with opt-in per-line rendering, SDL2 window/gamepad/audio output, and an interpreter-backed reference runner (`genrecomp_ref`) for comparison.
 
-**Alpha, unversioned.** Two titles play, both built by the shared
-recompiler in `tools/recompiler/`: Pigskin Footbrawl reaches full one-player
-matches, General Chaos reaches its battles. Audio is generated but not yet
-verified by ear. CPU validation is now available for selected instruction families,
-not full conformance (see [docs/cpu-validation.md](docs/cpu-validation.md) and
-[ROADMAP.md](ROADMAP.md)). These title results are from upstream; the CPU and
-strict-dispatch changes in this fork have not been revalidated on those games.
+## Prerequisites
 
-| Title | Repo | State |
-|---|---|---|
-| Jerry Glanville's Pigskin Footbrawl | [sp00nznet/pigskin](https://github.com/sp00nznet/pigskin) | In game: menus and full matches play |
-| General Chaos | [sp00nznet/genchaos](https://github.com/sp00nznet/genchaos) | In game: menus, squad selection, battles, battle report |
+- **Runtime & reference runner:** Git, CMake 3.16+, a C17 compiler (Visual Studio 2022 or MSYS2 UCRT64 GCC on Windows; GCC or Clang on Linux), and SDL2 2.x (`vcpkg` on Windows, `libsdl2-dev` on Linux).
+- **Recompiler (`tools/recompiler/`):** Python 3.10+ with Capstone 5.0.6 patched with `tools/recompiler/capstone-5.0.6-btst.patch` (see [docs/recompiler.md](docs/recompiler.md)).
+- **Optional:** `ffmpeg` on `PATH` for `--record`.
+- **Your own Mega Drive / Genesis ROM.**
 
-## Screenshots
+## Build
 
-Pigskin Footbrawl, recompiled, recorded headless with `--record`:
+Clone with the Genesis Plus GX submodule:
 
-![Pigskin Footbrawl in game](docs/screenshots/pigskin-ingame.png)
-
-## Getting Started
-
-genrecomp is a library plus the recompiler that feeds it, so the first successful run is: it builds, the
-self-check passes, and the reference runner plays your ROM. You need your own
-Genesis ROM; none is provided or downloaded.
-
-### Quick start (Windows)
-
-1. Download this repo (Code → Download ZIP) and unzip it, or clone it.
-2. Double-click **`Setup.cmd`**. It checks for Git, CMake, Visual Studio 2022
-   (C++ workload) and SDL2 via vcpkg, and **asks before installing** anything
-   missing, saying what and how big. It then fetches Genesis Plus GX, builds,
-   and runs the self-check. If a step fails, it stops with one sentence on what
-   to do and keeps the details in `setup.log`. Rerunning skips finished steps.
-3. When it asks, drag your ROM into the window for a 600-frame smoke test, or
-   press Enter to skip.
-4. It leaves **`Reference Runner.cmd`** in the folder: drag a ROM onto it to
-   play it.
-
-On Linux: `./setup.sh` (uses apt; `./setup.sh --yes path/to/rom.gen` runs
-unattended).
-
-### Step by step
-
-Prerequisites: Git, CMake 3.16+, Visual Studio 2022 with "Desktop development
-with C++" (or GCC/Clang on Linux), and SDL2 2.x (Windows: vcpkg; Linux:
-`libsdl2-dev`). The recompiler needs Python 3.10+ with `capstone`. `ffmpeg` on PATH is only needed for `--record`.
-
-1. Get the source with its submodule:
-   ```
-   git clone --recursive https://github.com/spec-chum/genrecomp.git
-   cd genrecomp
-   ```
-   Already cloned without `--recursive`? `git submodule update --init`.
-2. SDL2 (Windows):
-   ```
-   C:\vcpkg\vcpkg.exe install sdl2:x64-windows
-   ```
-3. Configure and build:
-   ```
-   cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DCMAKE_TOOLCHAIN_FILE=C:/vcpkg/scripts/buildsystems/vcpkg.cmake
-   cmake --build build --config Release
-   ```
-   Expected: the last lines name `genrecomp.lib`, `genrecomp_test_runtime.exe`,
-   `genrecomp_minimal.exe` and `genrecomp_ref.exe` under `build\...\Release\`.
-4. Self-check:
-   ```
-   ctest --test-dir build -C Release
-   ```
-   Expected: `100% tests passed, 0 tests failed`.
-5. Play your ROM on the reference runner, headless, for 10 seconds:
-   ```
-   build\Release\genrecomp_ref.exe --headless --frames 600 --record smoke.mp4 path\to\your.gen
-   ```
-   Expected last line: `platform: reached --frames 600, exiting`.
-
-Usual trip-ups:
-- `python` or `cmake` "not found" right after installing: open a new terminal
-  so the new PATH applies.
-- `Could not find a package configuration file provided by "SDL2"`: the
-  vcpkg toolchain file wasn't passed, or SDL2 was installed for another
-  triplet. Delete `build\` and redo step 3.
-- `ext/Genesis-Plus-GX` is empty: step 1's submodule command. A GitHub ZIP
-  never includes submodules; `Setup.cmd` fetches it for you.
-
-## Usage
-
-A title keeps a small `recomp.json` (seeds and dispatch tables, no code),
-generates its C from the user's ROM with `tools/recompiler/generate.py`, links
-`genrecomp`, and hands control to the generated reset code through
-`func_table_enter` (which never returns), with `genrecomp_vblank_irq()` from its
-VBlank callback. Use `func_table_call` only for routines that return to the host.
-Pigskin's [`src/main.c`](https://github.com/sp00nznet/pigskin) is the working
-example; [`examples/minimal`](examples/minimal/main.c) is the smallest skeleton.
-
-Every title and the reference runner take the same flags:
-
-```
---headless              no window, no audio device, no frame pacing (works over RDP)
---record out.mp4        pipe every frame to ffmpeg
---frames N              exit after N frames
---press F:BTN[:LEN]     hold BTN (START, A+RIGHT, ...) from frame F for LEN frames
---ram-dump DIR[:N]      RAM + VDP state to DIR/ram_<frame>.bin every N frames
+```bash
+git clone --recursive https://github.com/spec-chum/genrecomp.git
+cd genrecomp
 ```
 
-Finding a recompilation bug is usually: record the title and `genrecomp_ref`
-with the same `--press` script, see where the pictures diverge, then diff
-`--ram-dump` output around that frame. Worked through in
-[docs/recomp-runtime.md](docs/recomp-runtime.md).
+If you already cloned without `--recursive`, run `git submodule update --init`.
 
-## Documentation
+### Quick setup scripts
 
-- [docs/architecture.md](docs/architecture.md): the parts and the frame's data flow
-- [docs/recomp-runtime.md](docs/recomp-runtime.md): how recompiled code drives
-  GPGX, and every timing trap found so far
-- [docs/recompiler.md](docs/recompiler.md): the recompiler, title configs, and
-  how to get a new title running
-- [docs/memory_map.md](docs/memory_map.md): the Genesis 68K address space
-- [docs/cpu-validation.md](docs/cpu-validation.md): native regressions and optional
-  external instruction vectors, with exact coverage and exclusions
+- **Windows:** double-click `Setup.cmd` (checks prerequisites, asks before installing anything, builds, and runs tests).
+- **Linux:** `./setup.sh` (or `./setup.sh --yes path/to/rom.gen`).
 
-## Building from source
+### Manual build
 
-Step by step above is the build. CMake options: `GENRECOMP_BUILD_EXAMPLES`
-(default ON). CI builds and runs `ctest` on Windows (MSVC) and Linux (GCC)
-for every push and PR.
+**Windows (MSVC + vcpkg):**
 
-For an existing MSYS2 UCRT64 installation with GCC, Ninja, SDL2 and CMake,
-`build-local.sh` is an optional Windows helper (run from Git Bash/MSYS2):
+```pwsh
+C:\vcpkg\vcpkg.exe install sdl2:x64-windows
+cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DCMAKE_TOOLCHAIN_FILE=C:/vcpkg/scripts/buildsystems/vcpkg.cmake
+cmake --build build --config Release
+ctest --test-dir build -C Release --output-on-failure
+```
+
+**Windows (MSYS2 UCRT64 + Ninja, from Git Bash):**
 
 ```bash
 UCRT64_BIN=/c/msys64/ucrt64/bin bash build-local.sh
 ```
 
-It builds and runs CTest under `build/local/`, without downloading/installing
-anything or changing the global PATH. CMake/CTest are taken from PATH. If CMake
-is installed in a Python environment instead, set `CMAKE_PYTHON` to that Python
-executable. `BUILD_DIR`, `JOBS`, and extra CMake configure arguments are optional.
-The helper has no dependency on a particular parent workspace.
+**Linux:**
+
+```bash
+sudo apt-get install -y build-essential cmake libsdl2-dev
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j
+ctest --test-dir build --output-on-failure
+```
+
+## Usage
+
+### Reference runner
+
+Run a ROM on the interpreter-backed reference runner (useful as a baseline when bringing up a title):
+
+```bash
+# Windowed
+./build/genrecomp_ref path/to/your.bin
+
+# Headless smoke test with video recording
+./build/genrecomp_ref --headless --frames 600 --record smoke.mp4 path/to/your.bin
+```
+
+On Windows MSVC builds, the executable is `build\Release\genrecomp_ref.exe` (or `build\local\genrecomp_ref.exe` with `build-local.sh`).
+
+### Generating C from a ROM
+
+```bash
+python tools/recompiler/generate.py path/to/your.bin -o build/my-game -c path/to/recomp.json
+```
+
+Link the generated C files and a small host `main.c` against `genrecomp` (see [examples/minimal/main.c](examples/minimal/main.c) and [docs/recompiler.md](docs/recompiler.md)).
+
+### Common runtime flags
+
+Both `genrecomp_ref` and recompiled title binaries accept:
+
+```text
+--headless              no window, audio device, or frame pacing
+--record out.mp4        pipe video frames to ffmpeg
+--frames N              exit after N frames
+--press F:BTN[:LEN]     hold BTN (e.g. START, A+RIGHT) from frame F for LEN frames
+--ram-dump DIR[:N]      dump RAM and VDP state every N frames
+```
+
+## Limitations
+
+- **Not zero-config:** Every title still needs a small `recomp.json` config for indirect jump tables, unreached entry points, and any RAM-resident code.
+- **Approximate timing:** Instruction timing is estimated from bus accesses and DMA completes immediately. Cycle-exact DMA and mid-frame raster tricks that depend on exact bus timing are not modelled.
+- **Unsupported rare 68000 features:** `STOP`, `TAS`, `TRAPV`, `RESET`, Trace mode, bus errors (vector 2), and odd instruction-fetch faults are not implemented. Cooperative task switchers that `RTS` into unregistered mid-function addresses fail closed.
+- **Recording is video-only:** Live audio plays in windowed runs, but `--record` only writes video.
+- **No 68000 interpreter fallback:** Recompiled titles run generated C only.
+
+## Documentation
+
+- [docs/architecture.md](docs/architecture.md) — system layout and frame data flow
+- [docs/recompiler.md](docs/recompiler.md) — recompiler usage, Capstone patch setup, title configs, and exception/address-error matrix
+- [docs/recomp-runtime.md](docs/recomp-runtime.md) — runtime behaviour, H-interrupts, line rendering, and timing notes
+- [docs/memory_map.md](docs/memory_map.md) — Mega Drive 68000 address space
+- [docs/cpu-validation.md](docs/cpu-validation.md) — native regressions and external 68000 test vector runners
+- [ROADMAP.md](ROADMAP.md) — upcoming work and deferred items
 
 ## License
 
-genrecomp's code is [MIT](LICENSE). It links Genesis Plus GX, whose licence
-forbids selling or commercial use, so **any binary built with genrecomp is
-non-commercial**. Details and the full text: [NOTICE](NOTICE).
-
-Generated source and game data never go in this repo or any title's repo: you
-supply your own ROM and run the generator locally.
+`genrecomp`'s own code is [MIT](LICENSE) licensed. It links against Genesis Plus GX, whose licence forbids selling or commercial use, so **any binary built with `genrecomp` is non-commercial**. See [NOTICE](NOTICE) for full third-party licence details.
 
 ## Credits
 
-- Genesis Plus GX: Charles MacDonald, Eke-Eke, and contributors. Every chip
-  genrecomp exposes is their work.
-- Nuked OPN2 (YM2612, inside Genesis Plus GX): Alexey Khokholov.
+- **Original project:** [sp00nznet/genrecomp](https://github.com/sp00nznet/genrecomp)
+- **Genesis Plus GX:** Charles MacDonald, Eke-Eke, and contributors
+- **Musashi 68000 core** (reference runner / validation): Karl Stenerud
+- **Nuked OPN2** (YM2612, inside Genesis Plus GX): Alexey Khokholov
 
-## Contributors
-
-See [CONTRIBUTING.md](CONTRIBUTING.md). No outside contributions yet; when there
-are, they are credited in `CONTRIBUTORS.md`.
+See [CONTRIBUTING.md](CONTRIBUTING.md) for contribution guidelines.

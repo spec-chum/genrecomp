@@ -123,7 +123,7 @@ class RamCodeTests(unittest.TestCase):
     def test_bad_span_contents_fail_generation(self):
         cases = (
             (bytes.fromhex('4e71' '4e71'), 'falls off the end of the span'),
-            (bytes.fromhex('ffff'), 'cannot decode'),
+            (bytes.fromhex('aaaa'), 'cannot decode'),
             (bytes.fromhex('4ef8' '0210'), 'neither a declared RAM entry nor an ordinary ROM function'),
             (bytes.fromhex('4eb9' '00fff206' '4e75'), 'inside this RAM span but not a declared entry'),
             (bytes.fromhex('4efb' '0000' '4e75'), 'PC-relative indexed JMP'),
