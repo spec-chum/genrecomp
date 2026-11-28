@@ -37,47 +37,47 @@ void genrecomp_config_default(void)
     memset(&config, 0, sizeof(config));
 
     /* Sound */
-    config.hq_fm     = 1;
-    config.hq_psg    = 0;
-    config.filter    = 0;
-    config.ym2612    = 0; /* 0 = MAME YM2612 core */
-    config.ym2413    = 0;
-    config.mono      = 0;
-    config.psg_preamp  = 150;
-    config.fm_preamp   = 100;
+    config.hq_fm = 1;
+    config.hq_psg = 0;
+    config.filter = 0;
+    config.ym2612 = 0; /* 0 = MAME YM2612 core */
+    config.ym2413 = 0;
+    config.mono = 0;
+    config.psg_preamp = 150;
+    config.fm_preamp = 100;
     config.cdda_volume = 100;
-    config.pcm_volume  = 100;
-    config.lp_range  = 0;
-    config.low_freq  = 0;
+    config.pcm_volume = 100;
+    config.lp_range = 0;
+    config.low_freq = 0;
     config.high_freq = 0;
     config.lg = 1;
     config.mg = 1;
     config.hg = 1;
 
     /* System */
-    config.system        = 0;       /* 0 = auto-detect */
-    config.region_detect = 0;       /* 0 = auto-detect */
-    config.master_clock  = 0;       /* 0 = auto-detect */
-    config.vdp_mode      = 0;       /* 0 = auto-detect */
-    config.force_dtack   = 0;
-    config.addr_error    = 1;
-    config.bios          = 0;       /* No BIOS */
-    config.lock_on       = 0;
-    config.add_on        = 0;
-    config.overscan      = 0;
-    config.aspect_ratio  = 0;
-    config.ntsc          = 0;
-    config.lcd           = 0;
-    config.gg_extra      = 0;
-    config.left_border   = 0;
-    config.render        = 0;
+    config.system = 0;        /* 0 = auto-detect */
+    config.region_detect = 0; /* 0 = auto-detect */
+    config.master_clock = 0;  /* 0 = auto-detect */
+    config.vdp_mode = 0;      /* 0 = auto-detect */
+    config.force_dtack = 0;
+    config.addr_error = 1;
+    config.bios = 0; /* No BIOS */
+    config.lock_on = 0;
+    config.add_on = 0;
+    config.overscan = 0;
+    config.aspect_ratio = 0;
+    config.ntsc = 0;
+    config.lcd = 0;
+    config.gg_extra = 0;
+    config.left_border = 0;
+    config.render = 0;
 
     /* Input — default 2 gamepads */
-    config.input[0].device  = 1;    /* SYSTEM_GAMEPAD */
-    config.input[0].port    = 0;
-    config.input[0].padtype = 0;    /* DEVICE_PAD3B */
-    config.input[1].device  = 1;
-    config.input[1].port    = 1;
+    config.input[0].device = 1; /* SYSTEM_GAMEPAD */
+    config.input[0].port = 0;
+    config.input[0].padtype = 0; /* DEVICE_PAD3B */
+    config.input[1].device = 1;
+    config.input[1].port = 1;
     config.input[1].padtype = 0;
 
     /* No sprite limit */
@@ -95,25 +95,31 @@ void genrecomp_config_default(void)
 int load_archive(char *filename, unsigned char *buffer, int maxsize, char *extension)
 {
     FILE *f = fopen(filename, "rb");
-    if (!f) return 0;
+    if (!f)
+        return 0;
 
     /* Get file size */
     fseek(f, 0, SEEK_END);
     long size = ftell(f);
     fseek(f, 0, SEEK_SET);
 
-    if (size > maxsize) size = maxsize;
+    if (size > maxsize)
+        size = maxsize;
 
     size_t nread = fread(buffer, 1, (size_t)size, f);
     fclose(f);
 
     /* Set extension if requested */
-    if (extension) {
+    if (extension)
+    {
         const char *dot = strrchr(filename, '.');
-        if (dot) {
+        if (dot)
+        {
             strncpy(extension, dot, 15);
             extension[15] = '\0';
-        } else {
+        }
+        else
+        {
             strcpy(extension, ".bin");
         }
     }

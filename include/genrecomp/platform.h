@@ -12,8 +12,8 @@
 #include <stdint.h>
 
 /* Genesis output resolution (320x224 NTSC, can be 256 wide in H32 mode) */
-#define GEN_RENDER_WIDTH   320
-#define GEN_RENDER_HEIGHT  224
+#define GEN_RENDER_WIDTH 320
+#define GEN_RENDER_HEIGHT 224
 
 /* Consume runtime flags from argv and compact the rest (argv[1] onward is
  * left for the title, e.g. a ROM path). Returns the new argc. Flags:

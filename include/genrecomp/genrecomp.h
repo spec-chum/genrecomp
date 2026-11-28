@@ -69,8 +69,8 @@ void genrecomp_end_frame(void);
  * deferred callback delivery. genrecomp_end_frame presents that capture only; it does not read the live viewport or
  * write VDP status. If another frame completes before delivery, the newest capture replaces it. */
 void genrecomp_set_line_render(int enable);
-void genrecomp_capture_vblank(void);      /* bus: VBlank entry */
-void genrecomp_line_entered(int line);    /* bus: the clock has entered this line */
+void genrecomp_capture_vblank(void);   /* bus: VBlank entry */
+void genrecomp_line_entered(int line); /* bus: the clock has entered this line */
 
 /*
  * Trigger VBlank processing — VBlank flag, interrupt handling.

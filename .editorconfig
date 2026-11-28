@@ -1,0 +1,10 @@
+root = true
+
+# First-party C and headers only; leave the ext/ submodule and build outputs alone.
+[{src,include,tests,examples,tools}/**.{c,h}]
+indent_style = space
+indent_size = 4
+insert_final_newline = true
+
+# Preserve existing line endings. Brace style, pointer spacing and naming
+# conventions are not portable EditorConfig settings.

@@ -38,7 +38,7 @@
  * a full scanline, since GPGX's vdp_hvc_r() only looks 1 line ahead.
  * ================================================================ */
 #define BUS_CYCLES_PER_ACCESS 28
-#define BUS_MCYCLES_PER_CPU_CYCLE 7u  /* 68000 clock = master clock / 7 */
+#define BUS_MCYCLES_PER_CPU_CYCLE 7u /* 68000 clock = master clock / 7 */
 
 static bus_vblank_callback_t s_vblank_cb = NULL;
 /* Two separate guards. s_in_tick: the scanline/frame accounting loop is running (hardware only: Z80,
@@ -60,11 +60,12 @@ static bool s_vblank_deferred;
  * recompiled CPU owns this latch and checks IE1 at its delivery boundaries. */
 static bool s_hint_pending;
 
-void bus_set_vblank_callback(bus_vblank_callback_t cb) {
+void bus_set_vblank_callback(bus_vblank_callback_t cb)
+{
     s_vblank_cb = cb;
 }
 
-static uint32_t s_last_addr;  /* previous access, for the warning below */
+static uint32_t s_last_addr; /* previous access, for the warning below */
 
 /* Opt-in instruction interval (bus_insn_begin/end, see bus.h). While live, the clock and scanline
  * accounting run exactly as before, but the VBlank callback and pending-IRQ delivery are queued
@@ -73,30 +74,38 @@ static bool s_insn_draining;
 static uint32_t s_boundary_pc;
 
 /* The bus clock may start a guest delivery only outside the accounting loop and only when none of these hold. */
-static bool bus_can_deliver(void) {
+static bool bus_can_deliver(void)
+{
     return !s_delivering && !g_m68k_bus_critical && !g_m68k.insn_live && !g_m68k.irq_deferred && !s_insn_draining;
 }
 
 /* Keep the VDP latch separate from the CPU's highest queued request. IE1 gates the
  * asserted level even after an underflow, and acknowledging a higher level leaves HInt pending. */
-static bool bus_hint_asserted(void) {
+static bool bus_hint_asserted(void)
+{
     return s_hint_pending && (reg[0] & 0x10);
 }
 
-static uint8_t bus_pending_irq(void) {
+static uint8_t bus_pending_irq(void)
+{
     uint8_t level = g_m68k_irq_pending;
-    if (level < 4 && bus_hint_asserted()) return 4;
+    if (level < 4 && bus_hint_asserted())
+        return 4;
     return level;
 }
 
-static void bus_take_irq(uint8_t level) {
-    if (level == 4 && (reg[0] & 0x10)) s_hint_pending = false;
+static void bus_take_irq(uint8_t level)
+{
+    if (level == 4 && (reg[0] & 0x10))
+        s_hint_pending = false;
     recomp_m68k_interrupt(level);
 }
 
 /* The unwind barrier keeps vector-3 unwinds from crossing the clock. */
-static void bus_deliver_vblank(void) {
-    if (!s_vblank_deferred || !s_vblank_cb || !bus_can_deliver()) return;
+static void bus_deliver_vblank(void)
+{
+    if (!s_vblank_deferred || !s_vblank_cb || !bus_can_deliver())
+        return;
     s_vblank_deferred = false;
     s_delivering = true;
     int unwind_floor = func_table_barrier_enter();
@@ -107,8 +116,10 @@ static void bus_deliver_vblank(void) {
     s_delivering = false;
 }
 
-static void bus_deliver_clock_irq(uint8_t level) {
-    if (!recomp_m68k_irq_eligible(level) || !bus_can_deliver()) return;
+static void bus_deliver_clock_irq(uint8_t level)
+{
+    if (!recomp_m68k_irq_eligible(level) || !bus_can_deliver())
+        return;
     s_delivering = true;
     int unwind_floor = func_table_barrier_enter();
     bus_take_irq(level);
@@ -124,23 +135,32 @@ static void bus_deliver_clock_irq(uint8_t level) {
  * Rendering (genrecomp_end_frame) and VBlank scheduling (bus_account_lines) both read bitmap.viewport.h, so they
  * always agree. Same derivation as GPGX (system.c): the height comes from the registers, not from a constant here.
  * Interlace (reg 12 bits 1-2) is not handled: that stays with the interpreter's frame loop, which is not run. */
-static void bus_apply_pending_viewport(void) {
-    if (!(bitmap.viewport.changed & 2)) return;
+static void bus_apply_pending_viewport(void)
+{
+    if (!(bitmap.viewport.changed & 2))
+        return;
     bitmap.viewport.changed &= ~2;
-    if (reg[1] & 0x04) {                       /* Mode 5 */
-        if (reg[1] & 0x08) {                   /* 240 active lines */
+    if (reg[1] & 0x04)
+    { /* Mode 5 */
+        if (reg[1] & 0x08)
+        { /* 240 active lines */
             bitmap.viewport.h = 240;
             bitmap.viewport.y = (config.overscan & 1) * 24 * vdp_pal;
-        } else {                               /* 224 active lines */
+        }
+        else
+        { /* 224 active lines */
             bitmap.viewport.h = 224;
             bitmap.viewport.y = (config.overscan & 1) * (8 + (24 * vdp_pal));
         }
-    } else {                                   /* Mode 4: 192 active lines */
+    }
+    else
+    { /* Mode 4: 192 active lines */
         bitmap.viewport.h = 192;
         bitmap.viewport.y = (config.overscan & 1) * 24 * (vdp_pal + 1);
     }
     bitmap.viewport.w = 256 + ((reg[12] & 0x01) << 6);
-    if (bitmap.viewport.h != bitmap.viewport.oh) {
+    if (bitmap.viewport.h != bitmap.viewport.oh)
+    {
         bitmap.viewport.oh = bitmap.viewport.h;
         bitmap.viewport.changed |= 1;
     }
@@ -157,45 +177,63 @@ void genrecomp_line_entered(int line); /* genrecomp.c: opt-in line mode */
 
 /* GPGX's Mode 5 frame loop clocks the counter on active lines, checks for
  * a final underflow at VBlank entry, and reloads on the last blanking line. */
-static void bus_account_hint(int line, int vblank_line) {
-    if (line == lines_per_frame - 1) {
+static void bus_account_hint(int line, int vblank_line)
+{
+    if (line == lines_per_frame - 1)
+    {
         h_counter = reg[10];
-    } else if (line < vblank_line) {
-        if (h_counter == 0) {
+    }
+    else if (line < vblank_line)
+    {
+        if (h_counter == 0)
+        {
             h_counter = reg[10];
             s_hint_pending = true;
-        } else {
+        }
+        else
+        {
             h_counter--;
         }
-    } else if (line == vblank_line && h_counter == 0) {
+    }
+    else if (line == vblank_line && h_counter == 0)
+    {
         s_hint_pending = true;
     }
 }
 
-static void bus_account_lines(void) {
+static void bus_account_lines(void)
+{
     s_in_tick = true;
-    while ((m68k.cycles - mcycles_vdp) >= MCYCLES_PER_LINE) {
+    while ((m68k.cycles - mcycles_vdp) >= MCYCLES_PER_LINE)
+    {
         mcycles_vdp += MCYCLES_PER_LINE;
         v_counter++;
 
         int vblank_line = bitmap.viewport.h > 0 ? bitmap.viewport.h : 224;
         bool vblank_now = (v_counter == vblank_line);
-        if (vblank_now) {
+        if (vblank_now)
+        {
             status |= 0x08;
             Z80.irq_state = ASSERT_LINE;
         }
 
-        if (zstate == 1) z80_run(mcycles_vdp);
-        else Z80.cycles = mcycles_vdp;
+        if (zstate == 1)
+            z80_run(mcycles_vdp);
+        else
+            Z80.cycles = mcycles_vdp;
         Z80.irq_state = CLEAR_LINE;
 
-        if (vblank_now) genrecomp_capture_vblank();              /* line mode: capture before any deferred delivery */
-        if (vblank_now && s_vblank_cb) s_vblank_deferred = true;  /* delivered by bus_deliver_queued */
+        if (vblank_now)
+            genrecomp_capture_vblank(); /* line mode: capture before any deferred delivery */
+        if (vblank_now && s_vblank_cb)
+            s_vblank_deferred = true; /* delivered by bus_deliver_queued */
 
-        if (v_counter >= lines_per_frame) {
+        if (v_counter >= lines_per_frame)
+        {
             static int16_t s_samples[4096];
             int n = audio_update(s_samples);
-            if (n > 0) platform_queue_audio(s_samples, n);
+            if (n > 0)
+                platform_queue_audio(s_samples, n);
             v_counter = 0;
             status &= ~0x08;
             /* Rebase like system_frame_gen. The FIFO timestamps matter:
@@ -207,31 +245,36 @@ static void bus_account_lines(void) {
             mcycles_vdp = 0;
             dma_endCycles = 0;
             fifo_cycles[0] = fifo_cycles[1] = fifo_cycles[2] = fifo_cycles[3] = 0;
-            bus_apply_pending_viewport();   /* new frame: pending display change takes effect (see above) */
+            bus_apply_pending_viewport(); /* new frame: pending display change takes effect (see above) */
             vblank_line = bitmap.viewport.h > 0 ? bitmap.viewport.h : 224;
         }
-        genrecomp_line_entered(v_counter);                 /* the clock has entered this line */
+        genrecomp_line_entered(v_counter); /* the clock has entered this line */
         bus_account_hint(v_counter, vblank_line);
     }
     s_in_tick = false;
 }
 
-static void bus_clock(unsigned mclk, bool is_access) {
+static void bus_clock(unsigned mclk, bool is_access)
+{
     /* GPGX handlers may move m68k.cycles backwards: an access to an
      * unmapped area "locks up" the CPU by setting it to m68k.cycle_end,
      * which is 0 because m68k_run() never runs. Unsigned, that makes
      * (cycles - mcycles_vdp) huge and the line loop below races through
      * thousands of frames inside one access. Time never runs backwards. */
-    if (m68k.cycles < mcycles_vdp) {
+    if (m68k.cycles < mcycles_vdp)
+    {
         static int s_warned = 0;
         if (s_warned++ < 8)
-            fprintf(stderr, "bus: cycle counter went backwards (last access $%06X) -- "
-                            "unmapped access?\n", s_last_addr);
+            fprintf(stderr,
+                    "bus: cycle counter went backwards (last access $%06X) -- "
+                    "unmapped access?\n",
+                    s_last_addr);
         m68k.cycles = mcycles_vdp;
     }
     m68k.cycles += mclk;
 
-    if (is_access) {
+    if (is_access)
+    {
         /* Sync GPGX internal PC with recomp PC.
          * Some GPGX handlers (e.g. Z80 BUSACK) read m68k.pc for
          * "prefetched bus data" on unused bits. Keep them in sync. */
@@ -246,9 +289,10 @@ static void bus_clock(unsigned mclk, bool is_access) {
     }
 
     /* The accounting loop is not re-entrant, and nothing it runs can reach the bus. */
-    if (s_in_tick) return;
+    if (s_in_tick)
+        return;
 
-    bus_deliver_vblank();  /* deferred from an earlier tick */
+    bus_deliver_vblank(); /* deferred from an earlier tick */
     uint8_t level = bus_pending_irq();
     if (level != 4 || !bus_hint_asserted() || m68k.cycles - mcycles_vdp < MCYCLES_PER_LINE)
         bus_deliver_clock_irq(level);
@@ -256,19 +300,21 @@ static void bus_clock(unsigned mclk, bool is_access) {
     bool line_due = m68k.cycles - mcycles_vdp >= MCYCLES_PER_LINE;
     bus_account_lines();
     bool hint = line_due && bus_hint_asserted();
-    bus_deliver_vblank();  /* an immediate level 6 wins over HInt on this crossing */
+    bus_deliver_vblank(); /* an immediate level 6 wins over HInt on this crossing */
     if (hint && bus_hint_asserted() && bus_pending_irq() == 4)
         bus_deliver_clock_irq(4);
 }
 
-static void bus_tick_cycles(void) {
+static void bus_tick_cycles(void)
+{
     bus_clock(BUS_CYCLES_PER_ACCESS, true);
 }
 
 /* ================================================================
  * Opt-in instruction intervals (runtime pilot; nothing emits these yet)
  * ================================================================ */
-static _Noreturn void insn_fatal(const char *reason) {
+static _Noreturn void insn_fatal(const char *reason)
+{
     fprintf(stderr, "genrecomp: bus_insn: %s (boundary PC $%08X)\n", reason, s_boundary_pc);
     fflush(stderr);
     exit(EXIT_FAILURE);
@@ -277,15 +323,19 @@ static _Noreturn void insn_fatal(const char *reason) {
 /* Safe boundary: run the queued VBlank callback, then take a pending, unmasked IRQ (the SR
  * mask is re-read, so the callback's own request is seen). Skipped inside a vector-3 critical
  * section (stays queued) and never recursive. Bracketed by an unwind barrier like the tick. */
-static void bus_insn_drain(void) {
-    if (s_in_tick || !bus_can_deliver()) return;
+static void bus_insn_drain(void)
+{
+    if (s_in_tick || !bus_can_deliver())
+        return;
     s_insn_draining = true;
     int unwind_floor = func_table_barrier_enter();
     M68kInsnMeta insn = g_m68k.insn;
     uint32_t pc = s_boundary_pc;
-    if (s_vblank_deferred) {
+    if (s_vblank_deferred)
+    {
         s_vblank_deferred = false;
-        if (s_vblank_cb) {
+        if (s_vblank_cb)
+        {
             g_m68k.irq_deferred = true;
             s_vblank_cb();
             g_m68k.irq_deferred = false;
@@ -293,32 +343,45 @@ static void bus_insn_drain(void) {
     }
     s_boundary_pc = pc;
     uint8_t level = bus_pending_irq();
-    if (recomp_m68k_irq_eligible(level)) bus_take_irq(level);
+    if (recomp_m68k_irq_eligible(level))
+        bus_take_irq(level);
     s_boundary_pc = pc;
     g_m68k.insn = insn;
     func_table_barrier_leave(unwind_floor);
     s_insn_draining = false;
 }
 
-void bus_insn_begin(uint32_t logical_pc) {
-    if (g_m68k.insn_live) insn_fatal("bus_insn_begin inside a live interval");
+void bus_insn_begin(uint32_t logical_pc)
+{
+    if (g_m68k.insn_live)
+        insn_fatal("bus_insn_begin inside a live interval");
     s_boundary_pc = logical_pc;
     bus_insn_drain();           /* an IRQ eligible at entry is taken here */
     s_boundary_pc = logical_pc; /* handlers/callbacks may have run timed code */
     g_m68k.insn_live = true;
 }
 
-void bus_insn_end(uint32_t next_logical_pc, unsigned extra_cpu_cycles) {
-    if (!g_m68k.insn_live) insn_fatal("bus_insn_end without a live interval");
-    if (extra_cpu_cycles) bus_clock(extra_cpu_cycles * BUS_MCYCLES_PER_CPU_CYCLE, false);
+void bus_insn_end(uint32_t next_logical_pc, unsigned extra_cpu_cycles)
+{
+    if (!g_m68k.insn_live)
+        insn_fatal("bus_insn_end without a live interval");
+    if (extra_cpu_cycles)
+        bus_clock(extra_cpu_cycles * BUS_MCYCLES_PER_CPU_CYCLE, false);
     g_m68k.insn_live = false;
     s_boundary_pc = next_logical_pc;
     bus_insn_drain();
 }
 
-bool bus_insn_active(void) { return g_m68k.insn_live; }
-uint32_t bus_insn_boundary_pc(void) { return s_boundary_pc; }
-void bus_insn_reset(void) {
+bool bus_insn_active(void)
+{
+    return g_m68k.insn_live;
+}
+uint32_t bus_insn_boundary_pc(void)
+{
+    return s_boundary_pc;
+}
+void bus_insn_reset(void)
+{
     g_m68k.insn_live = g_m68k.irq_deferred = false;
     s_insn_draining = s_vblank_deferred = s_hint_pending = false;
     s_boundary_pc = 0;
@@ -335,15 +398,17 @@ void bus_insn_reset(void) {
  * completion, as if it happened between two instructions. Timing-exact
  * DMA (mid-frame raster effects fed by DMA) is out of scope.
  * ================================================================ */
-static void bus_finish_dma(void) {
-    if (!dma_length) return;
+static void bus_finish_dma(void)
+{
+    if (!dma_length)
+        return;
     unsigned int saved_cycles = m68k.cycles;
     uint16 saved_vblank = status & 0x08;
-    status |= 0x08;  /* blanking rate: largest chunk per call */
+    status |= 0x08; /* blanking rate: largest chunk per call */
     for (int guard = 0; dma_length && guard < 64; guard++)
         vdp_dma_update(0);
     status = (status & ~0x0A) | saved_vblank;
-    m68k.cycles = saved_cycles;  /* 68K-bus DMA stalls the CPU; we don't */
+    m68k.cycles = saved_cycles; /* 68K-bus DMA stalls the CPU; we don't */
 }
 
 /* ================================================================
@@ -351,15 +416,18 @@ static void bus_finish_dma(void) {
  * that touches that byte, with the shadow call stack. For "who overwrote
  * this" questions, e.g. a return address found zeroed at RTS.
  * ================================================================ */
-static void bus_watch(uint32_t addr, int size, uint32_t val) {
+static void bus_watch(uint32_t addr, int size, uint32_t val)
+{
     static int s_init;
     static uint32_t s_watch;
-    if (!s_init) {
+    if (!s_init)
+    {
         const char *w = getenv("GENRECOMP_WATCH");
         s_watch = w ? (uint32_t)strtoul(w, NULL, 16) & 0xFFFFFF : 0xFFFFFFFF;
         s_init = 1;
     }
-    if (s_watch - addr < (uint32_t)size) {
+    if (s_watch - addr < (uint32_t)size)
+    {
         fprintf(stderr, "watch: write%d $%06X = $%X, ", size * 8, addr, val);
         func_table_dump_stack(stderr);
     }
@@ -373,39 +441,46 @@ static void bus_watch(uint32_t addr, int size, uint32_t val) {
  * or read8/read16 handler functions (for I/O-mapped hardware).
  * ================================================================ */
 
-uint8_t bus_read8(uint32_t addr) {
+uint8_t bus_read8(uint32_t addr)
+{
     addr &= 0xFFFFFF;
     bus_tick_cycles();
     s_last_addr = addr;
     unsigned int region = (addr >> 16) & 0xFF;
     cpu_memory_map *map = &m68k.memory_map[region];
 
-    if (map->read8) {
+    if (map->read8)
+    {
         return (uint8_t)map->read8(addr);
     }
-    if (map->base) {
+    if (map->base)
+    {
         return READ_BYTE(map->base, addr & 0xFFFF);
     }
     return 0xFF;
 }
 
-uint16_t bus_read16(uint32_t addr) {
+uint16_t bus_read16(uint32_t addr)
+{
     addr &= 0xFFFFFF;
     bus_tick_cycles();
     s_last_addr = addr;
     unsigned int region = (addr >> 16) & 0xFF;
     cpu_memory_map *map = &m68k.memory_map[region];
 
-    if (map->read16) {
+    if (map->read16)
+    {
         return (uint16_t)map->read16(addr);
     }
-    if (map->base) {
+    if (map->base)
+    {
         return *(uint16 *)(map->base + (addr & 0xFFFF));
     }
     return 0xFFFF;
 }
 
-uint32_t bus_read32(uint32_t addr) {
+uint32_t bus_read32(uint32_t addr)
+{
     uint16_t hi = bus_read16(addr);
     uint16_t lo = bus_read16(addr + 2);
     return ((uint32_t)hi << 16) | lo;
@@ -415,7 +490,8 @@ uint32_t bus_read32(uint32_t addr) {
  * Flat 24-bit address space writes
  * ================================================================ */
 
-void bus_write8(uint32_t addr, uint8_t val) {
+void bus_write8(uint32_t addr, uint8_t val)
+{
     addr &= 0xFFFFFF;
     bus_watch(addr, 1, val);
     bus_tick_cycles();
@@ -423,17 +499,21 @@ void bus_write8(uint32_t addr, uint8_t val) {
     unsigned int region = (addr >> 16) & 0xFF;
     cpu_memory_map *map = &m68k.memory_map[region];
 
-    if (map->write8) {
+    if (map->write8)
+    {
         map->write8(addr, val);
-        if (region >= 0xC0 && region <= 0xDF) bus_finish_dma();
+        if (region >= 0xC0 && region <= 0xDF)
+            bus_finish_dma();
         return;
     }
-    if (map->base) {
+    if (map->base)
+    {
         WRITE_BYTE(map->base, addr & 0xFFFF, val);
     }
 }
 
-void bus_write16(uint32_t addr, uint16_t val) {
+void bus_write16(uint32_t addr, uint16_t val)
+{
     addr &= 0xFFFFFF;
     bus_watch(addr, 2, val);
     bus_tick_cycles();
@@ -441,17 +521,21 @@ void bus_write16(uint32_t addr, uint16_t val) {
     unsigned int region = (addr >> 16) & 0xFF;
     cpu_memory_map *map = &m68k.memory_map[region];
 
-    if (map->write16) {
+    if (map->write16)
+    {
         map->write16(addr, val);
-        if (region >= 0xC0 && region <= 0xDF) bus_finish_dma();
+        if (region >= 0xC0 && region <= 0xDF)
+            bus_finish_dma();
         return;
     }
-    if (map->base) {
+    if (map->base)
+    {
         *(uint16 *)(map->base + (addr & 0xFFFF)) = val;
     }
 }
 
-void bus_write32(uint32_t addr, uint32_t val) {
+void bus_write32(uint32_t addr, uint32_t val)
+{
     bus_write16(addr, (uint16_t)(val >> 16));
     bus_write16(addr + 2, (uint16_t)(val & 0xFFFF));
 }
@@ -463,21 +547,28 @@ void bus_write32(uint32_t addr, uint32_t val) {
  * These functions access it directly for stack/local operations.
  * ================================================================ */
 
-uint8_t bus_ram_read8(uint16_t offset) {
+uint8_t bus_ram_read8(uint16_t offset)
+{
     return READ_BYTE(work_ram, offset);
 }
 
-void bus_ram_write8(uint16_t offset, uint8_t val) {
+void bus_ram_write8(uint16_t offset, uint8_t val)
+{
     WRITE_BYTE(work_ram, offset, val);
 }
 
-void bus_verify_ram_code(const char *name, uint32_t ram_addr, uint32_t rom_source,
-                         const uint8_t *expected, uint32_t length) {
-    for (uint32_t i = 0; i < length; i++) {
+void bus_verify_ram_code(const char *name, uint32_t ram_addr, uint32_t rom_source, const uint8_t *expected,
+                         uint32_t length)
+{
+    for (uint32_t i = 0; i < length; i++)
+    {
         uint8_t live = bus_ram_read8((uint16_t)((ram_addr + i) & 0xFFFF));
-        if (live == expected[i]) continue;
-        fprintf(stderr, "genrecomp: fatal RAM code mismatch: %s at $%06X: expected %02X (ROM source $%06X), "
-                "live %02X\n", name, (ram_addr + i) & 0xFFFFFF, expected[i], rom_source + i, live);
+        if (live == expected[i])
+            continue;
+        fprintf(stderr,
+                "genrecomp: fatal RAM code mismatch: %s at $%06X: expected %02X (ROM source $%06X), "
+                "live %02X\n",
+                name, (ram_addr + i) & 0xFFFFFF, expected[i], rom_source + i, live);
         fprintf(stderr, "context PC=$%08X SP=$%08X SR=$%04X\n", g_m68k.pc, g_m68k.a[7], m68k_get_sr());
         func_table_dump_stack(stderr);
         fflush(stderr);
@@ -485,24 +576,29 @@ void bus_verify_ram_code(const char *name, uint32_t ram_addr, uint32_t rom_sourc
     }
 }
 
-uint16_t bus_ram_read16(uint16_t offset) {
+uint16_t bus_ram_read16(uint16_t offset)
+{
     return *(uint16 *)(work_ram + offset);
 }
 
-void bus_ram_write16(uint16_t offset, uint16_t val) {
+void bus_ram_write16(uint16_t offset, uint16_t val)
+{
     *(uint16 *)(work_ram + offset) = val;
 }
 
-uint32_t bus_ram_read32(uint16_t offset) {
+uint32_t bus_ram_read32(uint16_t offset)
+{
     return ((uint32_t)bus_ram_read16(offset) << 16) | bus_ram_read16(offset + 2);
 }
 
-void bus_ram_write32(uint16_t offset, uint32_t val) {
+void bus_ram_write32(uint16_t offset, uint32_t val)
+{
     bus_ram_write16(offset, (uint16_t)(val >> 16));
     bus_ram_write16(offset + 2, (uint16_t)(val & 0xFFFF));
 }
 
-void bus_dump_state(FILE *f) {
+void bus_dump_state(FILE *f)
+{
     /* Layout: work RAM 64K | VDP regs 32 | CRAM 128 | VSRAM 128 | VRAM 64K.
      * RAM is in GPGX's native (LSB_FIRST byte-swapped) order. */
     fwrite(work_ram, 1, 0x10000, f);
@@ -512,16 +608,20 @@ void bus_dump_state(FILE *f) {
     fwrite(vram, 1, 0x10000, f);
 }
 
-uint8_t *bus_get_ram(void) {
+uint8_t *bus_get_ram(void)
+{
     return work_ram;
 }
 
-const uint8_t *bus_get_rom(uint32_t *size_out) {
+const uint8_t *bus_get_rom(uint32_t *size_out)
+{
     /* ROM is mapped starting at region 0x00 of the memory map */
-    if (size_out) {
+    if (size_out)
+    {
         *size_out = rominfo.romend + 1;
     }
-    if (m68k.memory_map[0].base) {
+    if (m68k.memory_map[0].base)
+    {
         return m68k.memory_map[0].base;
     }
     return NULL;

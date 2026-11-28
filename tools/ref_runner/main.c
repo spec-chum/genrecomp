@@ -16,31 +16,40 @@
 
 #include "shared.h"
 
-int main(int argc, char *argv[]) {
+int main(int argc, char *argv[])
+{
     argc = platform_parse_args(argc, argv);
-    if (argc < 2) {
+    if (argc < 2)
+    {
         fprintf(stderr, "usage: genrecomp_ref [--headless] [--record out.mp4] "
                         "[--frames N] [--press F:BTN[:LEN]] [--ram-dump DIR:EVERY] rom.gen\n");
         return 1;
     }
-    if (!genrecomp_init("genrecomp reference", 3)) return 1;
+    if (!genrecomp_init("genrecomp reference", 3))
+        return 1;
 
     /* Not genrecomp_load_rom: that stubs Z80 bus control for recompiled
      * code, and the reference must run the untouched hardware. */
     char path[MAXPATHLEN];
     strncpy(path, argv[1], sizeof(path) - 1);
     path[sizeof(path) - 1] = 0;
-    if (!load_rom(path)) { fprintf(stderr, "ref: cannot load %s\n", argv[1]); return 1; }
+    if (!load_rom(path))
+    {
+        fprintf(stderr, "ref: cannot load %s\n", argv[1]);
+        return 1;
+    }
     audio_init(44100, 0);
-    input.system[0] = SYSTEM_GAMEPAD;  /* before system_init: io_init binds ports */
+    input.system[0] = SYSTEM_GAMEPAD; /* before system_init: io_init binds ports */
     input.system[1] = SYSTEM_GAMEPAD;
     system_init();
     system_reset();
 
     static uint8_t present[GEN_RENDER_WIDTH * GEN_RENDER_HEIGHT * 4];
     static int16_t audio[4096];
-    for (;;) {
-        if (!platform_poll_events()) break;
+    for (;;)
+    {
+        if (!platform_poll_events())
+            break;
         recomp_input_update();
         system_frame_gen(0);
         audio_update(audio);

@@ -10,28 +10,51 @@
 #include <genrecomp/m68k.h>
 #include <genrecomp/func_table.h>
 #include <genrecomp/bus.h>
-#include "shared.h"   /* GPGX: map work RAM for the 68K stack */
+#include "shared.h" /* GPGX: map work RAM for the 68K stack */
 #include <stdio.h>
 #include <stdlib.h>
 
 /* always on: Release builds define NDEBUG */
-#define CHECK(c) do { if (!(c)) { printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); exit(1); } } while (0)
+#define CHECK(c)                                                                                                       \
+    do                                                                                                                 \
+    {                                                                                                                  \
+        if (!(c))                                                                                                      \
+        {                                                                                                              \
+            printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c);                                                        \
+            exit(1);                                                                                                   \
+        }                                                                                                              \
+    } while (0)
 
 static int s_hops, s_cont;
 
 /* PEA $3000; BRA $2100 ... RTS: the routine returns into the continuation
  * it pushed, which then returns to the original caller. */
-static void pea_bra(void) { g_m68k.a[7] -= 4; bus_write32(g_m68k.a[7], 0x3000); func_table_tail(0x2100); }
-static void does_rts(void) { func_table_rts(); }
-static void continuation(void) { s_cont++; func_table_rts(); }
-
-static void hop(void) {
-    /* M68K: BRA to itself 10000 times. Nested C calls would hit the
-     * dispatcher's depth-500 abort long before the count is reached. */
-    if (++s_hops < 10000) func_table_tail(0x1000);
+static void pea_bra(void)
+{
+    g_m68k.a[7] -= 4;
+    bus_write32(g_m68k.a[7], 0x3000);
+    func_table_tail(0x2100);
+}
+static void does_rts(void)
+{
+    func_table_rts();
+}
+static void continuation(void)
+{
+    s_cont++;
+    func_table_rts();
 }
 
-int main(void) {
+static void hop(void)
+{
+    /* M68K: BRA to itself 10000 times. Nested C calls would hit the
+     * dispatcher's depth-500 abort long before the count is reached. */
+    if (++s_hops < 10000)
+        func_table_tail(0x1000);
+}
+
+int main(void)
+{
     /* ror.w #8 then swap: the upper word must survive the .w rotate */
     g_m68k.d[1] = 0x007FBCA0;
     M68K_ROR16(g_m68k.d[1], 8);
@@ -50,24 +73,31 @@ int main(void) {
     CHECK(g_m68k.d[0] == 0x1234007F);
 
     /* BCD: 45+38=83, 99+1=00 carry, 23-19=04, 00-01=99 borrow, NBCD 01 = 99 */
-    g_m68k.flag_X = false; g_m68k.d[2] = 0xAAAA0045;
+    g_m68k.flag_X = false;
+    g_m68k.d[2] = 0xAAAA0045;
     M68K_ABCD(g_m68k.d[2], 0x38);
     CHECK(g_m68k.d[2] == 0xAAAA0083 && !g_m68k.flag_C);
-    g_m68k.flag_X = false; g_m68k.d[2] = 0x99;
+    g_m68k.flag_X = false;
+    g_m68k.d[2] = 0x99;
     M68K_ABCD(g_m68k.d[2], 0x01);
     CHECK(g_m68k.d[2] == 0x00 && g_m68k.flag_C && g_m68k.flag_X);
-    g_m68k.flag_X = false; g_m68k.d[2] = 0x23;
+    g_m68k.flag_X = false;
+    g_m68k.d[2] = 0x23;
     M68K_SBCD(g_m68k.d[2], 0x19);
     CHECK(g_m68k.d[2] == 0x04 && !g_m68k.flag_C);
-    g_m68k.flag_X = false; g_m68k.d[2] = 0x00;
+    g_m68k.flag_X = false;
+    g_m68k.d[2] = 0x00;
     M68K_SBCD(g_m68k.d[2], 0x01);
     CHECK(g_m68k.d[2] == 0x99 && g_m68k.flag_C);
-    g_m68k.flag_X = false; g_m68k.flag_Z = true; g_m68k.d[2] = 0x01;
+    g_m68k.flag_X = false;
+    g_m68k.flag_Z = true;
+    g_m68k.d[2] = 0x01;
     M68K_NBCD(g_m68k.d[2]);
     CHECK(g_m68k.d[2] == 0x99 && g_m68k.flag_C && !g_m68k.flag_Z);
 
     /* ASL overflow is sticky across every intermediate sign transition. */
-    g_m68k.d[0] = 0x12340040; g_m68k.flag_X = true;
+    g_m68k.d[0] = 0x12340040;
+    g_m68k.flag_X = true;
     M68K_ASL8(g_m68k.d[0], 0);
     CHECK(g_m68k.d[0] == 0x12340040 && !g_m68k.flag_C && !g_m68k.flag_V && g_m68k.flag_X);
     M68K_ASL8(g_m68k.d[0], 1);
@@ -81,7 +111,8 @@ int main(void) {
     g_m68k.d[0] = 0xFFFFFFFF;
     M68K_ASL32(g_m68k.d[0], 63);
     CHECK(g_m68k.d[0] == 0 && g_m68k.flag_V && g_m68k.flag_Z && !g_m68k.flag_C && !g_m68k.flag_X);
-    g_m68k.d[0] = 0x80000000; g_m68k.flag_X = true;
+    g_m68k.d[0] = 0x80000000;
+    g_m68k.flag_X = true;
     M68K_ASL32(g_m68k.d[0], 64);
     CHECK(g_m68k.d[0] == 0x80000000 && !g_m68k.flag_C && !g_m68k.flag_V && g_m68k.flag_X && g_m68k.flag_N);
 

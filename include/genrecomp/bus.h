@@ -33,29 +33,29 @@
  * only A23-A0. Longs are two word beats and wrap at the 24-bit boundary.
  * This does not truncate address registers or implement alignment faults.
  * Values are big-endian, like real hardware. */
-uint8_t  bus_read8(uint32_t addr);
+uint8_t bus_read8(uint32_t addr);
 uint16_t bus_read16(uint32_t addr);
 uint32_t bus_read32(uint32_t addr);
-void     bus_write8(uint32_t addr, uint8_t val);
-void     bus_write16(uint32_t addr, uint16_t val);
-void     bus_write32(uint32_t addr, uint32_t val);
+void bus_write8(uint32_t addr, uint8_t val);
+void bus_write16(uint32_t addr, uint16_t val);
+void bus_write32(uint32_t addr, uint32_t val);
 
 /* Direct M68K RAM access (faster than bus routing for stack/local operations) */
 /* Offset is 0x0000-0xFFFF within the 64KB RAM */
-uint8_t  bus_ram_read8(uint16_t offset);
-void     bus_ram_write8(uint16_t offset, uint8_t val);
+uint8_t bus_ram_read8(uint16_t offset);
+void bus_ram_write8(uint16_t offset, uint8_t val);
 uint16_t bus_ram_read16(uint16_t offset);
-void     bus_ram_write16(uint16_t offset, uint16_t val);
+void bus_ram_write16(uint16_t offset, uint16_t val);
 uint32_t bus_ram_read32(uint16_t offset);
-void     bus_ram_write32(uint16_t offset, uint32_t val);
+void bus_ram_write32(uint16_t offset, uint32_t val);
 
 /* Guard emitted at the entry of statically declared RAM code (title config "ram_code"). Compares the
  * live work-RAM bytes at ram_addr (raw logical address, only A15-A0 select work RAM) with the immutable
  * ROM source bytes the translation was made from. It reads work RAM directly: no bus clock, no guest
  * cycles, no VBlank/IRQ delivery. On the first difference it prints the address, expected and live bytes
  * plus guest context to stderr and exits with EXIT_FAILURE, before the routine has any side effect. */
-void bus_verify_ram_code(const char *name, uint32_t ram_addr, uint32_t rom_source,
-                         const uint8_t *expected, uint32_t length);
+void bus_verify_ram_code(const char *name, uint32_t ram_addr, uint32_t rom_source, const uint8_t *expected,
+                         uint32_t length);
 
 /* Get pointer to M68K RAM (64KB) for bulk access */
 uint8_t *bus_get_ram(void);
@@ -105,10 +105,10 @@ void bus_set_vblank_callback(bus_vblank_callback_t cb);
  * After exception entry, the next safe bus tick or opted-in boundary can deliver queued work.
  * Not modelled: instruction fetch/prefetch beats or replay of lower generic IRQ requests. The VDP HInt
  * has its own latch and survives higher levels. */
-void     bus_insn_begin(uint32_t logical_pc);
-void     bus_insn_end(uint32_t next_logical_pc, unsigned extra_cpu_cycles);
-bool     bus_insn_active(void);
+void bus_insn_begin(uint32_t logical_pc);
+void bus_insn_end(uint32_t next_logical_pc, unsigned extra_cpu_cycles);
+bool bus_insn_active(void);
 uint32_t bus_insn_boundary_pc(void);
-void     bus_insn_reset(void);   /* clear instruction intervals and latched bus events at reset */
+void bus_insn_reset(void); /* clear instruction intervals and latched bus events at reset */
 
 #endif /* GENRECOMP_BUS_H */

@@ -73,42 +73,56 @@
 /* Set (or update, per access: the stacked PC depends on the EA) the metadata. It is
  * part of g_m68k, so an interrupt taken between two accesses of one instruction
  * restores it; reset clears it. */
-static inline void m68k_insn_meta(uint32_t raw_logical_stacked_pc, uint16_t opcode) {
+static inline void m68k_insn_meta(uint32_t raw_logical_stacked_pc, uint16_t opcode)
+{
     g_m68k.insn.stacked_pc = raw_logical_stacked_pc;
     g_m68k.insn.opcode = opcode;
 }
 /* Same, from a translated (physical) PC: adds the current logical-PC bias. */
 uint32_t func_table_logical_pc(uint32_t physical);
-static inline void m68k_insn_meta_phys(uint32_t physical_stacked_pc, uint16_t opcode) {
+static inline void m68k_insn_meta_phys(uint32_t physical_stacked_pc, uint16_t opcode)
+{
     m68k_insn_meta(func_table_logical_pc(physical_stacked_pc), opcode);
 }
 
 /* Slow path; does not return. read: access direction; program: program space FC. */
 _Noreturn void m68k_address_error(uint32_t address, bool read, bool program_space);
 
-static inline uint16_t m68k_read16(uint32_t a) {
-    if (a & 1u) m68k_address_error(a, true, false);
+static inline uint16_t m68k_read16(uint32_t a)
+{
+    if (a & 1u)
+        m68k_address_error(a, true, false);
     return bus_read16(a);
 }
-static inline uint32_t m68k_read32(uint32_t a) {
-    if (a & 1u) m68k_address_error(a, true, false);
+static inline uint32_t m68k_read32(uint32_t a)
+{
+    if (a & 1u)
+        m68k_address_error(a, true, false);
     return bus_read32(a);
 }
-static inline void m68k_write16(uint32_t a, uint16_t v) {
-    if (a & 1u) m68k_address_error(a, false, false);
+static inline void m68k_write16(uint32_t a, uint16_t v)
+{
+    if (a & 1u)
+        m68k_address_error(a, false, false);
     bus_write16(a, v);
 }
-static inline void m68k_write32(uint32_t a, uint32_t v) {
-    if (a & 1u) m68k_address_error(a, false, false);
+static inline void m68k_write32(uint32_t a, uint32_t v)
+{
+    if (a & 1u)
+        m68k_address_error(a, false, false);
     bus_write32(a, v);
 }
 /* Program-space operand reads (PC-relative EAs): FC 2/6. */
-static inline uint16_t m68k_read16_program(uint32_t a) {
-    if (a & 1u) m68k_address_error(a, true, true);
+static inline uint16_t m68k_read16_program(uint32_t a)
+{
+    if (a & 1u)
+        m68k_address_error(a, true, true);
     return bus_read16(a);
 }
-static inline uint32_t m68k_read32_program(uint32_t a) {
-    if (a & 1u) m68k_address_error(a, true, true);
+static inline uint32_t m68k_read32_program(uint32_t a)
+{
+    if (a & 1u)
+        m68k_address_error(a, true, true);
     return bus_read32(a);
 }
 
@@ -142,41 +156,49 @@ static inline uint32_t m68k_read32_program(uint32_t a) {
  * already A7-4 at the fault). It is NOT used for MOVE.L <ea>,-(An), which writes the low word
  * first, faults at An-2 and leaves An unchanged (SingleStepTests and WinUAE; emitted by
  * generate.py), nor for LINK, which restores A7 (WinUAE). */
-static inline uint16_t m68k_read16_postinc(unsigned n) {
+static inline uint16_t m68k_read16_postinc(unsigned n)
+{
     uint32_t a = g_m68k.a[n];
     uint16_t v = m68k_read16(a);
     g_m68k.a[n] = a + 2u;
     return v;
 }
-static inline uint16_t m68k_read16_predec(unsigned n) {
+static inline uint16_t m68k_read16_predec(unsigned n)
+{
     g_m68k.a[n] -= 2u;
     return m68k_read16(g_m68k.a[n]);
 }
-static inline uint32_t m68k_read32_postinc(unsigned n) {
+static inline uint32_t m68k_read32_postinc(unsigned n)
+{
     uint32_t a = g_m68k.a[n];
     uint32_t v = m68k_read32(a);
     g_m68k.a[n] = a + 4u;
     return v;
 }
-static inline uint32_t m68k_read32_predec(unsigned n) {
+static inline uint32_t m68k_read32_predec(unsigned n)
+{
     g_m68k.a[n] -= 4u;
     return m68k_read32(g_m68k.a[n]);
 }
-static inline void m68k_write16_postinc(unsigned n, uint16_t v) {
+static inline void m68k_write16_postinc(unsigned n, uint16_t v)
+{
     uint32_t a = g_m68k.a[n];
     m68k_write16(a, v);
     g_m68k.a[n] = a + 2u;
 }
-static inline void m68k_write16_predec(unsigned n, uint16_t v) {
+static inline void m68k_write16_predec(unsigned n, uint16_t v)
+{
     g_m68k.a[n] -= 2u;
     m68k_write16(g_m68k.a[n], v);
 }
-static inline void m68k_write32_postinc(unsigned n, uint32_t v) {
+static inline void m68k_write32_postinc(unsigned n, uint32_t v)
+{
     uint32_t a = g_m68k.a[n];
     m68k_write32(a, v);
     g_m68k.a[n] = a + 4u;
 }
-static inline void m68k_write32_predec(unsigned n, uint32_t v) {
+static inline void m68k_write32_predec(unsigned n, uint32_t v)
+{
     g_m68k.a[n] -= 4u;
     m68k_write32(g_m68k.a[n], v);
 }

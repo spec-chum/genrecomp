@@ -6,20 +6,30 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define CHECK(c) do { if (!(c)) { fprintf(stderr, "FAIL: %s\n", #c); exit(2); } } while (0)
+#define CHECK(c)                                                                                                       \
+    do                                                                                                                 \
+    {                                                                                                                  \
+        if (!(c))                                                                                                      \
+        {                                                                                                              \
+            fprintf(stderr, "FAIL: %s\n", #c);                                                                         \
+            exit(2);                                                                                                   \
+        }                                                                                                              \
+    } while (0)
 
 M68kContext g_m68k;
 static uint32_t stack[1024];
 static int continued;
 
 /* Model 68000 bus selection: only A23-A0 choose the physical address. */
-uint32_t bus_read32(uint32_t addr) {
+uint32_t bus_read32(uint32_t addr)
+{
     addr &= 0xFFFFFF;
     CHECK((addr & 3) == 0 && addr / 4 < 1024);
     return stack[addr / 4];
 }
 
-void bus_write32(uint32_t addr, uint32_t value) {
+void bus_write32(uint32_t addr, uint32_t value)
+{
     addr &= 0xFFFFFF;
     CHECK((addr & 3) == 0 && addr / 4 < 1024);
     stack[addr / 4] = value;
@@ -29,27 +39,80 @@ void bus_write32(uint32_t addr, uint32_t value) {
  * stubs record the order and arguments: begin, then the stack beats, then end, then dispatch. */
 static int insn_live, insn_events, last_end_extra;
 static uint32_t last_begin_pc, last_end_pc, a7_at_end, word_at_end;
-void bus_insn_begin(uint32_t pc) { CHECK(!insn_live); insn_live = 1; insn_events++; last_begin_pc = pc; }
-void bus_insn_end(uint32_t pc, unsigned extra) {
+void bus_insn_begin(uint32_t pc)
+{
+    CHECK(!insn_live);
+    insn_live = 1;
+    insn_events++;
+    last_begin_pc = pc;
+}
+void bus_insn_end(uint32_t pc, unsigned extra)
+{
     CHECK(insn_live);
-    insn_live = 0; insn_events++; last_end_pc = pc; last_end_extra = (int)extra;
-    a7_at_end = g_m68k.a[7]; word_at_end = stack[(g_m68k.a[7] & 0xFFFFFF) / 4];
+    insn_live = 0;
+    insn_events++;
+    last_end_pc = pc;
+    last_end_extra = (int)extra;
+    a7_at_end = g_m68k.a[7];
+    word_at_end = stack[(g_m68k.a[7] & 0xFFFFFF) / 4];
 }
 static int callee_ran_after_end;
-static void timed_callee(void) { CHECK(!insn_live); callee_ran_after_end = insn_events == 2; }
-static void timed_rts(void) { func_table_rts_timed(0x1234, 8); }
-static void timed_alias_rts(void) { bus_write32(g_m68k.a[7], 0x5A003000); func_table_rts_timed(0x1236, 8); }
-static void timed_redirect(void) { bus_write32(g_m68k.a[7], 0x4000); func_table_rts_timed(0x1238, 8); }
+static void timed_callee(void)
+{
+    CHECK(!insn_live);
+    callee_ran_after_end = insn_events == 2;
+}
+static void timed_rts(void)
+{
+    func_table_rts_timed(0x1234, 8);
+}
+static void timed_alias_rts(void)
+{
+    bus_write32(g_m68k.a[7], 0x5A003000);
+    func_table_rts_timed(0x1236, 8);
+}
+static void timed_redirect(void)
+{
+    bus_write32(g_m68k.a[7], 0x4000);
+    func_table_rts_timed(0x1238, 8);
+}
 
-static void noop(void) {}
-static void rts(void) { func_table_rts(); }
-static void missing(void) { func_table_call(0xDEAD00); continued++; }
-static void tail_missing(void) { func_table_tail(0xDEAD00); }
-static void tail_zero(void) { func_table_tail(0); }
-static void recurse(void) { func_table_call(0x1000); }
-static void bad_return(void) { bus_write32(g_m68k.a[7], 0xDEAD00); func_table_rts(); }
-static void continuation(void) { continued++; func_table_rts(); }
-static void pushed_return(void) {
+static void noop(void)
+{
+}
+static void rts(void)
+{
+    func_table_rts();
+}
+static void missing(void)
+{
+    func_table_call(0xDEAD00);
+    continued++;
+}
+static void tail_missing(void)
+{
+    func_table_tail(0xDEAD00);
+}
+static void tail_zero(void)
+{
+    func_table_tail(0);
+}
+static void recurse(void)
+{
+    func_table_call(0x1000);
+}
+static void bad_return(void)
+{
+    bus_write32(g_m68k.a[7], 0xDEAD00);
+    func_table_rts();
+}
+static void continuation(void)
+{
+    continued++;
+    func_table_rts();
+}
+static void pushed_return(void)
+{
     g_m68k.a[7] -= 4;
     bus_write32(g_m68k.a[7], 0x3000);
     func_table_tail(0x2100);
@@ -57,26 +120,42 @@ static void pushed_return(void) {
 
 static int hits_a, hits_b;
 static uint32_t seen_sp, seen_word;
-static void fn_a(void) { hits_a++; }
-static void fn_b(void) { hits_b++; }
-static void tail_high(void) { func_table_tail(0xA5002100); }
-static void tail_high_zero(void) { func_table_tail(0x7F000000); }
-static void record_rts(void) {
+static void fn_a(void)
+{
+    hits_a++;
+}
+static void fn_b(void)
+{
+    hits_b++;
+}
+static void tail_high(void)
+{
+    func_table_tail(0xA5002100);
+}
+static void tail_high_zero(void)
+{
+    func_table_tail(0x7F000000);
+}
+static void record_rts(void)
+{
     seen_sp = g_m68k.a[7];
     seen_word = bus_read32(g_m68k.a[7]);
     func_table_rts();
 }
-static void pushed_alias_return(void) {
+static void pushed_alias_return(void)
+{
     g_m68k.a[7] -= 4;
     bus_write32(g_m68k.a[7], 0xCC003000);
     func_table_tail(0x9F002100);
 }
-static void rewrite_alias_same(void) {
+static void rewrite_alias_same(void)
+{
     bus_write32(g_m68k.a[7], 0x5A003000); /* Alias of the expected return. */
     func_table_rts();
 }
 
-static void test_aliases(void) {
+static void test_aliases(void)
+{
     func_table_init();
     func_table_register(0x01001000, fn_a);
     CHECK(func_table_lookup(0x1000) == fn_a && func_table_lookup(0xFF001000) == fn_a);
@@ -84,12 +163,15 @@ static void test_aliases(void) {
     CHECK(func_table_lookup(0x01001000) == fn_b && func_table_lookup(0x1000) == fn_b);
 
     /* All 256 upper bytes alias one entry and consume exactly one slot. */
-    for (uint32_t u = 0; u < 256; u++) {
+    for (uint32_t u = 0; u < 256; u++)
+    {
         func_table_register((u << 24) | 0x1234, fn_a);
         CHECK(func_table_lookup(0x1234) == fn_a);
     }
-    for (uint32_t u = 0; u < 256; u++) CHECK(func_table_lookup((u << 24) | 0x1234) == fn_a);
-    for (uint32_t i = 0; i < 4094; i++) func_table_register(0x100000 + i * 2, fn_a);
+    for (uint32_t u = 0; u < 256; u++)
+        CHECK(func_table_lookup((u << 24) | 0x1234) == fn_a);
+    for (uint32_t i = 0; i < 4094; i++)
+        func_table_register(0x100000 + i * 2, fn_a);
     /* 1000, 1234 and 4094 others fill the table exactly. */
     CHECK(func_table_lookup(0x100000 + 4093 * 2) == fn_a);
 
@@ -139,7 +221,8 @@ static void test_aliases(void) {
     g_m68k.a[7] = sizeof(stack);
 }
 
-static void test_timed_calls(void) {
+static void test_timed_calls(void)
+{
     func_table_init();
     g_m68k.a[7] = 0x1000;
     func_table_register(0x2000, timed_callee);
@@ -174,33 +257,52 @@ static void test_timed_calls(void) {
     g_m68k.a[7] = sizeof(stack);
 }
 
-int main(int argc, char **argv) {
+int main(int argc, char **argv)
+{
     func_table_init();
     g_m68k.pc = 0x200;
     g_m68k.a[7] = sizeof(stack);
-    if (argc > 1) {
+    if (argc > 1)
+    {
         const char *test = argv[1];
-        if (!strcmp(test, "missing")) func_table_call(0xDEAD00);
-        else if (!strcmp(test, "alias_missing")) func_table_call(0xFFDEAD00);
-        else if (!strcmp(test, "nested")) {
+        if (!strcmp(test, "missing"))
+            func_table_call(0xDEAD00);
+        else if (!strcmp(test, "alias_missing"))
+            func_table_call(0xFFDEAD00);
+        else if (!strcmp(test, "nested"))
+        {
             func_table_register(0x1000, missing);
             func_table_call(0x1000);
-        } else if (!strcmp(test, "tail")) {
+        }
+        else if (!strcmp(test, "tail"))
+        {
             func_table_register(0x1000, tail_missing);
             func_table_call(0x1000);
-        } else if (!strcmp(test, "zero")) {
+        }
+        else if (!strcmp(test, "zero"))
+        {
             func_table_register(0x1000, tail_zero);
             func_table_call(0x1000);
-        } else if (!strcmp(test, "null")) func_table_register(0x1000, NULL);
-        else if (!strcmp(test, "full")) {
-            for (unsigned i = 0; i <= 4096; i++) func_table_register(i * 2, noop);
-        } else if (!strcmp(test, "depth")) {
+        }
+        else if (!strcmp(test, "null"))
+            func_table_register(0x1000, NULL);
+        else if (!strcmp(test, "full"))
+        {
+            for (unsigned i = 0; i <= 4096; i++)
+                func_table_register(i * 2, noop);
+        }
+        else if (!strcmp(test, "depth"))
+        {
             func_table_register(0x1000, recurse);
             func_table_call(0x1000);
-        } else if (!strcmp(test, "rts") || !strcmp(test, "rts_zero_expected")) {
+        }
+        else if (!strcmp(test, "rts") || !strcmp(test, "rts_zero_expected"))
+        {
             func_table_register(0x1000, bad_return);
             func_table_jsr(0x1000, !strcmp(test, "rts") ? 0x800 : 0);
-        } else return 2;
+        }
+        else
+            return 2;
         fprintf(stderr, "FAIL: execution continued after dispatch failure\n");
         return 0; /* The subprocess checker requires exactly EXIT_FAILURE. */
     }

@@ -15,7 +15,8 @@ int bus_test_audio_update(int16 *buffer);
 #define audio_update bus_test_audio_update
 #include "../src/bus.c"
 
-int bus_test_audio_update(int16 *buffer) {
+int bus_test_audio_update(int16 *buffer)
+{
     (void)buffer;
     g_bus_test_audio_flushes++;
     return 0;

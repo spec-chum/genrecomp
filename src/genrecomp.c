@@ -19,34 +19,37 @@
 extern void genrecomp_config_default(void);
 
 /* Pixel buffer for VDP output (720x576x4 — GenPlusGX's max render size) */
-#define GPGX_BITMAP_WIDTH  720
+#define GPGX_BITMAP_WIDTH 720
 #define GPGX_BITMAP_HEIGHT 576
 static uint32_t s_bitmap_data[GPGX_BITMAP_WIDTH * GPGX_BITMAP_HEIGHT];
 
-#define AUDIO_SAMPLE_RATE  44100
+#define AUDIO_SAMPLE_RATE 44100
 
 static bool s_initialized = false;
 
-static void presentation_invalidate(void);   /* defined with the presentation snapshot below */
+static void presentation_invalidate(void); /* defined with the presentation snapshot below */
 
-bool genrecomp_init(const char *window_title, int scale) {
-    if (s_initialized) return true;
+bool genrecomp_init(const char *window_title, int scale)
+{
+    if (s_initialized)
+        return true;
 
     /* Set up GenPlusGX config defaults */
     genrecomp_config_default();
 
     /* Initialize bitmap structure — GenPlusGX renders into this */
     memset(&bitmap, 0, sizeof(bitmap));
-    bitmap.width  = GPGX_BITMAP_WIDTH;
+    bitmap.width = GPGX_BITMAP_WIDTH;
     bitmap.height = GPGX_BITMAP_HEIGHT;
-    bitmap.pitch  = GPGX_BITMAP_WIDTH * 4;  /* 32bpp RGBX */
-    bitmap.data   = (uint8 *)s_bitmap_data;
+    bitmap.pitch = GPGX_BITMAP_WIDTH * 4; /* 32bpp RGBX */
+    bitmap.data = (uint8 *)s_bitmap_data;
 
     /* Initialize function dispatch table */
     func_table_init();
 
     /* Initialize SDL2 platform */
-    if (!platform_init(window_title, scale)) {
+    if (!platform_init(window_title, scale))
+    {
         fprintf(stderr, "genrecomp: failed to initialize platform\n");
         return false;
     }
@@ -56,9 +59,11 @@ bool genrecomp_init(const char *window_title, int scale) {
     return true;
 }
 
-bool genrecomp_load_rom(const char *path) {
-    if (!s_initialized) return false;
-    presentation_invalidate();   /* a load attempt starts a new epoch, even if it fails */
+bool genrecomp_load_rom(const char *path)
+{
+    if (!s_initialized)
+        return false;
+    presentation_invalidate(); /* a load attempt starts a new epoch, even if it fails */
 
     /* GenPlusGX's load_rom expects a mutable char* */
     char pathbuf[MAXPATHLEN];
@@ -66,7 +71,8 @@ bool genrecomp_load_rom(const char *path) {
     pathbuf[sizeof(pathbuf) - 1] = '\0';
 
     /* Load ROM via GenPlusGX (calls our load_archive in osd.c) */
-    if (!load_rom(pathbuf)) {
+    if (!load_rom(pathbuf))
+    {
         fprintf(stderr, "genrecomp: GenPlusGX rejected the ROM: %s\n", path);
         return false;
     }
@@ -94,25 +100,23 @@ bool genrecomp_load_rom(const char *path) {
      * (now that ROM is loaded and memory map is set up) */
     recomp_m68k_reset();
 
-
     printf("genrecomp: ROM loaded — \"%s\"\n", rominfo.international);
-    printf("genrecomp: System: %s | Region: %s\n",
-           rominfo.consoletype, rominfo.country);
-    printf("genrecomp: PC=$%06X SP=$%08X\n",
-           g_m68k.pc, g_m68k.ssp);
+    printf("genrecomp: System: %s | Region: %s\n", rominfo.consoletype, rominfo.country);
+    printf("genrecomp: PC=$%06X SP=$%08X\n", g_m68k.pc, g_m68k.ssp);
 
     return true;
 }
 
-bool genrecomp_begin_frame(void) {
+bool genrecomp_begin_frame(void)
+{
     /* Poll SDL events */
-    if (!platform_poll_events()) {
+    if (!platform_poll_events())
+    {
         return false;
     }
 
     /* Update input and feed into GenPlusGX's input system */
     recomp_input_update();
-
 
     return true;
 }
@@ -124,40 +128,58 @@ static int s_line_render = 0;
 static int s_snap_valid = 0;
 static uint8_t s_snap_buf[GEN_RENDER_WIDTH * GEN_RENDER_HEIGHT * 4];
 
-void genrecomp_set_line_render(int enable) { s_line_render = enable != 0; }
+void genrecomp_set_line_render(int enable)
+{
+    s_line_render = enable != 0;
+}
 
-/* A new presentation epoch (ROM load attempt or shutdown): the captured frame of the previous epoch must not be presented. */
-static void presentation_invalidate(void) { s_snap_valid = 0; }
+/* A new presentation epoch (ROM load attempt or shutdown): the captured frame of the previous epoch must not be
+ * presented. */
+static void presentation_invalidate(void)
+{
+    s_snap_valid = 0;
+}
 
-void genrecomp_line_entered(int line) {
-    if (!s_line_render || !bitmap.data) return;
-    if (line < 0 || line >= bitmap.viewport.h) return;      /* blanking lines are not drawn */
+void genrecomp_line_entered(int line)
+{
+    if (!s_line_render || !bitmap.data)
+        return;
+    if (line < 0 || line >= bitmap.viewport.h)
+        return; /* blanking lines are not drawn */
     int vp_w = bitmap.viewport.w;
-    if (!((reg[1] & 0x44) && vp_w > 0 && vp_w <= 320)) return;
+    if (!((reg[1] & 0x44) && vp_w > 0 && vp_w <= 320))
+        return;
     uint16_t saved_v = v_counter;
     v_counter = line;
-    if (line == 0 && (reg[1] & 0x40)) parse_satb(-1);
+    if (line == 0 && (reg[1] & 0x40))
+        parse_satb(-1);
     render_line(line);
     v_counter = saved_v;
 }
 
-void genrecomp_capture_vblank(void) {
-    if (!s_line_render || !bitmap.data) return;
+void genrecomp_capture_vblank(void)
+{
+    if (!s_line_render || !bitmap.data)
+        return;
     int vp_w = bitmap.viewport.w, vp_h = bitmap.viewport.h;
-    if (vp_w <= 0 || vp_h <= 0) return;
+    if (vp_w <= 0 || vp_h <= 0)
+        return;
     int copy_w = (vp_w > GEN_RENDER_WIDTH) ? GEN_RENDER_WIDTH : vp_w;
     int copy_h = (vp_h > GEN_RENDER_HEIGHT) ? GEN_RENDER_HEIGHT : vp_h;
     uint8_t *fb = bitmap.data + (bitmap.viewport.y * bitmap.pitch) + (bitmap.viewport.x * 4);
-    memset(s_snap_buf, 0, sizeof(s_snap_buf));              /* pad every uncaptured pixel */
+    memset(s_snap_buf, 0, sizeof(s_snap_buf)); /* pad every uncaptured pixel */
     for (int y = 0; y < copy_h; y++)
         memcpy(s_snap_buf + y * GEN_RENDER_WIDTH * 4, fb + y * bitmap.pitch, copy_w * 4);
-    s_snap_valid = 1;                                       /* newest complete capture wins */
+    s_snap_valid = 1; /* newest complete capture wins */
 }
 
-void genrecomp_end_frame(void) {
-    if (s_line_render) {
+void genrecomp_end_frame(void)
+{
+    if (s_line_render)
+    {
         /* Line mode: present the capture only. No live viewport read or write, no VDP status write. */
-        if (s_snap_valid) platform_present_frame(s_snap_buf);
+        if (s_snap_valid)
+            platform_present_frame(s_snap_buf);
         platform_frame_sync();
         return;
     }
@@ -178,7 +200,8 @@ void genrecomp_end_frame(void) {
         bitmap.viewport.w = (reg[12] & 0x01) ? 320 : 256;
 
     /* Guard: skip rendering if VDP isn't initialized yet */
-    if (active_lines <= 0 || active_lines > 240 || !bitmap.data) return;
+    if (active_lines <= 0 || active_lines > 240 || !bitmap.data)
+        return;
 
     /* Save and restore v_counter so rendering doesn't disturb
      * the cycle simulation's scanline tracking */
@@ -190,9 +213,12 @@ void genrecomp_end_frame(void) {
      * - Display must be enabled (reg[1] bit 6)
      * - Viewport width must be valid */
     int vp_w = bitmap.viewport.w;
-    if ((reg[1] & 0x44) && vp_w > 0 && vp_w <= 320) {
-        if (reg[1] & 0x40) parse_satb(-1);
-        for (int line = 0; line < active_lines; line++) {
+    if ((reg[1] & 0x44) && vp_w > 0 && vp_w <= 320)
+    {
+        if (reg[1] & 0x40)
+            parse_satb(-1);
+        for (int line = 0; line < active_lines; line++)
+        {
             v_counter = line;
             render_line(line);
         }
@@ -208,7 +234,8 @@ void genrecomp_end_frame(void) {
 
     /* Present: copy the viewport into a compact 320x224 buffer */
     int vp_h = bitmap.viewport.h;
-    if (vp_w <= 0 || vp_h <= 0) {
+    if (vp_w <= 0 || vp_h <= 0)
+    {
         platform_frame_sync();
         return;
     }
@@ -221,12 +248,12 @@ void genrecomp_end_frame(void) {
 
     /* H32 is narrower than the buffer: don't leave the last H40 frame's
      * right-hand columns on screen */
-    if (copy_w < GEN_RENDER_WIDTH) memset(s_present_buf, 0, sizeof(s_present_buf));
+    if (copy_w < GEN_RENDER_WIDTH)
+        memset(s_present_buf, 0, sizeof(s_present_buf));
 
-    for (int y = 0; y < copy_h; y++) {
-        memcpy(s_present_buf + y * GEN_RENDER_WIDTH * 4,
-               fb_start + y * bitmap.pitch,
-               copy_w * 4);
+    for (int y = 0; y < copy_h; y++)
+    {
+        memcpy(s_present_buf + y * GEN_RENDER_WIDTH * 4, fb_start + y * bitmap.pitch, copy_w * 4);
     }
 
     platform_present_frame(s_present_buf);
@@ -235,7 +262,8 @@ void genrecomp_end_frame(void) {
     platform_frame_sync();
 }
 
-void genrecomp_trigger_vblank(void) {
+void genrecomp_trigger_vblank(void)
+{
     /* Set VDP VBlank flag */
     status |= 0x08;
     vint_pending = 1;
@@ -244,12 +272,15 @@ void genrecomp_trigger_vblank(void) {
     /* (recompiled code checks this and calls the VBlank handler) */
 }
 
-const uint8_t *genrecomp_get_framebuffer(void) {
+const uint8_t *genrecomp_get_framebuffer(void)
+{
     return bitmap.data;
 }
 
-void genrecomp_shutdown(void) {
-    if (!s_initialized) return;
+void genrecomp_shutdown(void)
+{
+    if (!s_initialized)
+        return;
     presentation_invalidate();
 
     platform_shutdown();
@@ -259,7 +290,8 @@ void genrecomp_shutdown(void) {
     printf("genrecomp: shutdown complete\n");
 }
 
-void genrecomp_vblank_irq(void) {
+void genrecomp_vblank_irq(void)
+{
     /* The VDP raises level 6 at VBlank only if register 1's IE0 is set */
     if (reg[1] & 0x20)
         recomp_m68k_interrupt(6);

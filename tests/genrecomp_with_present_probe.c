@@ -7,7 +7,7 @@
 #include <stdint.h>
 #include <string.h>
 
-#include "genrecomp/platform.h"   /* GEN_RENDER_WIDTH/HEIGHT; declarations are renamed below */
+#include "genrecomp/platform.h" /* GEN_RENDER_WIDTH/HEIGHT; declarations are renamed below */
 
 uint8_t g_present_copy[GEN_RENDER_WIDTH * GEN_RENDER_HEIGHT * 4];
 unsigned g_present_calls;
@@ -18,8 +18,11 @@ void test_frame_sync(void);
 #define platform_frame_sync test_frame_sync
 #include "../src/genrecomp.c"
 
-void test_present_frame(const uint8_t *framebuffer) {
+void test_present_frame(const uint8_t *framebuffer)
+{
     memcpy(g_present_copy, framebuffer, sizeof g_present_copy);
     g_present_calls++;
 }
-void test_frame_sync(void) {}
+void test_frame_sync(void)
+{
+}

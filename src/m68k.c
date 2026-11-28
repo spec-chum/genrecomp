@@ -17,7 +17,8 @@
 
 M68kContext g_m68k;
 
-void recomp_m68k_reset(void) {
+void recomp_m68k_reset(void)
+{
     memset(&g_m68k, 0, sizeof(g_m68k));
 
     /* Power-on defaults: supervisor mode, all interrupts masked */
@@ -26,20 +27,24 @@ void recomp_m68k_reset(void) {
 
     /* Read initial SSP and PC from vector table (ROM addresses 0x000000-0x000007) */
     g_m68k.ssp = bus_read32(0x000000);
-    g_m68k.pc  = bus_read32(0x000004);
+    g_m68k.pc = bus_read32(0x000004);
     g_m68k.a[7] = g_m68k.ssp;
 
     g_m68k.cycles = 0;
     g_m68k.target_cycles = 0;
 }
 
-_Noreturn void recomp_m68k_privilege_violation(uint32_t address) {
-    fprintf(stderr, "genrecomp: privilege violation at $%06X (SR=$%04X): "
-            "architectural privilege exceptions are not implemented\n", address, m68k_get_sr());
+_Noreturn void recomp_m68k_privilege_violation(uint32_t address)
+{
+    fprintf(stderr,
+            "genrecomp: privilege violation at $%06X (SR=$%04X): "
+            "architectural privilege exceptions are not implemented\n",
+            address, m68k_get_sr());
     exit(EXIT_FAILURE);
 }
 
-void recomp_m68k_exception(uint8_t vector) {
+void recomp_m68k_exception(uint8_t vector)
+{
     /*
      * M68K exception processing:
      * 1. Switch to supervisor mode
@@ -85,29 +90,36 @@ void recomp_m68k_exception(uint8_t vector) {
     m68k_set_sr(restored_sr);
 }
 
-uint8_t g_m68k_irq_pending;  /* highest requested level not yet taken */
+uint8_t g_m68k_irq_pending; /* highest requested level not yet taken */
 
 /* Shared by every delivery path: levels 1-6 need level > SR mask, level 7 is non-maskable (taken even at
  * mask 7). Level 0 is no request. A request level is not the physical IPL; the mask comparison is the only gate. */
-bool recomp_m68k_irq_eligible(uint8_t level) {
+bool recomp_m68k_irq_eligible(uint8_t level)
+{
     return level != 0 && (level == 7 || level > g_m68k.int_mask);
 }
 
-void recomp_m68k_interrupt(uint8_t level) {
+void recomp_m68k_interrupt(uint8_t level)
+{
     /* Queue requests during an instruction, while the boundary callback runs, or inside an
      * exception-frame critical section (half-built or half-popped frame). The highest level is kept;
      * the bus clock or instruction boundary delivers it once the section has ended. */
-    if (g_m68k.insn_live || g_m68k.irq_deferred || g_m68k_bus_critical) {
-        if (level > g_m68k_irq_pending) g_m68k_irq_pending = level;
+    if (g_m68k.insn_live || g_m68k.irq_deferred || g_m68k_bus_critical)
+    {
+        if (level > g_m68k_irq_pending)
+            g_m68k_irq_pending = level;
         return;
     }
     /* Masked (SR I2-I0 >= level, level 7 excepted): remember it; the bus
      * clock takes it as soon as the mask drops, like the hardware does. */
-    if (!recomp_m68k_irq_eligible(level)) {
-        if (level > g_m68k_irq_pending) g_m68k_irq_pending = level;
+    if (!recomp_m68k_irq_eligible(level))
+    {
+        if (level > g_m68k_irq_pending)
+            g_m68k_irq_pending = level;
         return;
     }
-    if (g_m68k_irq_pending <= level) g_m68k_irq_pending = 0;
+    if (g_m68k_irq_pending <= level)
+        g_m68k_irq_pending = 0;
 
     /* The hardware stacks PC and SR and RTE restores them; the handler
      * saves any registers it uses. Recompiled code is interrupted in the

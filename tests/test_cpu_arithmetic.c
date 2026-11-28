@@ -4,9 +4,18 @@
 #include <stdlib.h>
 
 M68kContext g_m68k;
-#define CHECK(c) do { if (!(c)) { fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #c); exit(1); } } while (0)
+#define CHECK(c)                                                                                                       \
+    do                                                                                                                 \
+    {                                                                                                                  \
+        if (!(c))                                                                                                      \
+        {                                                                                                              \
+            fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #c);                                                       \
+            exit(1);                                                                                                   \
+        }                                                                                                              \
+    } while (0)
 
-static void divide(int32_t dividend, int16_t divisor, uint32_t expected) {
+static void divide(int32_t dividend, int16_t divisor, uint32_t expected)
+{
     g_m68k.d[0] = (uint32_t)dividend;
     g_m68k.d[1] = (uint16_t)divisor;
     g_m68k.flag_X = true;
@@ -18,8 +27,8 @@ static void divide(int32_t dividend, int16_t divisor, uint32_t expected) {
     CHECK(g_m68k.flag_Z == ((expected & 0xFFFFu) == 0));
 }
 
-static void sbcd(uint8_t dst, uint8_t src, bool x, bool z,
-                 uint8_t expected, bool borrow, bool expected_z) {
+static void sbcd(uint8_t dst, uint8_t src, bool x, bool z, uint8_t expected, bool borrow, bool expected_z)
+{
     g_m68k.d[0] = 0x12345600u | dst;
     g_m68k.flag_X = x;
     g_m68k.flag_Z = z;
@@ -30,7 +39,8 @@ static void sbcd(uint8_t dst, uint8_t src, bool x, bool z,
     CHECK(g_m68k.flag_N == ((expected & 0x80u) != 0));
 }
 
-int main(void) {
+int main(void)
+{
     /* Invalid BCD digits still have deterministic data/carry behaviour. */
     g_m68k.d[0] = 0xDEAD004A;
     g_m68k.flag_X = true;

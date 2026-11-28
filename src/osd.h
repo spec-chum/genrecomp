@@ -34,9 +34,9 @@
  * Basic constants
  * ================================================================ */
 
-#define MAX_INPUTS  8
-#define MAX_KEYS    8
-#define MAXPATHLEN  1024
+#define MAX_INPUTS 8
+#define MAX_KEYS 8
+#define MAXPATHLEN 1024
 
 #ifndef TRUE
 #define TRUE 1
@@ -57,7 +57,7 @@
 #define USE_32BPP_RENDERING
 #endif
 #ifndef LSB_FIRST
-#define LSB_FIRST  /* x86 is little-endian */
+#define LSB_FIRST /* x86 is little-endian */
 #endif
 
 /* ================================================================
@@ -67,10 +67,10 @@
 #define HAVE_NO_SPRITE_LIMIT
 #endif
 #define MAX_SPRITES_PER_LINE 80
-#define TMS_MAX_SPRITES_PER_LINE     (config.no_sprite_limit ? MAX_SPRITES_PER_LINE : 4)
-#define MODE4_MAX_SPRITES_PER_LINE   (config.no_sprite_limit ? MAX_SPRITES_PER_LINE : 8)
-#define MODE5_MAX_SPRITES_PER_LINE   (config.no_sprite_limit ? MAX_SPRITES_PER_LINE : (bitmap.viewport.w >> 4))
-#define MODE5_MAX_SPRITE_PIXELS      (config.no_sprite_limit ? MAX_SPRITES_PER_LINE * 32 : max_sprite_pixels)
+#define TMS_MAX_SPRITES_PER_LINE (config.no_sprite_limit ? MAX_SPRITES_PER_LINE : 4)
+#define MODE4_MAX_SPRITES_PER_LINE (config.no_sprite_limit ? MAX_SPRITES_PER_LINE : 8)
+#define MODE5_MAX_SPRITES_PER_LINE (config.no_sprite_limit ? MAX_SPRITES_PER_LINE : (bitmap.viewport.w >> 4))
+#define MODE5_MAX_SPRITE_PIXELS (config.no_sprite_limit ? MAX_SPRITES_PER_LINE * 32 : max_sprite_pixels)
 
 /* ================================================================
  * Cheat system (stub)
@@ -81,13 +81,13 @@
  * CD stream operations (stub — no Mega CD support in Phase 2)
  * ================================================================ */
 #ifndef cdStream
-#define cdStream            FILE
+#define cdStream FILE
 #define cdStreamOpen(fname) fopen(fname, "rb")
-#define cdStreamClose       fclose
-#define cdStreamRead        fread
-#define cdStreamSeek        fseek
-#define cdStreamTell        ftell
-#define cdStreamGets        fgets
+#define cdStreamClose fclose
+#define cdStreamRead fread
+#define cdStreamSeek fseek
+#define cdStreamTell ftell
+#define cdStreamGets fgets
 #endif
 
 /* ================================================================
@@ -177,8 +177,11 @@ extern void osd_input_update(void);
 extern int load_archive(char *filename, unsigned char *buffer, int maxsize, char *extension);
 
 /* CRC32 — stub since we don't need cheat support */
-static inline unsigned int crc32(unsigned int crc, const unsigned char *buf, unsigned int len) {
-    (void)crc; (void)buf; (void)len;
+static inline unsigned int crc32(unsigned int crc, const unsigned char *buf, unsigned int len)
+{
+    (void)crc;
+    (void)buf;
+    (void)len;
     return 0;
 }
 

@@ -6,8 +6,10 @@
 #include "genrecomp/io.h"
 #include "shared.h"
 
-void io_set_pad_state(int port, uint16_t buttons) {
-    if (port >= 0 && port < MAX_DEVICES) {
+void io_set_pad_state(int port, uint16_t buttons)
+{
+    if (port >= 0 && port < MAX_DEVICES)
+    {
         input.pad[port] = buttons;
     }
 }
