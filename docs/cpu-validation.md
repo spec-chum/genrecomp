@@ -2,9 +2,9 @@
 
 CPU tests exercise emitted C and the register/flag/bus model without a ROM or
 VDP. Passing these checks is not full 68000 conformance or proof that a game
-works. Exception entry, PC/prefetch state, trace and cycle timing remain outside
-the external runners' current scope. Trace-bit storage is tested separately;
-trace-exception delivery is not implemented.
+works. The external control-flow runner checks the next PC and `CHK`/`TRAP`
+exception entry; prefetch state, trace entry and cycle timing remain out of scope.
+Trace-bit storage is tested separately; trace-exception delivery is not implemented.
 
 ## Native and generator regressions
 
@@ -338,6 +338,71 @@ Skips and coverage errors are not passes:
   immediate word is non-zero. Masking that ignored high byte in a scratch
   diagnostic passes all 17,500 vectors in those seven files.
 - **`TAS` (2,500 coverage errors):** not translated by `generate.py`.
+
+### Control-flow and traps (`check_control_flow.py`)
+
+From the repository root, use the same pinned SingleStepTests checkout as above.
+If you used the non-cone sparse checkout above, add the ten control-flow files:
+
+```bash
+git -C build/m68000-tests sparse-checkout add \
+    /v1/Bcc.json.bin /v1/DBcc.json.bin /v1/BSR.json.bin /v1/JMP.json.bin \
+    /v1/JSR.json.bin /v1/RTS.json.bin /v1/RTR.json.bin /v1/RTE.json.bin \
+    /v1/CHK.json.bin /v1/TRAP.json.bin
+python tools/validation/check_control_flow.py --tests build/m68000-tests --jobs 8
+```
+
+The runner defaults to all ten families. It writes `report.md`, `totals.json`,
+`summary.json`, and per-family diagnostics under `build/validation/control-flow/`
+(or `--output DIR`). It exits with status 1 for test failures (including synthetic
+cases), coverage errors or a family which did not run, so check the report to
+distinguish them. The known decoder limitation below is reported separately and
+does not by itself cause a failure exit.
+
+Baseline: genrecomp `1878ef3` plus the known-limitation classification in this
+runner, Windows x64 with UCRT64 GCC 16.2.0, Python 3.12.10 and patched Capstone
+5.0.6. The decoder and all ten vector files matched the pinned SingleStepTests Git
+blobs.
+
+| Family | Vectors | Passed | Failed | Skipped (odd target / privilege / operand address error) | Known decoder limitation | Coverage errors |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `Bcc` | 2,500 | 1,824 | 0 | 670 / 0 / 0 | 6 | 0 |
+| `DBcc` | 2,500 | 1,868 | 0 | 632 / 0 / 0 | 0 | 0 |
+| `BSR` | 2,500 | 1,229 | 0 | 1,271 / 0 / 0 | 0 | 0 |
+| `JMP` | 2,500 | 1,272 | 0 | 1,228 / 0 / 0 | 0 | 0 |
+| `JSR` | 2,500 | 1,341 | 0 | 1,159 / 0 / 0 | 0 | 0 |
+| `RTS` | 2,500 | 1,263 | 0 | 1,237 / 0 / 0 | 0 | 0 |
+| `RTR` | 2,500 | 1,285 | 0 | 1,215 / 0 / 0 | 0 | 0 |
+| `RTE` | 2,500 | 600 | 0 | 614 / 1,286 / 0 | 0 | 0 |
+| `CHK` | 2,500 | 1,523 | 0 | 0 / 0 / 977 | 0 | 0 |
+| `TRAP` | 2,500 | 2,500 | 0 | 0 / 0 / 0 | 0 | 0 |
+| **Total** | **25,000** | **14,705** | **0** | **8,026 / 1,286 / 977** | **6** | **0** |
+
+- `DBT` translation recovered all 158 previous `DBcc` coverage errors. All
+  611 synthetic `DBcc` counter-expiry cases also passed (`Dn.w` goes from `$0000`
+  to `$FFFF` and falls through); these are not included in the reference totals.
+- The six known decoder limitations are untaken conditional `Bcc.B` with
+  displacement `$FF` (−1 on the 68000), which Capstone 5.0.6 decodes as `dc.w`.
+  These vectors did not execute; they are not mismatches or passes. They were
+  previously counted as coverage errors. They appear as `known_limitations` in the
+  JSON results and are listed in `Bcc/limitations.json`.
+- That classification requires all of: a `Bcc` vector with a conditional branch
+  opcode (not `BRA` or `BSR`) and displacement `$FF`; the exact two-byte `dc.w`
+  decode of that opcode; and reference confirmation that it was not taken
+  (condition false, PC advanced by 2, no register, SR or RAM change, and only one
+  instruction fetch on the bus). Anything else which does not decode or translate
+  remains a coverage error. If the decoder understands the form, the vector is
+  tested normally.
+- Each vector runs actual emitted C and must pass all applicable variants,
+  including local targets for `Bcc`, `DBcc` and static `JMP`. The harness checks
+  the next PC, transfer route, exception vector, registers, stack pointers,
+  defined flags, SR control bits, sparse memory (including stack and exception
+  frames), and per-byte operand access counts. For `CHK`, only X is defined
+  in bounds, and X and N when trapping.
+- Skips are not passes. This suite does not validate the skipped fault paths,
+  trace entry, prefetch state, access order, cycles, timed emission, or
+  analyzer-discovered jump tables. These are single-instruction tests, not
+  multi-instruction call/return or gameplay tests.
 
 ### Runner comparison rules
 

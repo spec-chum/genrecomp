@@ -11,8 +11,12 @@ src/func_table.c and src/address_error.c.
 
 Address errors, odd instruction targets, privilege violations and trace entry are
 out of scope and counted as skips. Prefetch state, access order and cycles are not
-compared; timed emission and analyzer-discovered jump tables are not exercised. All
-other decoding/translation/coverage failures are errors.
+compared; timed emission and analyzer-discovered jump tables are not exercised.
+
+One decoder limitation is known: Capstone 5.0.6 returns dc.w for Bcc.B with displacement
+$FF. A conditional branch of that form which the reference did not take is counted and
+listed as a known limitation. It is not run, is not a pass and does not affect the exit
+status. All other decoding/translation/coverage failures are errors.
 
 The upstream DBcc file has no vector whose counter expires. Each DBcc vector which
 loops is therefore also run with Dn.w = 0 (expect Dn.w = $FFFF and fall-through).
@@ -138,6 +142,32 @@ def condition(sr, number):
             n == v, n != v, not z and n == v, z or n != v)[number]
 
 
+def known_decoder_limitation(family, test, opcode, decoded):
+    """Reason if this is the known undecodable Bcc.B, confirmed untaken, otherwise None.
+
+    Requires a conditional branch opcode (not BRA or BSR) with displacement $FF, the exact
+    dc.w decode of that word, and a reference which only fell through: condition false,
+    PC advanced by 2, no state change and no bus access beyond one instruction fetch.
+    """
+    number = (opcode >> 8) & 15
+    if family != 'Bcc' or opcode & 0xF0FF != 0x60FF or number < 2:
+        return None
+    if decoded != ('dc.w', f'${opcode:04x}', 2, opcode.to_bytes(2, 'big')):
+        return None
+    initial, final = test['initial'], test['final']
+    changed = any(initial.get(key) != final.get(key)
+                  for key in initial.keys() | final.keys() if key not in ('pc', 'prefetch', 'ram'))
+    bus = [tx for tx in test['transactions'] if tx[0] != 'n']
+    if (condition(initial['sr'], number) or changed or dict(initial['ram']) != dict(final['ram'])
+            or final['pc'] != (initial['pc'] + 2) & 0xFFFFFFFF or len(bus) != 1):
+        return None
+    kind, _, function_code, access, width = bus[0][:5]
+    if (kind != 'r' or function_code not in (2, 6) or width != '.w'
+            or access != initial['pc'] & 0xFFFFFF):
+        return None
+    return 'untaken_bcc_b_ff_decoded_as_dc_w'
+
+
 def operand_accesses(family, test, size, opcode, address):
     """Per-byte operand (reads, writes) Counters from the reference bus log."""
     initial, final = test['initial'], test['final']
@@ -245,16 +275,20 @@ def build_cases(family):
     cs = Cs(CS_ARCH_M68K, CS_MODE_M68K_000)
     position = 8
     built = SimpleNamespace(total=total, selected=0, skips=Counter(), forms=Counter(),
-                            outcomes=Counter(), variants=Counter(), errors=[], details={},
+                            outcomes=Counter(), variants=Counter(), errors=[], limitations=[],
+                            details={},
                             cases=[], cells=[], operations={}, tests={}, synthetic={})
     for index in range(total):
         position, test = decoder.decode_test(data, position)
         initial = test['initial']
         opcode = initial['prefetch'][0]
 
+        def unrun():
+            return {'index': index, 'name': test['name'], 'opcode': f'{opcode:04X}',
+                    'prefetch': initial['prefetch']}
+
         def error(message):
-            built.errors.append({'index': index, 'name': test['name'], 'opcode': f'{opcode:04X}',
-                                 'prefetch': initial['prefetch'], 'error': message})
+            built.errors.append(unrun() | {'error': message})
 
         try:
             reason = skip_reason(family, test)
@@ -272,6 +306,10 @@ def build_cases(family):
         decoded = decode_instruction(cs, raw, phys)
         if decoded is None:
             error('68000 instruction does not decode')
+            continue
+        limitation = known_decoder_limitation(family, test, opcode, decoded)
+        if limitation:
+            built.limitations.append(unrun() | {'limitation': limitation})
             continue
         mnemonic, operands, size, instruction_bytes = decoded
         if mnemonic.split('.')[0] not in FAMILIES[family]:
@@ -326,7 +364,8 @@ def build_cases(family):
                                 'operands': operands, 'bytes': instruction_bytes.hex(),
                                 'address': address, 'flag_mask': mask, 'code': bodies}
         built.tests[index] = test
-    if total != built.selected + sum(built.skips.values()) + len(built.errors):
+    unrun_total = sum(built.skips.values()) + len(built.limitations) + len(built.errors)
+    if total != built.selected + unrun_total:
         raise RuntimeError(f'{family}: vector accounting does not add up')
     return built
 
@@ -434,23 +473,28 @@ def run_family(family):
     output = args.output / family
     output.mkdir(parents=True, exist_ok=True)
     result = {'passed': 0, 'failed': 0, 'family': family, 'total': 0, 'selected': 0, 'forms': {},
-              'outcomes': {}, 'variants': {}, 'skipped': {}, 'coverage_errors': 0,
+              'outcomes': {}, 'variants': {}, 'skipped': {}, 'known_limitations': {},
+              'coverage_errors': 0,
               'synthetic_expiry': {'vectors': 0, 'failed': 0}, 'error_examples': [],
               'family_error': None}
     executable = output / f'cf-vectors{EXE_SUFFIX}'
     # Never leave a previous run's evidence next to this run's summary.
-    for name in ('cases.json', 'errors.json', 'cf-cases.h', 'compile.log', 'failures.jsonl',
-                 'summary.json', executable.name, *(f'{Path(s).stem}.o' for s in RUNTIME)):
+    for name in ('cases.json', 'errors.json', 'limitations.json', 'cf-cases.h', 'compile.log',
+                 'failures.jsonl', 'summary.json', executable.name,
+                 *(f'{Path(s).stem}.o' for s in RUNTIME)):
         (output / name).unlink(missing_ok=True)
     try:
         built = build_cases(family)
         (output / 'cases.json').write_text(
             json.dumps(list(built.details.values()), indent=1) + '\n', encoding='utf-8')
         (output / 'errors.json').write_text(json.dumps(built.errors, indent=2) + '\n', encoding='utf-8')
+        (output / 'limitations.json').write_text(
+            json.dumps(built.limitations, indent=2) + '\n', encoding='utf-8')
         kinds = Counter(re.sub(r'^\$[0-9A-F]+: ', '', e['error']) for e in built.errors)
         result.update(total=built.total, selected=built.selected, forms=dict(sorted(built.forms.items())),
                       outcomes=dict(built.outcomes), variants=dict(built.variants),
                       skipped=dict(built.skips), coverage_errors=len(built.errors),
+                      known_limitations=dict(Counter(e['limitation'] for e in built.limitations)),
                       error_examples=built.errors[:10], distinct_errors=len(kinds))
         if built.cases:
             (output / 'cf-cases.h').write_text(cases_header(built), encoding='utf-8')
@@ -488,10 +532,12 @@ def run_family(family):
 
 def report(results):
     reasons = sorted({reason for r in results for reason in r['skipped']})
+    limitations = sorted({reason for r in results for reason in r['known_limitations']})
     columns = ['Family', 'Total', 'Passed', 'Failed', *(f'Skip: {r}' for r in reasons),
-               'Coverage errors']
+               'Known decoder limitation (not run)', 'Coverage errors']
     rows = [[r['family'], r['total'], r['passed'], r['failed'],
-             *(r['skipped'].get(reason, 0) for reason in reasons), r['coverage_errors']]
+             *(r['skipped'].get(reason, 0) for reason in reasons),
+             sum(r['known_limitations'].values()), r['coverage_errors']]
             for r in results]
     totals = ['**All**', *(sum(row[n] for row in rows) for n in range(1, len(columns)))]
     lines = ['| ' + ' | '.join(map(str, row)) + ' |'
@@ -499,6 +545,12 @@ def report(results):
     lines += ['', 'Executed outcomes and emitted variants:', '']
     lines += [f'- {r["family"]}: {json.dumps(r["outcomes"])}; variants {json.dumps(r["variants"])}'
               for r in results]
+    limited = {reason: sum(r['known_limitations'].get(reason, 0) for r in results)
+               for reason in limitations}
+    if limited:
+        lines += ['', 'Known decoder limitations (vectors not run and not passes; see each '
+                  "family's limitations.json):", '',
+                  *(f'- {reason}: {count}' for reason, count in limited.items())]
     synthetic = {key: sum(r['synthetic_expiry'][key] for r in results)
                  for key in ('vectors', 'failed')}
     if synthetic['vectors']:
@@ -510,8 +562,10 @@ def report(results):
     return '\n'.join(lines) + '\n', {
         'families': len(results), 'total': totals[1], 'passed': totals[2], 'failed': totals[3],
         'skipped': {reason: totals[4 + n] for n, reason in enumerate(reasons)},
+        'known_limitations': limited,
         'coverage_errors': totals[-1], 'synthetic_expiry': synthetic,
         'failing_families': [r['family'] for r in results if r['failed']],
+        'families_with_known_limitations': [r['family'] for r in results if r['known_limitations']],
         'families_with_coverage_errors': [r['family'] for r in results if r['coverage_errors']],
         'family_errors': [r['family'] for r in results if r['family_error']]}
 
