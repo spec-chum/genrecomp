@@ -1,5 +1,5 @@
 <#
-Build a BTST-fixed Capstone 5.0.6 shared library from the pinned upstream commit, into a new
+Build a patched Capstone 5.0.6 shared library (BTST and $FF branches) from the pinned upstream commit, into a new
 project-local directory. Never touches an installed Capstone or any existing DLL.
 
   pwsh -NoProfile -File build-capstone-btst.ps1 -Source <capstone git checkout> -OutDir <new dir> [-Cmake <cmake.exe>]
@@ -24,7 +24,7 @@ param(
     [switch]$ValidateOnly
 )
 $ErrorActionPreference = 'Stop'
-$Patch = Join-Path $PSScriptRoot 'capstone-5.0.6-btst.patch'
+$Patches = @('capstone-5.0.6-btst.patch', 'capstone-5.0.6-branch-ff.patch')
 
 # Full path with every existing component's links/junctions resolved; the tail may not exist yet.
 function Get-RealPath([string]$Path) {
@@ -78,10 +78,13 @@ Expand-Archive -LiteralPath $zip -DestinationPath $src
 # the copy's root, even when OutDir sits inside some other repository.
 git -C $src init -q
 if ($LASTEXITCODE) { throw 'git init failed' }
-git -C $src apply --check $Patch
-if ($LASTEXITCODE) { throw 'Patch does not apply to the pinned source' }
-git -C $src apply $Patch
-if ($LASTEXITCODE) { throw 'git apply failed' }
+foreach ($name in $Patches) {
+    $patch = Join-Path $PSScriptRoot $name
+    git -C $src apply --check $patch
+    if ($LASTEXITCODE) { throw "$name does not apply to the pinned source" }
+    git -C $src apply $patch
+    if ($LASTEXITCODE) { throw "git apply failed for $name" }
+}
 
 $vswhere = "${env:ProgramFiles(x86)}/Microsoft Visual Studio/Installer/vswhere.exe"
 $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath

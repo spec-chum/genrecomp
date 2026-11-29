@@ -1,0 +1,39 @@
+--- a/arch/M68K/M68KDisassembler.c
++++ b/arch/M68K/M68KDisassembler.c
+@@ -1456,7 +1456,11 @@ static void d68000_bcc_16(m68k_info *info)
+ 
+ static void d68020_bcc_32(m68k_info *info)
+ {
+-	LIMIT_CPU_TYPES(info, M68020_PLUS);
++	/* No long form on the 68000/68010: $FF is an ordinary byte displacement. */
++	if (info->type & M68010_LESS) {
++		d68000_bcc_8(info);
++		return;
++	}
+ 	build_bcc(info, 4, read_imm_32(info));
+ }
+ 
+@@ -1555,7 +1559,10 @@ static void d68000_bra_16(m68k_info *info)
+ 
+ static void d68020_bra_32(m68k_info *info)
+ {
+-	LIMIT_CPU_TYPES(info, M68020_PLUS);
++	if (info->type & M68010_LESS) {
++		d68000_bra_8(info);
++		return;
++	}
+ 	build_relative_branch(info, M68K_INS_BRA, 4, read_imm_32(info));
+ }
+ 
+@@ -1581,7 +1588,10 @@ static void d68000_bsr_16(m68k_info *info)
+ 
+ static void d68020_bsr_32(m68k_info *info)
+ {
+-	LIMIT_CPU_TYPES(info, M68020_PLUS);
++	if (info->type & M68010_LESS) {
++		d68000_bsr_8(info);
++		return;
++	}
+ 	build_relative_branch(info, M68K_INS_BSR, 4, read_imm_32(info));
+ }
+ 

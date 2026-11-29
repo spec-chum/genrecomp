@@ -31,7 +31,7 @@ You'll need:
 - Python 3.10+ and a patched Capstone 5.0.6 for recompiling ROMs.
 - Your own Mega Drive ROM files.
 
-The Capstone patch is included in `tools/recompiler/`. See [docs/recompiler.md](docs/recompiler.md) for setup details.
+The Capstone patches are included in `tools/recompiler/`. See [docs/recompiler.md](docs/recompiler.md) for setup details.
 
 Clone the repository, including its submodules:
 

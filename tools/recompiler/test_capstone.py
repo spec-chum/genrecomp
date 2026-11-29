@@ -1,4 +1,4 @@
-"""Capstone BTST compatibility gate (fail-closed) and local build helper safety.
+"""Capstone decoder regressions and local build helper safety.
 
     python -m unittest test_capstone
 """
@@ -9,6 +9,8 @@ import sys
 import tempfile
 import unittest
 from types import SimpleNamespace
+
+from capstone import Cs, CS_ARCH_M68K, CS_MODE_M68K_000, CS_MODE_M68K_010, CS_MODE_M68K_020
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -88,6 +90,24 @@ class CapstoneBtstGate(unittest.TestCase):
         rom = SimpleNamespace(data=bytes.fromhex('4E714E75'))   # nop ; rts
         instructions = ramcode._decode_span(span, rom, ValueError)
         self.assertEqual(sorted(instructions), [0xFF0000, 0xFF0002])
+
+
+class CapstoneBranchFF(unittest.TestCase):
+    def test_ff_is_byte_on_68000_and_68010_but_long_on_68020(self):
+        mnemonics = ('bra', 'bsr', 'bhi', 'bls', 'bcc', 'bcs', 'bne', 'beq',
+                     'bvc', 'bvs', 'bpl', 'bmi', 'bge', 'blt', 'bgt', 'ble')
+        for cc, mnemonic in enumerate(mnemonics):
+            opcode = bytes((0x60 | cc, 0xff))
+            for mode in (CS_MODE_M68K_000, CS_MODE_M68K_010, CS_MODE_M68K_020):
+                with self.subTest(mnemonic=mnemonic, mode=mode):
+                    cs = Cs(CS_ARCH_M68K, mode)
+                    if mode == CS_MODE_M68K_020:
+                        stream = opcode + bytes.fromhex('00000004 4e71')
+                        expected = [(0x1000, 6, mnemonic + '.l', '$1006'), (0x1006, 2, 'nop', '')]
+                    else:
+                        stream = opcode + bytes.fromhex('4e71')
+                        expected = [(0x1000, 2, mnemonic + '.b', '$1001'), (0x1002, 2, 'nop', '')]
+                    self.assertEqual(list(cs.disasm_lite(stream, 0x1000)), expected)
 
 
 SYNTHETIC_STOCK = (

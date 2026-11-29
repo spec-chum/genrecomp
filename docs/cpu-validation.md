@@ -359,14 +359,13 @@ cases), coverage errors or a family which did not run, so check the report to
 distinguish them. The known decoder limitation below is reported separately and
 does not by itself cause a failure exit.
 
-Baseline: genrecomp `1878ef3` plus the known-limitation classification in this
-runner, Windows x64 with UCRT64 GCC 16.2.0, Python 3.12.10 and patched Capstone
-5.0.6. The decoder and all ten vector files matched the pinned SingleStepTests Git
-blobs.
+Baseline: genrecomp `528ac2d`'s runner, Windows x64 with UCRT64 GCC 16.2.0,
+Python 3.12.10 and Capstone 5.0.6 with both the BTST and branch patches. The
+SingleStepTests decoder and all ten vector files matched the pinned Git blobs.
 
 | Family | Vectors | Passed | Failed | Skipped (odd target / privilege / operand address error) | Known decoder limitation | Coverage errors |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `Bcc` | 2,500 | 1,824 | 0 | 670 / 0 / 0 | 6 | 0 |
+| `Bcc` | 2,500 | 1,830 | 0 | 670 / 0 / 0 | 0 | 0 |
 | `DBcc` | 2,500 | 1,868 | 0 | 632 / 0 / 0 | 0 | 0 |
 | `BSR` | 2,500 | 1,229 | 0 | 1,271 / 0 / 0 | 0 | 0 |
 | `JMP` | 2,500 | 1,272 | 0 | 1,228 / 0 / 0 | 0 | 0 |
@@ -376,17 +375,17 @@ blobs.
 | `RTE` | 2,500 | 600 | 0 | 614 / 1,286 / 0 | 0 | 0 |
 | `CHK` | 2,500 | 1,523 | 0 | 0 / 0 / 977 | 0 | 0 |
 | `TRAP` | 2,500 | 2,500 | 0 | 0 / 0 / 0 | 0 | 0 |
-| **Total** | **25,000** | **14,705** | **0** | **8,026 / 1,286 / 977** | **6** | **0** |
+| **Total** | **25,000** | **14,711** | **0** | **8,026 / 1,286 / 977** | **0** | **0** |
 
 - `DBT` translation recovered all 158 previous `DBcc` coverage errors. All
   611 synthetic `DBcc` counter-expiry cases also passed (`Dn.w` goes from `$0000`
   to `$FFFF` and falls through); these are not included in the reference totals.
-- The six known decoder limitations are untaken conditional `Bcc.B` with
-  displacement `$FF` (−1 on the 68000), which Capstone 5.0.6 decodes as `dc.w`.
-  These vectors did not execute; they are not mismatches or passes. They were
-  previously counted as coverage errors. They appear as `known_limitations` in the
-  JSON results and are listed in `Bcc/limitations.json`.
-- That classification requires all of: a `Bcc` vector with a conditional branch
+- The [Capstone branch patch](../tools/recompiler/capstone-5.0.6-branch-ff.patch)
+  recovers six previously unexecuted, untaken `Bcc.B` vectors with displacement
+  `$FF` (−1 on the 68000). All six pass in both dispatch and local variants.
+  Without the branch patch, a matching `dc.w` decode still appears as a known
+  limitation in the JSON results and `Bcc/limitations.json`, not a pass.
+- That fallback classification requires all of: a `Bcc` vector with a conditional branch
   opcode (not `BRA` or `BSR`) and displacement `$FF`; the exact two-byte `dc.w`
   decode of that opcode; and reference confirmation that it was not taken
   (condition false, PC advanced by 2, no register, SR or RAM change, and only one
