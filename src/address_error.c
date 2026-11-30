@@ -89,7 +89,7 @@ _Noreturn void m68k_address_error(uint32_t address, bool read, bool program_spac
     func_table_unwind_to_dispatch(target); /* marks this activation as the frame's owner */
 }
 
-static void rte_vector3(void)
+static void rte_vector3(bool checked_fetch, uint32_t stacked_pc)
 {
     if (!g_m68k.flag_S)
         fatal("address-error RTE executed in user mode", g_m68k.a[7]);
@@ -98,7 +98,7 @@ static void rte_vector3(void)
     if (g_m68k.a[7] != s_pending_base[s_pending_count - 1] + 8u)
         fatal("RTE stack does not match the vector-3 frame (handler must skip 8 bytes)", g_m68k.a[7]);
 
-    g_m68k_bus_critical++; /* ends after the tail target is set: no bus access in between */
+    g_m68k_bus_critical++; /* protect the frame pop; a new fetch fault starts its own interval */
     uint8_t saved_mask = g_m68k.int_mask;
     g_m68k.int_mask = 7;
     uint32_t sp = g_m68k.a[7];
@@ -106,8 +106,11 @@ static void rte_vector3(void)
     uint32_t pc = bus_read32(sp + 2);
     g_m68k.int_mask = saved_mask;
     if (pc & 1u)
-        fatal("odd address-error RTE continuation", pc);
-    if (!func_table_lookup(pc))
+    {
+        if (!checked_fetch)
+            fatal("odd address-error RTE continuation", pc);
+    }
+    else if (!func_table_lookup(pc))
         fatal("RTE continuation has no registered entry", pc);
 
     s_pending_count--;
@@ -117,8 +120,14 @@ static void rte_vector3(void)
     g_m68k.ssp = sp; /* save the popped supervisor SP before SR can select USP */
     m68k_set_sr(sr);
     g_m68k.pc = pc;
-    func_table_tail_checked(pc, "unresolved address-error RTE continuation");
     g_m68k_bus_critical--;
+    if (pc & 1u)
+    {
+        // The old frame is gone; the bad fetch starts a new vector-3 frame.
+        m68k_insn_meta(stacked_pc, 0x4e73u);
+        m68k_address_error(pc, true, true);
+    }
+    func_table_tail_checked(pc, "unresolved address-error RTE continuation");
 }
 
 static _Noreturn void sync_exception_fail(const char *reason, uint32_t value)
@@ -168,7 +177,7 @@ bool m68k_sync_exception(uint8_t vector, uint32_t stacked_pc, uint32_t inline_pc
 
 /* RTE in an activation that owns no vector-3 frame. The dispatcher decides who the frame belongs to; all frame
  * reads and the SR/A7 pop happen here. */
-static void rte_dispatch(void)
+static void rte_dispatch(bool checked_fetch, uint32_t stacked_pc)
 {
     uint32_t sp = g_m68k.a[7];
     /* A pending vector-3 frame is returned only by its owner activation (rte_vector3). A younger activation entered
@@ -191,31 +200,47 @@ static void rte_dispatch(void)
     uint32_t pc = bus_read32(sp + 2u);
     g_m68k.int_mask = saved_mask;
     bool pop;
-    int target = func_table_rte_resolve(sp, pc, &pop);
+    int target = func_table_rte_resolve(sp, pc, checked_fetch, &pop);
     if (pop)
     {
-        if (pc & 1u)
+        if (!checked_fetch && (pc & 1u))
             fatal("odd RTE continuation", pc);
         g_m68k.a[7] = g_m68k.ssp = sp + 6u; /* save the popped SSP before SR can select USP */
         m68k_set_sr(sr);
         g_m68k.pc = pc;
     }
     g_m68k_bus_critical--;
+    if (pop && (pc & 1u))
+    {
+        // The popped SR and stack banks are already live when the target fetch faults.
+        m68k_insn_meta(stacked_pc, 0x4e73u);
+        m68k_address_error(pc, true, true);
+    }
     func_table_rte_apply(target, pc);
 }
 
-void m68k_rte(void)
+static void rte(bool checked_fetch, uint32_t stacked_pc)
 {
     switch (func_table_frame_kind())
     {
     case FUNC_TABLE_FRAME_OWNER:
-        rte_vector3();
+        rte_vector3(checked_fetch, stacked_pc);
         return;
     case FUNC_TABLE_FRAME_ENTRY:
     case FUNC_TABLE_FRAME_SUBROUTINE:
-        rte_dispatch();
+        rte_dispatch(checked_fetch, stacked_pc);
         return;
     default:
         fatal("RTE outside dispatch", g_m68k.a[7]);
     }
+}
+
+void m68k_rte(void)
+{
+    rte(false, 0);
+}
+
+void m68k_rte_checked(uint32_t stacked_pc)
+{
+    rte(true, stacked_pc);
 }

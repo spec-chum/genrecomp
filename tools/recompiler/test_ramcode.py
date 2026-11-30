@@ -161,7 +161,9 @@ class RamCodeTests(unittest.TestCase):
         run, output = self.generate(synthetic_rom(code=code), {'ram_code': [self.declaration(source=['300', '304'])]})
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         text = (output / 'recomp_ramcode_FFF200_FFF204.c').read_text()
-        self.assertIn('func_table_tail((g_m68k.a[0] + 0x10))', text)
+        self.assertIn('g_m68k.a[0] + 0x10', text)
+        self.assertIn('m68k_address_error(_j, true, true)', text)
+        self.assertIn('func_table_tail(_j)', text)
 
     def test_jump_to_an_ordinary_rom_function_is_accepted(self):
         # JMP ($0200).W targets the ordinary startup function: a tail call through the dispatcher.

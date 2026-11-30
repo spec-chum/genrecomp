@@ -1,0 +1,30 @@
+--- a/arch/M68K/M68KDisassembler.c
++++ b/arch/M68K/M68KDisassembler.c
+@@ -3387,12 +3387,26 @@ static void d68020_unpk_mm(m68k_info *info)
+ /* This table is auto-generated. Look in contrib/m68k_instruction_tbl_gen for more info */
+ #include "M68KInstructionTable.inc"
+ 
++/* The 68000 ignores the upper byte of the immediate word for ANDI/ORI/EORI to CCR and the static bit
++ * instructions, but the table requires it to be clear. The word itself must still be in the buffer. */
++static int ignores_imm_high_byte(const m68k_info *info, const instruction_struct *i)
++{
++	if (info->type != TYPE_68000 || info->code_len < 4)
++		return 0;
++
++	return i->instruction == d68000_andi_to_ccr || i->instruction == d68000_ori_to_ccr ||
++		i->instruction == d68000_eori_to_ccr || i->instruction == d68000_btst_s ||
++		i->instruction == d68000_bset_s || i->instruction == d68000_bclr_s ||
++		i->instruction == d68000_bchg_s;
++}
++
+ static int instruction_is_valid(m68k_info *info, const unsigned int word_check)
+ {
+ 	const unsigned int instruction = info->ir;
+ 	const instruction_struct *i = &g_instruction_table[instruction];
+ 
+-	if ( (i->word2_mask && ((word_check & i->word2_mask) != i->word2_match)) ||
++	if ( (i->word2_mask && ((word_check & i->word2_mask) != i->word2_match) &&
++		!ignores_imm_high_byte(info, i)) ||
+ 		(i->instruction == d68000_invalid) ) {
+ 		d68000_invalid(info);
+ 		return 0;

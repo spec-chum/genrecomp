@@ -107,7 +107,19 @@ then rejects the instruction, emitting `dc.w` rather than decoding the signed
 byte displacement −1. For example, at `$1000`, `66FF 0000 0004 4E71` should
 start with a two-byte `bne.b $1001` on a 68000/68010, but a six-byte
 `bne.l $1006` on a 68020. The patch preserves the long form in 68020 mode.
-A stock-wheel install includes neither patch.
+
+The [immediate high-byte patch](../tools/recompiler/capstone-5.0.6-imm-high-byte.patch)
+covers `ANDI`/`ORI`/`EORI` to CCR and the static `BTST`/`BCHG`/`BCLR`/`BSET #n`
+forms. These use only the low byte of their immediate word, but the 5.0.6
+instruction table requires bits 15-8 to be zero (`BSET` also lets bit 8 through),
+so `023C AB1F` returns no instruction. With the patch it decodes as the four-byte
+`andi.b #$1f, ccr`; recorded instruction bytes are unchanged. The relaxation is
+limited to those opcodes with a legal effective address, in 68000 mode, with the
+immediate word present in the buffer. Word immediates (including the SR forms),
+invalid effective addresses and 68010/68020 decoding are unchanged. The evidence is
+the 68000 [vector sweep](cpu-validation.md#broad-68000-isa-sweep-check_cpupy---suite-isa),
+which is emulator-derived; 68010 behaviour was not checked.
+A stock-wheel install includes none of these patches.
 
 #### Capstone setup
 
@@ -115,9 +127,10 @@ The ROM analyser and RAM-code discovery construct their Capstone M68K decoders t
 `analyze.new_disassembler()`. It decodes `013C AB01 4E71` and raises `CapstoneCompatibilityError` unless
 the result is a four-byte `btst` followed by a `nop` at +4, so `analyze.py`,
 `generate.py` and RAM-code discovery refuse to run on a stock 5.0.6 wheel instead of
-mis-sizing code. Run `python -m unittest test_capstone` from `tools/recompiler/` to check
-an environment; it checks `$6xFF` in 68000, 68010 and 68020 modes, as well as the
-BTST patch's scope and the build helper's safety checks.
+mis-sizing code. This start-up check probes only the BTST fix. Run
+`python -m unittest test_capstone` from `tools/recompiler/` to check an environment;
+it checks `$6xFF` in 68000, 68010 and 68020 modes and the immediate high-byte forms,
+as well as the BTST patch's scope and the build helper's safety checks.
 
 To build a patched library locally (Windows; MSVC x64, CMake, Ninja and git), use a
 git checkout of Capstone tag `5.0.6` (commit `accf4df62f1fba6f92cae692985d27063552601c`)
@@ -133,7 +146,7 @@ Before writing anything the script requires `-Source` to be a clean git reposito
 at exactly the pinned commit (a plain source tree cannot be verified and is rejected), and
 `-OutDir` to be empty or absent and neither equal to, inside, nor containing `-Source`
 (links and junctions are resolved). It builds from `git archive` of the pinned commit, so
-the checkout is never modified, applies both patches, and writes a copy of the Python bindings
+the checkout is never modified, applies all three patches, and writes a copy of the Python bindings
 with the patched `capstone.dll` under
 `<OutDir>/capstone/`. No installed Capstone is touched. The DLL is not bit-for-bit
 reproducible across build directories, so check behaviour (`test_capstone`), not the hash.
@@ -163,10 +176,17 @@ fits, so it is given a zero-padded copy and the reported length is compared with
 When the decoder rejects an instruction, ROM discovery stops there. Falling through into it or a static
 transfer to it fails generation, as does an authoritative root on it; declared RAM code fails at once.
 
-Limits: the sanitising covers index words only. A static bit instruction whose bit-number word has any
-of bits 15-8 set is not decoded by Capstone, so it is rejected too. Capstone also still accepts a few
+Limits: the sanitising covers index words only. Without the immediate high-byte patch, a CCR immediate
+or static bit instruction with bits 15-8 of its immediate word set does not decode (except `BSET` with
+only bit 8 set), so it is rejected too. Capstone also still accepts a few
 non-indexed 68020 encodings (`CAS2`, and `BFTST` with a register or non-indexed memory operand); the
-translator rejects those. `TAS` has no translation in any addressing mode.
+translator rejects those.
+
+`TAS` follows the Mega Drive behaviour used by Genesis Plus GX: the data-register
+form sets bit 7 of the low byte, while the memory form reads once without writing
+back. Both set N/Z from the original byte, clear V/C and preserve X. Memory
+addressing still performs normal predecrement or postincrement, including A7's
+two-byte step.
 
 ### Address keys and control-flow operands
 
@@ -276,7 +296,20 @@ silently accepts odd addresses. `M68KTranslator.checked_access = False` restores
 | `JSR <ea>` (all control EAs), `BSR.B/.W` | odd `A7` long push | `JSR` instruction length (the return address); `BSR` +2 | source review: WinUAE `i_JSR`/`i_BSR`, MAME 68000 microcode |
 | `RTS`, `RTR` | odd `A7` pop | +2 | source review: WinUAE `i_RTS`/`i_RTR`, MAME 68000 microcode |
 
-Not wired: byte accesses, odd instruction targets/fetches, and bus errors.
+Bus errors are not wired. Odd byte accesses themselves are valid.
+
+**Odd instruction targets:** emitted `BRA/Bcc`, `DBcc`, `BSR`, `JMP`, `JSR`
+and guest `RTS/RTR/RTE` raise a program-space read address error before
+dispatching to an odd PC. An odd static destination needs no translated entry.
+The stacked PC follows the SingleStepTests/MAME vectors: instruction +2 for
+`BRA/Bcc`, `JMP` and returns, +4 for `DBcc`, instruction length for `JSR`,
+and the odd target itself for `BSR`. The ordering of guest state changes matters:
+`DBcc` faults before decrement, `BSR` pushes before faulting, `JSR` faults before
+pushing, and returns apply the pop and any restored status before faulting.
+The failed fetch is not issued on the bus. Older local WinUAE sources disagree
+on some stacked PCs; exact stacked-PC behaviour is not established on a
+physical Mega Drive. Exception/IRQ adapter returns and odd handler vector
+entries are not covered by this change.
 
 Odd-stack calls and returns:
 
@@ -287,8 +320,8 @@ Odd-stack calls and returns:
   "double fault: odd SSP" diagnostic. Only an odd user stack reaches the guest handler.
 - Generated code makes the check, before any `--instrument-call-timing` interval opens.
   `func_table_jsr()` and `func_table_rts()` themselves stay raw for hand-written callers.
-- A real `JSR` fetches from its target before pushing. Odd targets are not modelled, so with an odd
-  target and an odd `A7` the generated code reports the stack fault.
+- A real `JSR` fetches from its target before pushing. Generated code checks the target before the
+  stack write, so an odd target takes precedence over an odd `A7`. `BSR` pushes first.
 - SingleStepTests has no odd-stack vectors for these four instructions. The rules come from reading
   [WinUAE `gencpu.cpp`](https://github.com/tonioni/WinUAE/blob/1e9ce6adfb9850e2c67aedd15cd09ee88f62e44d/gencpu.cpp)
   and [MAME `m68000-sdf.cpp`](https://github.com/mamedev/mame/blob/b5404bc7e8f87628750dc20b5275da74f6fdb2ff/src/devices/cpu/m68000/m68000-sdf.cpp),

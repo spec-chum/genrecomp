@@ -29,7 +29,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Build patched Capstone 5.0.6 (M68K BTST and branch fixes)
+      - name: Build patched Capstone 5.0.6 (M68K BTST, branch and immediate high-byte fixes)
         run: |
           set -euo pipefail
           git init /tmp/capstone-src
@@ -37,6 +37,7 @@ jobs:
           git -C /tmp/capstone-src checkout --detach FETCH_HEAD
           git -C /tmp/capstone-src apply "$GITHUB_WORKSPACE/tools/recompiler/capstone-5.0.6-btst.patch"
           git -C /tmp/capstone-src apply "$GITHUB_WORKSPACE/tools/recompiler/capstone-5.0.6-branch-ff.patch"
+          git -C /tmp/capstone-src apply "$GITHUB_WORKSPACE/tools/recompiler/capstone-5.0.6-imm-high-byte.patch"
           cmake -S /tmp/capstone-src -B /tmp/capstone-build \
             -DCMAKE_BUILD_TYPE=Release \
             -DBUILD_SHARED_LIBS=ON -DBUILD_STATIC_LIBS=OFF \
@@ -46,9 +47,9 @@ jobs:
           mkdir -p /tmp/capstone-py/capstone/lib
           cp -r /tmp/capstone-src/bindings/python/capstone/. /tmp/capstone-py/capstone/
           cp -L /tmp/capstone-build/libcapstone.so /tmp/capstone-py/capstone/lib/libcapstone.so
-      - name: Capstone branch decoder regression
+      - name: Capstone branch and immediate decoder regressions
         working-directory: tools/recompiler
-        run: python -m unittest test_capstone.CapstoneBranchFF
+        run: python -m unittest test_capstone.CapstoneBranchFF test_capstone.CapstoneImmediateHighByte
       - name: Analyzer self-check
         run: python tools/recompiler/test_analyze.py
       - name: Generator self-check

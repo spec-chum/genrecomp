@@ -24,6 +24,9 @@ check this at start-up and fail closed on the stock wheel, so a plain
 `test_generate.py` or the generator itself. Build a patched copy into a new local
 directory with `tools/recompiler/build-capstone-btst.ps1` and put it first on
 `PYTHONPATH`; see "Capstone setup" in [recompiler.md](recompiler.md#capstone-setup).
+The helper also applies the
+[branch](../tools/recompiler/capstone-5.0.6-branch-ff.patch) and
+[immediate high-byte](../tools/recompiler/capstone-5.0.6-imm-high-byte.patch) patches.
 `python -m unittest test_capstone` (from `tools/recompiler/`) confirms the environment.
 The `tools/validation/check_*.py` runners construct Capstone directly and do not
 perform this check.
@@ -311,33 +314,50 @@ Sweeps 112 non-control-flow `v1/*.json.bin` families (**280,000 vectors**;
 `ADDQ`, `SUBQ`, and `CMPM` sit inside the upstream `ADD`, `SUB`, and `CMP`
 files):
 
-| Group | Files | Passed | Failed | Skipped (addr / priv) | Coverage errors |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| BCD (`ABCD`, `SBCD`, `NBCD`) | 3 | 7,500 | 0 | 0 / 0 | 0 |
-| Mul/div (`MULU`, `MULS`, `DIVU`, `DIVS`) | 4 | 6,113 | 0 | 3,887 / 0 | 0 |
-| ALU & extended (`ADD`/`SUB`/`NEG` + `A`/`X`/`Q`) | 22 | 40,800 | 0 | 14,200 / 0 | 0 |
-| Compare & test (`CMP`, `CMPA`, `CMPM`, `TST`) | 8 | 14,473 | 0 | 5,527 / 0 | 0 |
-| Logic (`AND`, `OR`, `EOR`, `NOT`) | 12 | 21,821 | 0 | 8,179 / 0 | 0 |
-| CCR/SR immediate (`ANDI`/`ORI`/`EORI`) | 6 | 3,800 | 0 | 0 / 3,730 | 7,470 |
-| Shift & rotate (all 8 families `.b/.w/.l`) | 24 | 57,752 | 0 | 2,248 / 0 | 0 |
-| Bit ops (`BTST`, `BSET`, `BCLR`, `BCHG`) | 4 | 8,895 | 0 | 0 / 0 | 1,105 |
-| Move & misc (`MOVE`, `MOVEM`, `MOVEP`, `LINK`, `UNLK`, `PEA`, `Scc`, etc.) | 28 | 53,715 | 0 | 12,562 / 3,723 | 0 |
-| `TAS` | 1 | 0 | 0 | 0 / 0 | 2,500 |
-| **Total** | **112** | **214,869** | **0** | **46,603 / 7,453** | **11,075** |
+Measured with genrecomp `2422b04` plus the immediate high-byte patch and Mega
+Drive `TAS` changes, on Windows x64 with UCRT64 GCC 16.2.0, Python 3.12.10 and
+Capstone 5.0.6 with the BTST, branch and immediate high-byte patches. The
+SingleStepTests decoder and vector files matched the pinned Git blobs.
 
-Skips and coverage errors are not passes:
+| Group | Files | Passed | Failed | Skipped (addr / priv / platform) | Coverage errors |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| BCD (`ABCD`, `SBCD`, `NBCD`) | 3 | 7,500 | 0 | 0 / 0 / 0 | 0 |
+| Mul/div (`MULU`, `MULS`, `DIVU`, `DIVS`) | 4 | 6,113 | 0 | 3,887 / 0 / 0 | 0 |
+| ALU & extended (`ADD`/`SUB`/`NEG` + `A`/`X`/`Q`) | 22 | 40,800 | 0 | 14,200 / 0 / 0 | 0 |
+| Compare & test (`CMP`, `CMPA`, `CMPM`, `TST`) | 8 | 14,473 | 0 | 5,527 / 0 / 0 | 0 |
+| Logic (`AND`, `OR`, `EOR`, `NOT`) | 12 | 21,821 | 0 | 8,179 / 0 / 0 | 0 |
+| CCR/SR immediate (`ANDI`/`ORI`/`EORI`) | 6 | 11,270 | 0 | 0 / 3,730 / 0 | 0 |
+| Shift & rotate (all 8 families `.b/.w/.l`) | 24 | 57,752 | 0 | 2,248 / 0 / 0 | 0 |
+| Bit ops (`BTST`, `BSET`, `BCLR`, `BCHG`) | 4 | 10,000 | 0 | 0 / 0 / 0 | 0 |
+| Move & misc (`MOVE`, `MOVEM`, `MOVEP`, `LINK`, `UNLK`, `PEA`, `Scc`, etc.) | 28 | 53,715 | 0 | 12,562 / 3,723 / 0 | 0 |
+| `TAS` | 1 | 392 | 0 | 0 / 0 / 2,108 | 0 |
+| **Total** | **112** | **223,836** | **0** | **46,603 / 7,453 / 2,108** | **0** |
+
+The sweep exits 0. Skips are not passes:
 
 - **Address-error (46,603) and privilege-violation (7,453) skips:** out of scope
   for the ordinary instruction runner; operand-side vector-3 faults are covered
   separately by `check_address_error.py` and `test_generate.py`. There are no
   divide-by-zero exception cases in the upstream `DIVU`/`DIVS` files (divide-by-zero
   vector 5 is covered by native/generator tests).
-- **Non-zero ignored immediate high bytes (8,575 coverage errors):** Capstone
-  5.0.6 refuses to decode `ANDI`/`ORI`/`EORI to CCR` (7,470) and static
-  `BTST`/`BSET`/`BCLR`/`BCHG #imm` (1,105) when the unused upper byte of the
-  immediate word is non-zero. Masking that ignored high byte in a scratch
-  diagnostic passes all 17,500 vectors in those seven files.
-- **`TAS` (2,500 coverage errors):** not translated by `generate.py`.
+- **Memory `TAS` (2,108 platform skips):** the generic reference writes bit 7
+  back to memory, while genrecomp follows the Mega Drive behaviour in pinned
+  Genesis Plus GX and suppresses the write. The runner verifies the reference's
+  read and write shape before reporting `platform_tas_writeback`. Compiled generator
+  tests separately check the Mega Drive form across all memory EA types, all 256
+  input bytes and all 32 initial CCR values, including a single read, no write
+  and A7's two-byte increment/decrement. The 392 register vectors run normally.
+  A separate differential probe against pinned GPGX matched registers, SR and
+  operand accesses across 209 encodings and 13,697,024 synthetic inputs. This
+  checks architectural behaviour, not cycle timing or physical hardware.
+
+The [immediate high-byte patch](../tools/recompiler/capstone-5.0.6-imm-high-byte.patch)
+accounts for 8,575 of these passes. All 17,500 vectors in `ANDI`/`ORI`/`EORI to CCR`
+and static/dynamic `BTST`/`BSET`/`BCLR`/`BCHG` pass with it. The same seven files with
+only the BTST and branch patches give 8,925 passes and 8,575 coverage errors
+(7,470 CCR immediates and 1,105 bit operations), because Capstone returns no
+instruction when the ignored upper byte of the immediate word is non-zero. The
+validation runners do not work around the decoder.
 
 ### Control-flow and traps (`check_control_flow.py`)
 
@@ -359,23 +379,24 @@ cases), coverage errors or a family which did not run, so check the report to
 distinguish them. The known decoder limitation below is reported separately and
 does not by itself cause a failure exit.
 
-Baseline: genrecomp `528ac2d`'s runner, Windows x64 with UCRT64 GCC 16.2.0,
-Python 3.12.10 and Capstone 5.0.6 with both the BTST and branch patches. The
-SingleStepTests decoder and all ten vector files matched the pinned Git blobs.
+Baseline: genrecomp `2422b04` plus the immediate high-byte patch, Mega Drive
+`TAS` and odd-target fault changes, on Windows x64 with UCRT64 GCC 16.2.0,
+Python 3.12.10 and Capstone 5.0.6 with all three patches. The SingleStepTests
+decoder and all ten vector files matched the pinned Git blobs.
 
-| Family | Vectors | Passed | Failed | Skipped (odd target / privilege / operand address error) | Known decoder limitation | Coverage errors |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `Bcc` | 2,500 | 1,830 | 0 | 670 / 0 / 0 | 0 | 0 |
-| `DBcc` | 2,500 | 1,868 | 0 | 632 / 0 / 0 | 0 | 0 |
-| `BSR` | 2,500 | 1,229 | 0 | 1,271 / 0 / 0 | 0 | 0 |
-| `JMP` | 2,500 | 1,272 | 0 | 1,228 / 0 / 0 | 0 | 0 |
-| `JSR` | 2,500 | 1,341 | 0 | 1,159 / 0 / 0 | 0 | 0 |
-| `RTS` | 2,500 | 1,263 | 0 | 1,237 / 0 / 0 | 0 | 0 |
-| `RTR` | 2,500 | 1,285 | 0 | 1,215 / 0 / 0 | 0 | 0 |
-| `RTE` | 2,500 | 600 | 0 | 614 / 1,286 / 0 | 0 | 0 |
-| `CHK` | 2,500 | 1,523 | 0 | 0 / 0 / 977 | 0 | 0 |
-| `TRAP` | 2,500 | 2,500 | 0 | 0 / 0 / 0 | 0 | 0 |
-| **Total** | **25,000** | **14,711** | **0** | **8,026 / 1,286 / 977** | **0** | **0** |
+| Family | Vectors | Passed | Of which odd targets | Failed | Skipped (privilege / operand address error) | Known decoder limitation | Coverage errors |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `Bcc` | 2,500 | 2,500 | 670 | 0 | 0 / 0 | 0 | 0 |
+| `DBcc` | 2,500 | 2,500 | 632 | 0 | 0 / 0 | 0 | 0 |
+| `BSR` | 2,500 | 2,500 | 1,271 | 0 | 0 / 0 | 0 | 0 |
+| `JMP` | 2,500 | 2,500 | 1,228 | 0 | 0 / 0 | 0 | 0 |
+| `JSR` | 2,500 | 2,500 | 1,159 | 0 | 0 / 0 | 0 | 0 |
+| `RTS` | 2,500 | 2,500 | 1,237 | 0 | 0 / 0 | 0 | 0 |
+| `RTR` | 2,500 | 2,500 | 1,215 | 0 | 0 / 0 | 0 | 0 |
+| `RTE` | 2,500 | 1,214 | 614 | 0 | 1,286 / 0 | 0 | 0 |
+| `CHK` | 2,500 | 1,523 | 0 | 0 | 0 / 977 | 0 | 0 |
+| `TRAP` | 2,500 | 2,500 | 0 | 0 | 0 / 0 | 0 | 0 |
+| **Total** | **25,000** | **22,737** | **8,026** | **0** | **1,286 / 977** | **0** | **0** |
 
 - `DBT` translation recovered all 158 previous `DBcc` coverage errors. All
   611 synthetic `DBcc` counter-expiry cases also passed (`Dn.w` goes from `$0000`
@@ -398,6 +419,11 @@ SingleStepTests decoder and all ten vector files matched the pinned Git blobs.
   defined flags, SR control bits, sparse memory (including stack and exception
   frames), and per-byte operand access counts. For `CHK`, only X is defined
   in bounds, and X and N when trapping.
+- Odd targets exercise production vector-3 entry. The runner checks the raw
+  address, program-space read status, full exception frame and any stack or
+  register effects before the failed fetch. It tests returns from a frameless
+  guest entry, not host adapter returns. An odd static target has no local-goto
+  variant; an untaken branch with such a target still runs.
 - Skips are not passes. This suite does not validate the skipped fault paths,
   trace entry, prefetch state, access order, cycles, timed emission, or
   analyzer-discovered jump tables. These are single-instruction tests, not

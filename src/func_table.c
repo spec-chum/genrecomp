@@ -4,6 +4,7 @@
  */
 
 #include "genrecomp/func_table.h"
+#include "genrecomp/address_error.h"
 #include "genrecomp/m68k.h"
 #include "genrecomp/bus.h"
 #include <string.h>
@@ -312,7 +313,7 @@ bool func_table_jsr_timed(uint32_t m68k_addr, uint32_t ret, uint32_t insn_pc, un
     return func_table_call_expecting(m68k_addr, ret);
 }
 
-static void rts_pop(bool timed, uint32_t insn_pc, unsigned extra)
+static void rts_pop(bool timed, uint32_t insn_pc, unsigned extra, uint32_t stacked_pc, uint16_t opcode)
 {
     /* RTS follows a rewritten/pushed continuation, never an invented C
      * return when the requested continuation has no translated entry. */
@@ -382,9 +383,15 @@ static void rts_pop(bool timed, uint32_t insn_pc, unsigned extra)
     {
         check_unwind(unwind_to, d, false, r);
     }
-    else if (redirect && !func_table_lookup(r))
+    else if (redirect)
     {
-        dispatch_fail("unresolved RTS continuation", r);
+        if (opcode && (raw & 1u))
+        {
+            m68k_insn_meta(stacked_pc, opcode);
+            m68k_address_error(raw, true, true);
+        }
+        if (!func_table_lookup(r))
+            dispatch_fail("unresolved RTS continuation", r);
     }
     /* Timed: close after the full longword is popped and A7 updated, and BEFORE touching any
      * dispatch state. The boundary's queued work may run guest code through dispatch_call, which
@@ -418,11 +425,22 @@ static void rts_pop(bool timed, uint32_t insn_pc, unsigned extra)
 
 void func_table_rts(void)
 {
-    rts_pop(false, 0, 0);
+    rts_pop(false, 0, 0, 0, 0);
 }
+
+void func_table_rts_checked(uint32_t stacked_pc, uint16_t opcode)
+{
+    rts_pop(false, 0, 0, stacked_pc, opcode);
+}
+
 void func_table_rts_timed(uint32_t insn_pc, unsigned extra)
 {
-    rts_pop(true, insn_pc, extra);
+    rts_pop(true, insn_pc, extra, 0, 0);
+}
+
+void func_table_rts_timed_checked(uint32_t insn_pc, unsigned extra)
+{
+    rts_pop(true, insn_pc, extra, insn_pc + 2u, 0x4e75u);
 }
 
 /* RTE for activations that do not own a pending vector-3 frame. Split so this file stays free of frame reads, SR
@@ -482,7 +500,7 @@ bool func_table_rte_anchor_claimed(void)
     return true;
 }
 
-int func_table_rte_resolve(uint32_t sp, uint32_t raw_pc, bool *pop)
+int func_table_rte_resolve(uint32_t sp, uint32_t raw_pc, bool checked_fetch, bool *pop)
 {
     int d = s_call_depth - 1;
     uint32_t r = canon(raw_pc);
@@ -497,7 +515,7 @@ int func_table_rte_resolve(uint32_t sp, uint32_t raw_pc, bool *pop)
         target = d;
     if (target >= 0 && target < d)
         check_unwind(target, d, true, r);
-    if (target < 0 && !func_table_lookup(r))
+    if (target < 0 && !(checked_fetch && (raw_pc & 1u)) && !func_table_lookup(r))
         dispatch_fail("unresolved RTE continuation", r);
     *pop = target < 0 || s_kind[target] == KIND_SUB;
     return target;

@@ -17,6 +17,14 @@
     } while (0)
 
 M68kContext g_m68k;
+
+_Noreturn void m68k_address_error(uint32_t address, bool read, bool program_space)
+{
+    (void)address;
+    (void)read;
+    (void)program_space;
+    abort();
+}
 static uint32_t stack[1024];
 static int continued;
 

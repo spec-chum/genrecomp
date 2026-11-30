@@ -110,6 +110,97 @@ class CapstoneBranchFF(unittest.TestCase):
                     self.assertEqual(list(cs.disasm_lite(stream, 0x1000)), expected)
 
 
+# Extension bytes each effective address (opcode bits 5-0) adds after the immediate word.
+EA_EXTENSION = {ea: 0 for ea in (*range(0x00, 0x08), *range(0x10, 0x28))}      # Dn, (An), (An)+, -(An)
+EA_EXTENSION.update({ea: 2 for ea in (*range(0x28, 0x39), 0x3a, 0x3b)})       # d16, index, abs.W, PC
+EA_EXTENSION[0x39] = 4                                                        # abs.L
+DATA_ALTERABLE = [ea for ea in EA_EXTENSION if ea < 0x3a]
+STATIC_BIT_EAS = {0x0800: ('btst', [*DATA_ALTERABLE, 0x3a, 0x3b]), 0x0840: ('bchg', DATA_ALTERABLE),
+                  0x0880: ('bclr', DATA_ALTERABLE), 0x08c0: ('bset', DATA_ALTERABLE)}
+CCR_OPCODES = {0x003c: 'ori', 0x023c: 'andi', 0x0a3c: 'eori'}
+# opcode -> (mnemonic without size, instruction length)
+IGNORED_HIGH_BYTE = {opcode: (name, 4) for opcode, name in CCR_OPCODES.items()}
+IGNORED_HIGH_BYTE.update({base | ea: (name, 4 + EA_EXTENSION[ea])
+                          for base, (name, eas) in STATIC_BIT_EAS.items() for ea in eas})
+
+
+class CapstoneImmediateHighByte(unittest.TestCase):
+    """The 68000 uses only the low byte of these immediate words."""
+    TAIL = bytes.fromhex('10041004 4e71')        # brief extension words, then a NOP
+
+    def stream(self, opcode, word, length):
+        return opcode.to_bytes(2, 'big') + word.to_bytes(2, 'big') + self.TAIL[:length - 4] + b'\x4e\x71'
+
+    def decode(self, cs, code):
+        return [(i.address, i.size, i.mnemonic, i.op_str) for i in cs.disasm(code, 0x1000)]
+
+    def detail(self, cs, code):
+        insn = next(cs.disasm(code, 0x1000, count=1))
+        operands = [(o.type, o.address_mode, o.imm, o.reg, o.mem.base_reg, o.mem.index_reg, o.mem.disp)
+                    for o in insn.operands]
+        return insn.id, insn.size, insn.op_size.size, operands, insn.regs_read, insn.regs_write, insn.groups
+
+    def test_every_high_byte_decodes_like_zero_with_the_right_length(self):
+        self.assertEqual(len(IGNORED_HIGH_BYTE), 3 + 52 + 3 * 50)
+        cs = Cs(CS_ARCH_M68K, CS_MODE_M68K_000)
+        cs.detail = True
+        for opcode, (name, length) in IGNORED_HIGH_BYTE.items():
+            zero = self.stream(opcode, 0x001f, length)
+            decoded = self.decode(cs, zero)
+            self.assertEqual([(a, s, m.split('.')[0]) for a, s, m, _ in decoded],
+                             [(0x1000, length, name), (0x1000 + length, 2, 'nop')], f'{opcode:04x}')
+            self.assertTrue(decoded[0][3].startswith('#$1f, '), decoded[0])
+            detail = self.detail(cs, zero)
+            for high in range(1, 256):
+                code = self.stream(opcode, high << 8 | 0x1f, length)
+                self.assertEqual(self.decode(cs, code), decoded, code.hex())
+                self.assertEqual(self.detail(cs, code), detail, code.hex())
+
+    def test_known_text(self):
+        cs = Cs(CS_ARCH_M68K, CS_MODE_M68K_000)
+        for raw, mnemonic, operands in (
+                ('003cff15', 'ori.b', '#$15, ccr'), ('023cab00', 'andi.b', '#$0, ccr'),
+                ('0a3c80ff', 'eori.b', '#$ff, ccr'), ('0800ab1f', 'btst.b', '#$1f, d0'),
+                ('0851ffff', 'bchg.b', '#$ff, (a1)'), ('08b8fe071234', 'bclr.b', '#$7, $1234.w'),
+                ('08f9020700ff0000', 'bset.b', '#$7, $ff0000.l')):
+            with self.subTest(raw):
+                code = bytes.fromhex(raw)
+                self.assertEqual(list(cs.disasm_lite(code, 0x1000)), [(0x1000, len(code), mnemonic, operands)])
+
+    def test_word_immediates_keep_their_high_byte(self):
+        cs = Cs(CS_ARCH_M68K, CS_MODE_M68K_000)
+        for raw, mnemonic, operands in (
+                ('007cab1f', 'ori.w', '#$ab1f, sr'), ('027cab1f', 'andi.w', '#$ab1f, sr'),
+                ('0a7cab1f', 'eori.w', '#$ab1f, sr'), ('0240ab1f', 'andi.w', '#$ab1f, d0')):
+            with self.subTest(raw):
+                self.assertEqual(list(cs.disasm_lite(bytes.fromhex(raw), 0x1000)), [(0x1000, 4, mnemonic, operands)])
+
+    def test_illegal_effective_addresses_stay_undecoded(self):
+        cs = Cs(CS_ARCH_M68K, CS_MODE_M68K_000)
+        for base, (name, legal) in STATIC_BIT_EAS.items():
+            illegal = [ea for ea in range(0x40) if ea not in legal]
+            self.assertEqual(len(illegal), 12 if name == 'btst' else 14)
+            for ea in illegal:
+                for word in (0x0007, 0xab07):
+                    code = self.stream(base | ea, word, 8)
+                    self.assertEqual(self.decode(cs, code), [], code.hex())
+
+    def test_missing_or_partial_immediate_word_stays_undecoded(self):
+        cs = Cs(CS_ARCH_M68K, CS_MODE_M68K_000)
+        for opcode in IGNORED_HIGH_BYTE:
+            for word in (0x001f, 0xab1f):
+                for size in (2, 3):
+                    code = self.stream(opcode, word, 4)[:size]
+                    self.assertEqual(self.decode(cs, code), [], code.hex())
+
+    def test_68010_and_68020_modes_are_unchanged(self):
+        for mode in (CS_MODE_M68K_010, CS_MODE_M68K_020):
+            cs = Cs(CS_ARCH_M68K, mode)
+            for opcode, (_, length) in IGNORED_HIGH_BYTE.items():
+                code = self.stream(opcode, 0xab1f, length)
+                self.assertEqual(self.decode(cs, code), [], f'{mode} {code.hex()}')
+
+
 SYNTHETIC_STOCK = (
     '/* filler */\n\n'
     'static void d68000_btst_r(m68k_info *info)\n'

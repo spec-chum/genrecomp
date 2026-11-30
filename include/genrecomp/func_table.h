@@ -77,7 +77,7 @@ enum
 };
 bool func_table_rte_anchor_claimed(void);
 int func_table_rte_begin(void);
-int func_table_rte_resolve(uint32_t sp, uint32_t raw_pc, bool *pop);
+int func_table_rte_resolve(uint32_t sp, uint32_t raw_pc, bool checked_fetch, bool *pop);
 void func_table_rte_apply(int target, uint32_t raw_pc);
 
 /* Tail jump: record the target and return from the current recompiled
@@ -94,8 +94,10 @@ bool func_table_jsr(uint32_t m68k_addr, uint32_t ret);
  * a JSR/BSR activation, a word other than the one its JSR pushed is continued at
  * (as a tail jump) instead of returning; activations without a JSR/BSR frame, and
  * pops of an older activation's anchor, follow the ownership rules above.
- * Generated code: { func_table_rts(); return; } */
+ * Hand-written callers can use the raw variant. Generated instructions pass
+ * fetch-fault metadata so a popped odd guest PC raises vector 3. */
 void func_table_rts(void);
+void func_table_rts_checked(uint32_t stacked_pc, uint16_t opcode);
 
 /* Opt-in timed variants (generator flag --instrument-call-timing). They bracket the complete
  * instruction with bus_insn_begin(insn_pc) / bus_insn_end(...) around the two stack beats and
@@ -105,6 +107,7 @@ void func_table_rts(void);
  * (boundary PC = the raw popped word). Behaviour and fatal diagnostics match the untimed forms. */
 bool func_table_jsr_timed(uint32_t m68k_addr, uint32_t ret, uint32_t insn_pc, unsigned extra);
 void func_table_rts_timed(uint32_t insn_pc, unsigned extra);
+void func_table_rts_timed_checked(uint32_t insn_pc, unsigned extra);
 
 /* func_table_call with a known return address (used by func_table_jsr) */
 bool func_table_call_expecting(uint32_t m68k_addr, uint32_t ret);

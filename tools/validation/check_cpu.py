@@ -4,7 +4,9 @@ Checks D/A registers, USP/SSP, defined flags and implemented SR bits, sparse mem
 and operand access counts. Runs ABCD and DIVS by default; --suite isa (or --all)
 sweeps every ordinary instruction family. Address-error, privilege-violation,
 divide-by-zero and trace exception entry, PC/prefetch state, access order and cycles
-remain out of scope. All other decoding/translation/coverage failures are errors.
+remain out of scope. Memory TAS references write the byte back, which a Mega Drive does
+not do: they are reported as platform_tas_writeback skips. All other
+decoding/translation/coverage failures are errors.
 """
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
@@ -148,6 +150,26 @@ def operand_accesses(family, test, size, opcode):
     return reads, writes, omitted
 
 
+def check_tas_writeback(test, reads, writes):
+    """Verify a memory TAS reference is a generic 68000 one: one byte read, then bit 7 written back.
+
+    A Mega Drive drops that write, so generate.py emits none and these references cannot be
+    compared. Any other shape is an error rather than a platform skip."""
+    ram, after = dict(test['initial']['ram']), dict(test['final']['ram'])
+    if sum(reads.values()) != 1 or reads != writes:
+        raise ValueError('reference TAS is not one byte read and one byte write at the same address')
+    address, = reads
+    accesses = [tx for tx in test['transactions']
+                if tx[0] != 'n' and tx[4] == '.b' and transaction_bytes(tx) == [address]]
+    if [tx[0] for tx in accesses] != ['r', 'w']:
+        raise ValueError('reference TAS does not read before it writes')
+    read, written = ((tx[5] >> (0 if tx[7] else 8)) & 0xFF for tx in accesses)
+    if address not in ram or read != ram[address] or written != read | 0x80:
+        raise ValueError('reference TAS does not write back the original byte with bit 7 set')
+    if {**ram, **after} != {**ram, address: written}:
+        raise ValueError('reference TAS memory differs by more than the writeback')
+
+
 def flag_mask(family, final):
     if family in ('ABCD', 'SBCD', 'NBCD'):  # N/V undefined
         return 0x15
@@ -227,8 +249,14 @@ def build_cases(family):
             code = '\n'.join(translator.translate_instruction(address, mnemonic, operands,
                 instruction_bytes, address, address + size))
             reads, writes, omitted = operand_accesses(family, test, size, opcode)
+            writeback = family == 'TAS' and (opcode >> 3) & 7 != 0
+            if writeback:
+                check_tas_writeback(test, reads, writes)
         except (TranslationError, ValueError) as problem:
             error(str(problem))
+            continue
+        if writeback:  # translated and verified, but never run or counted as a pass
+            built.skips['platform_tas_writeback'] += 1
             continue
         addresses = sorted(set(ram) | set(after) | set(reads) | set(writes))
         offset = len(built.cells)

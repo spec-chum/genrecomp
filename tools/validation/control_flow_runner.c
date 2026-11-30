@@ -6,14 +6,24 @@
  * Generated code never reaches real targets. The harness defines the transfer
  * entry points it calls and records where execution would continue:
  *   func_table_tail / func_table_call   record the target only (no state effect).
- *   func_table_jsr / func_table_rts /
- *   m68k_rte / m68k_sync_exception      record, register a probe at the destination,
+ *   func_table_jsr / func_table_rts[_checked] /
+ *   m68k_rte[_checked] / m68k_sync_exception /
+ *   m68k_address_error                  record, register a probe at the destination,
  *                                       then run the PRODUCTION implementation, so
  *                                       pushes, pops, SR/bank changes and exception
  *                                       frames are genrecomp's own.
  * src/func_table.c and src/address_error.c are compiled with those names prefixed
  * rt_ (see check_control_flow.py). The destination is read back from the probe the
- * production dispatcher actually enters.
+ * production dispatcher actually enters. A checked return whose initial stack holds
+ * an odd target gets that probe at the vector-3 handler instead. Calls which
+ * address_error.c makes to its own entry points bypass these wrappers: an address
+ * error raised inside the RTE is observed as the production read of vector 3, with
+ * the instruction metadata it left. Its arguments are then checked only through the
+ * frame bytes.
+ *
+ * A case starts from the vector's initial registers and memory only; expected values
+ * are read after execution. Instruction fetches are not issued or compared, including
+ * the failed bus beat at an odd target.
  *
  * Usage: cf-vectors [failures.jsonl]
  * stdout: one JSON summary. failures.jsonl: observed state of every failing case.
@@ -37,6 +47,11 @@ bool rt_func_table_jsr(uint32_t m68k_addr, uint32_t ret);
 void rt_func_table_rts(void);
 void rt_m68k_rte(void);
 bool rt_m68k_sync_exception(uint8_t vector, uint32_t stacked_pc, uint32_t inline_pc);
+_Noreturn void rt_m68k_address_error(uint32_t address, bool read, bool program_space);
+void rt_func_table_rts_checked(uint32_t stacked_pc, uint16_t opcode);
+void rt_m68k_rte_checked(uint32_t stacked_pc);
+
+#define ADDRESS_ERROR_VECTOR 3u
 
 enum
 {
@@ -47,7 +62,8 @@ enum
     ROUTE_JSR = 16,
     ROUTE_RTS = 32,
     ROUTE_RTE = 64,
-    ROUTE_EXCEPTION = 128
+    ROUTE_EXCEPTION = 128,
+    ROUTE_ADDRESS_ERROR = 256
 };
 
 typedef struct
@@ -63,19 +79,22 @@ typedef struct
     uint16_t sr_before, sr_after, flag_mask, opcode;
     unsigned index, variant, operation, offset, count;
     uint32_t usp, ssp, usp_after, ssp_after;
-    uint32_t entry;      /* Raw logical instruction address. */
-    uint32_t next_pc;    /* Expected raw logical continuation. */
-    unsigned vector;     /* Expected exception vector, 0 if none. */
-    uint32_t stacked_pc; /* Expected inline continuation of that exception. */
-    unsigned routes;     /* Allowed ROUTE_* bits. */
+    uint32_t entry;         /* Raw logical instruction address. */
+    uint32_t next_pc;       /* Expected raw logical continuation. */
+    unsigned vector;        /* Expected exception vector, 0 if none. */
+    uint32_t stacked_pc;    /* Expected PC in that exception's frame. */
+    uint32_t fault_address; /* Expected raw access address of vector 3. */
+    unsigned routes;        /* Allowed ROUTE_* bits. */
 } Case;
 
 /* What the emitted code did. */
 static struct
 {
     unsigned transfers, routes, vector;
-    uint32_t next_pc, stacked_pc, inline_pc;
-    bool have_next, dispatch_expected;
+    uint32_t next_pc, stacked_pc, inline_pc, fault_address;
+    uint16_t fault_opcode;
+    unsigned vector3_bytes; /* Bytes of vector 3 the production code read. */
+    bool have_next, dispatch_expected, fault_arguments, fault_read, fault_program;
 } seen;
 
 enum
@@ -135,6 +154,33 @@ bool func_table_call(uint32_t m68k_addr)
 }
 
 static uint32_t peek32(uint32_t address);
+static bool initial_long(uint32_t address, uint32_t *value);
+
+/* Place the probe at the vector-3 handler the case supplied. */
+static void expect_address_error(void)
+{
+    /* Conditions the runtime treats as fatal: report them per case instead. */
+    uint32_t sp = g_m68k.flag_S ? g_m68k.a[7] : g_m68k.ssp;
+    if (sp & 1u)
+        fault("address error with odd SSP", sp);
+    uint32_t handler;
+    if (!initial_long(ADDRESS_ERROR_VECTOR * 4u, &handler))
+        fault("address-error vector missing from the case", ADDRESS_ERROR_VECTOR);
+    if (handler & 1u)
+        fault("odd address-error handler", handler);
+    expect_dispatch(handler);
+}
+/* A checked return continues at the word on the initial stack, or faults if it is odd. */
+static void expect_checked_return(uint32_t slot)
+{
+    uint32_t target;
+    if (!initial_long(slot, &target))
+        fault("return word missing from the case", slot);
+    if (target & 1u)
+        expect_address_error();
+    else
+        expect_dispatch(target);
+}
 
 bool func_table_jsr(uint32_t m68k_addr, uint32_t ret)
 {
@@ -147,6 +193,12 @@ void func_table_rts(void)
     note(ROUTE_RTS);
     expect_dispatch(peek32(g_m68k.a[7]));
     rt_func_table_rts();
+}
+void func_table_rts_checked(uint32_t stacked_pc, uint16_t opcode)
+{
+    note(ROUTE_RTS);
+    expect_checked_return(g_m68k.a[7]);
+    rt_func_table_rts_checked(stacked_pc, opcode);
 }
 void m68k_rte(void)
 {
@@ -161,6 +213,17 @@ void m68k_rte(void)
         fault("RTE popped an odd PC", target);
     expect_dispatch(target);
     rt_m68k_rte();
+}
+void m68k_rte_checked(uint32_t stacked_pc)
+{
+    note(ROUTE_RTE);
+    /* Conditions the runtime treats as fatal: report them per case instead. */
+    if (!g_m68k.flag_S)
+        fault("RTE reached the runtime in user mode, A7", g_m68k.a[7]);
+    if (g_m68k.a[7] & 1u)
+        fault("RTE reached the runtime with odd A7", g_m68k.a[7]);
+    expect_checked_return(g_m68k.a[7] + 2u);
+    rt_m68k_rte_checked(stacked_pc);
 }
 bool m68k_sync_exception(uint8_t vector, uint32_t stacked_pc, uint32_t inline_pc)
 {
@@ -177,12 +240,20 @@ bool m68k_sync_exception(uint8_t vector, uint32_t stacked_pc, uint32_t inline_pc
     expect_dispatch(handler);
     return rt_m68k_sync_exception(vector, stacked_pc, inline_pc);
 }
-/* check_control_flow.py skips reference address errors, so reaching this is a failure. */
-_Noreturn void m68k_address_error(uint32_t a, bool read, bool program)
+/* Arguments and instruction metadata are recorded as the emitted code left them. An
+ * address error the case does not expect fails on its route and vector. */
+_Noreturn void m68k_address_error(uint32_t address, bool read, bool program_space)
 {
-    snprintf(raised, sizeof(raised), "address error %s %08X%s", read ? "read" : "write", (unsigned)a,
-             program ? " (program)" : "");
-    longjmp(escape, ESCAPE_FAULT);
+    note(ROUTE_ADDRESS_ERROR);
+    seen.vector = ADDRESS_ERROR_VECTOR;
+    seen.fault_arguments = true;
+    seen.fault_address = address;
+    seen.fault_read = read;
+    seen.fault_program = program_space;
+    seen.stacked_pc = g_m68k.insn.stacked_pc;
+    seen.fault_opcode = g_m68k.insn.opcode;
+    expect_address_error();
+    rt_m68k_address_error(address, read, program_space);
 }
 /* Timed emission is not enabled. */
 void bus_insn_begin(uint32_t pc)
@@ -234,6 +305,8 @@ static struct
     const char *kind;
 } stray[STRAY_LIMIT];
 
+static const Case *current;
+
 static void bus_error(uint32_t address, const char *kind)
 {
     if (bus_errors < STRAY_LIMIT)
@@ -263,6 +336,24 @@ static uint32_t peek32(uint32_t address)
     }
     return value;
 }
+/* A big-endian longword exactly as the case supplied it, whatever the emitted code has
+ * written since. False if any of its bytes is not initial memory. */
+static bool initial_long(uint32_t address, uint32_t *value)
+{
+    unsigned found = 0;
+    *value = 0;
+    for (unsigned i = 0; i < current->count; i++)
+    {
+        const Cell *cell = &initial_cells[current->offset + i];
+        uint32_t byte = (cell->address - address) & 0xFFFFFFu;
+        if (byte < 4u && cell->initialized)
+        {
+            *value |= (uint32_t)cell->value << (24u - 8u * byte);
+            found++;
+        }
+    }
+    return found == 4u;
+}
 uint8_t bus_read8(uint32_t address)
 {
     int cell = lookup_cell(address);
@@ -271,6 +362,9 @@ uint8_t bus_read8(uint32_t address)
         bus_error(address & 0xFFFFFF, "unmapped read");
         return 0;
     }
+    uint32_t vector_byte = (address & 0xFFFFFFu) - ADDRESS_ERROR_VECTOR * 4u;
+    if (vector_byte < 4u)
+        seen.vector3_bytes |= 1u << vector_byte;
     read_counts[cell]++;
     if (!memory[cell].initialized)
         bus_error(address & 0xFFFFFF, "uninitialised read");
@@ -314,8 +408,6 @@ void bus_write32(uint32_t address, uint32_t value)
 }
 
 /* --- Execution -------------------------------------------------------------- */
-static const Case *current;
-
 static void report_exit(void)
 {
     if (current)
@@ -353,6 +445,31 @@ typedef struct
 static const char *const category_names[CATEGORIES] = {"next_pc", "route",  "registers", "stack_pointers",
                                                        "flags",   "memory", "access",    "exception"};
 
+/* address_error.c raises for RTE inside its own translation unit, out of the wrapper's
+ * reach. Its fetch of all of vector 3 after the checked RTE is the observation. */
+static void observe_internal_address_error(void)
+{
+    if (!(seen.routes & ROUTE_RTE) || (seen.routes & ROUTE_ADDRESS_ERROR) || seen.vector3_bytes != 0xFu)
+        return;
+    note(ROUTE_ADDRESS_ERROR);
+    seen.vector = ADDRESS_ERROR_VECTOR;
+    seen.stacked_pc = g_m68k.insn.stacked_pc;
+    seen.fault_opcode = g_m68k.insn.opcode;
+}
+
+/* An odd-target case needs exactly its routes: the address error, preceded by the return
+ * entry point for RTS, RTR and RTE. */
+static bool address_error_route_differs(const Case *test)
+{
+    unsigned transfers = (test->routes & (ROUTE_RTS | ROUTE_RTE)) ? 2 : 1;
+    if (seen.transfers != transfers || seen.routes != test->routes || seen.vector != test->vector ||
+        seen.stacked_pc != test->stacked_pc || seen.fault_opcode != test->opcode)
+        return true;
+    if (!seen.fault_arguments) /* Only an RTE may raise out of the wrapper's sight. */
+        return !(test->routes & ROUTE_RTE);
+    return seen.fault_address != test->fault_address || !seen.fault_read || !seen.fault_program;
+}
+
 static void record(FILE *out, const Case *test, const int *set, uint32_t usp, uint32_t ssp)
 {
     fprintf(out, "{\"index\":%u,\"variant\":%u,\"categories\":[", test->index, test->variant);
@@ -370,9 +487,14 @@ static void record(FILE *out, const Case *test, const int *set, uint32_t usp, ui
         fprintf(out, "\"next_pc\":null,");
     fprintf(out,
             "\"expected_next_pc\":%u,\"vector\":%u,\"expected_vector\":%u,\"stacked_pc\":%u,"
-            "\"inline_pc\":%u,\"expected_stacked_pc\":%u},\"actual\":{",
+            "\"inline_pc\":%u,\"expected_stacked_pc\":%u,",
             (unsigned)test->next_pc, seen.vector, test->vector, (unsigned)seen.stacked_pc, (unsigned)seen.inline_pc,
             (unsigned)test->stacked_pc);
+    fprintf(out,
+            "\"fault_arguments_observed\":%u,\"fault_address\":%u,\"expected_fault_address\":%u,"
+            "\"fault_read\":%u,\"fault_program\":%u,\"fault_opcode\":%u},\"actual\":{",
+            (unsigned)seen.fault_arguments, (unsigned)seen.fault_address, (unsigned)test->fault_address,
+            (unsigned)seen.fault_read, (unsigned)seen.fault_program, (unsigned)seen.fault_opcode);
     for (int n = 0; n < 8; n++)
         fprintf(out, "\"d%d\":%u,", n, (unsigned)g_m68k.d[n]);
     for (int n = 0; n < 8; n++)
@@ -446,13 +568,25 @@ int main(int argc, char **argv)
         memset(&seen, 0, sizeof(seen));
         bus_errors = 0;
         raised[0] = 0;
+        m68k_address_error_reset();
+        /* Poison the metadata: emitted code must set it before raising. */
+        g_m68k.insn.stacked_pc = 0xDEAD0003u;
+        g_m68k.insn.opcode = 0xFFFFu;
         Verdict v = {0};
         v.exception = !run();
         uint32_t usp = g_m68k.flag_S ? g_m68k.usp : g_m68k.a[7];
         uint32_t ssp = g_m68k.flag_S ? g_m68k.a[7] : g_m68k.ssp;
         v.next_pc = !seen.have_next || seen.next_pc != test->next_pc;
-        v.route = seen.transfers != 1 || (seen.routes & ~test->routes) != 0 || seen.vector != test->vector ||
-                  (test->vector && (seen.stacked_pc != test->stacked_pc || seen.inline_pc != test->stacked_pc));
+        if (test->vector == ADDRESS_ERROR_VECTOR)
+        {
+            observe_internal_address_error();
+            v.route = address_error_route_differs(test);
+        }
+        else
+        {
+            v.route = seen.transfers != 1 || (seen.routes & ~test->routes) != 0 || seen.vector != test->vector ||
+                      (test->vector && (seen.stacked_pc != test->stacked_pc || seen.inline_pc != test->stacked_pc));
+        }
         v.registers = memcmp(g_m68k.d, test->after, sizeof(g_m68k.d)) != 0 ||
                       memcmp(g_m68k.a, test->after + 8, sizeof(g_m68k.a)) != 0;
         v.stacks = usp != test->usp_after || ssp != test->ssp_after;

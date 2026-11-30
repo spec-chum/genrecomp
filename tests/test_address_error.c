@@ -558,6 +558,33 @@ static void check_handler_body_fault(void)
     CHECK(caller_after == 1 && g_m68k.a[7] == 0x7000);
 }
 
+static void fn_handler_with_odd_return(void)
+{
+    unsigned n = handler_entries++;
+    CHECK(n < 2);
+    capture(&seen[n]);
+    g_m68k.a[7] += 8u;
+    store(g_m68k.a[7] + 2u, 4, n == 0 ? 0xab001141u : 0x1140u);
+    m68k_rte_checked(0x802u);
+}
+
+static void check_odd_return_from_vector3_handler(void)
+{
+    reset_world();
+    enter_mode(false, 0x08);
+    fault_kind = RD16;
+    fault_addr = 0x2001;
+    fault_pc = 0x1104;
+    fault_opcode = 0x3010;
+    func_table_register(0x800, fn_handler_with_odd_return);
+    func_table_call(0x1000);
+    CHECK(handler_entries == 2 && resume_runs == 1 && after_fault_ran == 0);
+    CHECK(seen[1].a7 == seen[0].a7); // Pop the first frame before stacking the second.
+    CHECK(seen[1].pc == 0x802 && seen[1].opcode == 0x4e73 && seen[1].ssw == 0x4e76);
+    CHECK(seen[1].addr == 0xab001141u && seen[1].sr == seen[0].sr);
+    CHECK(caller_after == 1 && g_m68k.a[7] == 0x7000 && g_m68k_bus_critical == 0);
+}
+
 static void check_irq_inhibit_and_legacy(void)
 {
     /* An IRQ held back by the mask must not fire while the frame is being built, and
@@ -1119,6 +1146,7 @@ int main(int argc, char **argv)
     check_nested_pending_callers();
     check_altered_stacked_sr();
     check_handler_body_fault();
+    check_odd_return_from_vector3_handler();
     check_irq_inhibit_and_legacy();
     check_barrier_positive();
     check_metadata_survives_irq();

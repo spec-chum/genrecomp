@@ -1,6 +1,6 @@
 <#
-Build a patched Capstone 5.0.6 shared library (BTST and $FF branches) from the pinned upstream commit, into a new
-project-local directory. Never touches an installed Capstone or any existing DLL.
+Build a patched Capstone 5.0.6 shared library (BTST, $FF branches and ignored immediate high bytes) from the pinned
+upstream commit, into a new project-local directory. Never touches an installed Capstone or any existing DLL.
 
   pwsh -NoProfile -File build-capstone-btst.ps1 -Source <capstone git checkout> -OutDir <new dir> [-Cmake <cmake.exe>]
 
@@ -24,7 +24,7 @@ param(
     [switch]$ValidateOnly
 )
 $ErrorActionPreference = 'Stop'
-$Patches = @('capstone-5.0.6-btst.patch', 'capstone-5.0.6-branch-ff.patch')
+$Patches = @('capstone-5.0.6-btst.patch', 'capstone-5.0.6-branch-ff.patch', 'capstone-5.0.6-imm-high-byte.patch')
 
 # Full path with every existing component's links/junctions resolved; the tail may not exist yet.
 function Get-RealPath([string]$Path) {

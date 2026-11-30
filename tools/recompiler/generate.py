@@ -349,6 +349,8 @@ class M68KTranslator:
             return self._gen_movep(ops, size)
         if base == 'chk':
             return self._gen_chk(ops, addr, raw_bytes)
+        if base == 'tas':
+            return self._gen_tas(ops, raw_bytes)
 
         # ---- Bit operations ----
         if base == 'btst':
@@ -401,21 +403,22 @@ class M68KTranslator:
             guard = self._return_stack_guard(addr, raw_bytes)
             if self.instrument_call_timing:
                 # 16 cycles total; the 2 stack-pop beats (8) are charged by the bus.
-                return (f'{{ {guard}func_table_rts_timed({self._logical_pc(f"0x{addr:06X}u")}, '
+                return (f'{{ {guard}func_table_rts_timed_checked({self._logical_pc(f"0x{addr:06X}u")}, '
                         f'{self.RTS_CYCLES - 8}u); return; }}')
-            return f'{{ {guard}func_table_rts(); return; }}'
+            return f'{{ {guard}func_table_rts_checked({self._logical_pc(addr + 2)}, 0x4E75u); return; }}'
         if mnemonic == 'rte':
             # One seam for every RTE; m68k_rte() decides by activation (func_table.h). A vector-3
             # handler owner resumes its faulting dispatch frame. Consuming a return anchor returns
             # (or unwinds) to that activation's C caller; a subroutine's expected return does too.
             # Any other RTE pops SR/PC and tails there. Unresolved or unsafe cases are fatal.
-            return self._privilege_guard(addr, '{ m68k_rte(); return; }') + ' /* RTE */'
+            return self._privilege_guard(addr, f'{{ m68k_rte_checked({self._logical_pc(addr + 2)}); return; }}') + ' /* RTE */'
         if mnemonic == 'rtr':
-            if self.checked_access and addr is not None:
+            finish = (f'm68k_set_ccr((uint8_t)_sr); '
+                      f'func_table_rts_checked({self._logical_pc(addr + 2)}, 0x4E77u); return;')
+            if self.checked_access:
                 meta = self._address_error_meta(addr, 0x4E77, 2)
-                return (f'{{ {meta} uint16_t _sr = m68k_read16_postinc(7); '
-                        'm68k_set_ccr((uint8_t)_sr); func_table_rts(); return; }')
-            return '{ uint16_t _sr = bus_read16(g_m68k.a[7]); g_m68k.a[7] += 2; m68k_set_ccr((uint8_t)_sr); func_table_rts(); return; }'
+                return f'{{ {meta} uint16_t _sr = m68k_read16_postinc(7); {finish} }}'
+            return f'{{ uint16_t _sr = bus_read16(g_m68k.a[7]); g_m68k.a[7] += 2; {finish} }}'
 
         # Conditional branches
         for cc_suffix, cc_macro in self.CC_MAP.items():
@@ -1584,6 +1587,25 @@ class M68KTranslator:
         val = self._ea_read(ops[0], size)
         return f'M68K_TST{size}({val});'
 
+    def _gen_tas(self, ops, raw_bytes):
+        """TAS <ea> as a Mega Drive runs it (pinned GPGX, TAS writeback off).
+
+        N/Z come from the original byte, V/C are cleared and X is kept. Dn gets bit 7 set. A
+        memory operand is read once and never written: the console does not complete the write
+        half of the 68000's read-modify-write cycle, so a generic 68000 reference differs here."""
+        if len(ops) != 1 or len(raw_bytes) < 2:
+            return None
+        opcode = int.from_bytes(raw_bytes[:2], 'big')
+        mode, register = (opcode >> 3) & 7, opcode & 7
+        # Data alterable only: no An, PC-relative or immediate ($4AFC is ILLEGAL).
+        if (opcode & 0xFFC0) != 0x4AC0 or mode == 1 or (mode == 7 and register > 1):
+            raise ValueError('invalid TAS encoding')
+        if mode == 0:
+            r = f'g_m68k.d[{register}]'
+            return f'{{ M68K_TST8({r}); {r} |= 0x80u; }}'
+        before, ea_addr, after_read = self._rmw_memory_address(ops[0], 8)
+        return f'{{ {before}uint8_t _tas = bus_read8({ea_addr});{after_read} M68K_TST8(_tas); }}'
+
     def _gen_btst(self, ops, addr, raw_bytes):
         word = int.from_bytes(raw_bytes[:2], 'big')
         if word in (0x083A, 0x083B):
@@ -1735,11 +1757,20 @@ class M68KTranslator:
         local = relative and raw == key and self._is_local_target(key)
         return key, expression, local, None if relative else raw
 
+    @staticmethod
+    def _fetch_error(target, stacked_pc, raw_bytes):
+        """Raise vector 3 on a failed instruction fetch, without reading the target."""
+        opcode = int.from_bytes(raw_bytes[:2], 'big')
+        return f'm68k_insn_meta({stacked_pc}, 0x{opcode:04X}u); m68k_address_error({target}, true, true);'
+
     def _gen_bra(self, ops, addr, raw_bytes):
         control = self._control(raw_bytes, addr)
         if control is None:
             raise ValueError(f'unresolved BRA target: {ops[0]}')
         target, expression, local, _ = control
+        if target & 1:
+            fault = self._fetch_error(expression, self._logical_pc(addr + 2), raw_bytes)
+            return f'{{ {fault} }}'
         if local:
             return f'goto {self.labels.get(target, f"loc_{target:06X}")};'
         return f'{{ func_table_call({expression}); return; }}'
@@ -1753,7 +1784,12 @@ class M68KTranslator:
         ret = self._logical_pc(f"0x{self._ret:06X}")
         opcode = int.from_bytes(raw_bytes[:2], 'big')
         guard = self._call_stack_guard(addr, raw_bytes, self.ADDRESS_ERROR_BSR_RTS_PC_OFFSET)
-        # BSR.B (len 2, disp != 0) and BSR.W (len 4, disp == 0); 0xFF is the 68020 long form.
+        if target & 1:
+            # BSR pushes the return word before fetching; the frame stacks the odd destination.
+            fault = self._fetch_error('_t', '_t', raw_bytes)
+            return (f'{{ uint32_t _t = {expression}; {guard}g_m68k.a[7] -= 4u; '
+                    f'bus_write32(g_m68k.a[7], {ret}); {fault} }}')
+        # An even destination excludes the $FF byte displacement.
         if self.instrument_call_timing and (opcode & 0xFF) != 0xFF and len(raw_bytes) in (2, 4):
             return (f'{guard}func_table_jsr_timed({expression}, {ret}, '
                     f'{self._logical_pc(f"0x{addr:06X}u")}, {self.BSR_CYCLES - 8}u); /* {label} */')
@@ -1761,8 +1797,12 @@ class M68KTranslator:
 
     def _gen_jmp(self, ops, addr, raw_bytes):
         control = self._control(raw_bytes, addr)
+        stacked_pc = self._logical_pc(addr + 2)
         if control is not None:
             target, expression, local, absolute = control
+            if target & 1:
+                fault = self._fetch_error(expression, stacked_pc, raw_bytes)
+                return f'{{ {fault} }}'
             label = self.labels.get(target, f'sub_{target:06X}')
             if label.startswith('loc_') and (self.local_instructions is None or self._is_local_target(target)):
                 if absolute is not None:  # Absolute JMP replaces the logical PC.
@@ -1770,10 +1810,12 @@ class M68KTranslator:
                 if local:
                     return f'goto {label};'  # No 24-bit wrap: bias is unchanged.
             return f'{{ func_table_call({expression}); return; }} /* {label} */'
+        ea_addr = self._ea_addr(ops[0])
+        fault = self._fetch_error('_j', stacked_pc, raw_bytes)
+        guard = f'if (_j & 1u) {{ {fault} }} '
         cases = getattr(self, 'pc_switches', {}).get(addr)
         if cases:
             # Compiled switch: every case is a label in this function
-            ea_addr = self._ea_addr(ops[0])
             # Cases in this region are gotos; the rest become registered
             # entry points reached by tail jump (the region can end at the
             # JMP, leaving the case code in the next one).
@@ -1783,11 +1825,10 @@ class M68KTranslator:
                 if self._is_local_target(t)
                 else f'case 0x{t:06X}: {{ func_table_tail(_j); return; }}'
                 for t in sorted(set(cases)))
-            return (f'{{ uint32_t _j = (uint32_t)({ea_addr}); switch (_j & 0x00FFFFFFu) {{ {body} '
+            return (f'{{ uint32_t _j = (uint32_t)({ea_addr}); {guard}switch (_j & 0x00FFFFFFu) {{ {body} '
                     f'default: {{ func_table_call(_j); return; }} }} }} /* switch via {ops[0]} */')
-        # True indirect JMP through register/EA
-        ea_addr = self._ea_addr(ops[0])
-        return f'{{ func_table_call({ea_addr}); return; }} /* JMP indirect via {ops[0]} */'
+        return (f'{{ uint32_t _j = (uint32_t)({ea_addr}); {guard}func_table_call(_j); return; }} '
+                f'/* JMP indirect via {ops[0]} */')
 
     def _gen_jsr(self, ops, addr, raw_bytes):
         # An odd-A7 fault stacks the return address (instruction + length) for every JSR EA.
@@ -1797,20 +1838,35 @@ class M68KTranslator:
             target, expression, _, _ = control
             label = self.labels.get(target, f'sub_{target:06X}')
             ret = self._logical_pc(f"0x{self._ret:06X}")
+            if target & 1:
+                fault = self._fetch_error(expression, ret, raw_bytes)
+                return f'{{ {fault} }}'
             # Only JSR (xxx).L (opcode $4EB9, 6 bytes) is timed; every other form keeps legacy emission.
             if self.instrument_call_timing and raw_bytes[:2] == bytes.fromhex('4eb9') and len(raw_bytes) == 6:
                 return (f'{guard}func_table_jsr_timed({expression}, {ret}, '
                         f'{self._logical_pc(f"0x{addr:06X}u")}, {self.JSR_ABS_L_CYCLES - 8}u); /* {label} */')
             return f'{guard}func_table_jsr({expression}, {ret}); /* {label} */'
-        # True indirect JSR through register/EA: evaluate the EA before the push
+        # Unlike BSR, the target fetch faults before JSR pushes anything.
         ea_addr = self._ea_addr(ops[0])
-        return f'{{ uint32_t _t = {ea_addr}; {guard}func_table_jsr(_t, {self._logical_pc(f"0x{self._ret:06X}")}); }} /* JSR indirect via {ops[0]} */'
+        ret = self._logical_pc(f"0x{self._ret:06X}")
+        fault = self._fetch_error('_t', ret, raw_bytes)
+        return (f'{{ uint32_t _t = {ea_addr}; if (_t & 1u) {{ {fault} }} '
+                f'{guard}func_table_jsr(_t, {ret}); }} /* JSR indirect via {ops[0]} */')
 
     def _gen_bcc(self, cc_macro, ops, addr, raw_bytes):
         control = self._control(raw_bytes, addr)
         if control is None:
             raise ValueError(f'unresolved conditional branch target: {ops[0]}')
         target, expression, local, _ = control
+        if target & 1:
+            fault = self._fetch_error(expression, self._logical_pc(addr + 2), raw_bytes)
+            action = f'{{ {fault} }}'
+            timing = self._bne_timing(cc_macro, raw_bytes)
+            if timing is None:
+                return f'if ({cc_macro}) {action}'
+            next_pc = self._logical_pc((addr + len(raw_bytes)) & 0xFFFFFFFF)
+            return (f'bus_insn_begin({self._logical_pc(addr)}); if ({cc_macro}) {action} '
+                    f'bus_insn_end({next_pc}, {timing[1]}u);')
         if local:
             action = f'goto {self.labels.get(target, f"loc_{target:06X}")};'
         else:
@@ -1858,6 +1914,10 @@ class M68KTranslator:
         control = self._control(raw_bytes, addr) if len(ops) > 1 else None
         if r and control is not None:
             target, expression, local, _ = control
+            if target & 1:
+                # The speculative fetch occurs before the counter is decremented, even on expiry.
+                fault = self._fetch_error(expression, self._logical_pc(addr + 4), raw_bytes)
+                return f'{{ {fault} }}' if cc_macro == '0' else f'if (!({cc_macro})) {{ {fault} }}'
             decrement = (f'int16_t _cnt = (int16_t)(uint16_t){r}; _cnt--; '
                          f'{r} = ({r} & 0xFFFF0000u) | (uint16_t)_cnt; ')
             if local:

@@ -31,7 +31,7 @@
  * after the faulting access in the interrupted generated function runs.
  *
  * Return: the handler skips the extra 8 bytes (68000 RTE pops only SR+PC) and ends
- * with the single RTE seam `{ m68k_rte(); return; }`:
+ * with the RTE seam (generated code supplies checked fetch metadata):
  *  - in the activation that owns a pending vector-3 frame it validates (supervisor,
  *    A7 == frame base + 8), pops SR+PC, sets the SSP/USP banks and resumes the SAME
  *    dispatch frame at the raw popped PC, which needs a registered entry (its upper
@@ -45,7 +45,8 @@
  *    it returns to that caller with the popped SR; otherwise it pops SR+PC, saves SSP before
  *    SR can select USP, and continues at the PC in the same activation;
  *  - fatal: outside dispatch; in user mode or with an odd stack on a path that pops; an
- *    unregistered or odd continuation; a frame overlapping a frameless anchor; an unwind across
+ *    unregistered even continuation (or an odd continuation on a raw call); a frame overlapping
+ *    a frameless anchor; an unwind across
  *    host/adapter C code or a pending vector-3 frame; and a pending vector-3 frame returned by
  *    any activation but its owner.
  *
@@ -62,7 +63,7 @@
  *
  * Not claimed: the order of the five frame writes relative to hardware (they go
  * through the raw bus in the listed order, which is unverified against real bus
- * order), instruction-fetch/odd-PC faults, byte accesses, or bus errors.
+ * order), instruction-fetch bus timing, adapter-return faults, or bus errors.
  */
 
 #include <stdint.h>
@@ -205,6 +206,7 @@ static inline void m68k_write32_predec(unsigned n, uint32_t v)
 
 /* The RTE seam; generated code: { m68k_rte(); return; } */
 void m68k_rte(void);
+void m68k_rte_checked(uint32_t stacked_pc);
 
 /* Bus critical section: non-zero while a vector-3 frame is built or popped. bus.c defers the
  * VBlank callback while it is set (scanline/VDP/Z80/audio accounting is NOT deferred) and calls it

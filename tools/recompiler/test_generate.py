@@ -1399,7 +1399,7 @@ int main(void) {
     def test_non_terminal_user_rte_with_an_adjacent_successor_continues_inline(self):
         lines = self._rte_function_source(0x302)
         rte = next(i for i, line in enumerate(lines) if line.endswith('/* RTE */'))
-        self.assertIn('func_table_rts()', lines[rte + 1])
+        self.assertIn('func_table_rts_checked(', lines[rte + 1])
         self.assertFalse(any('func_table_tail_checked' in line for line in lines))
 
     def _check_status_execution(self, cases):
@@ -1455,7 +1455,7 @@ bool m68k_sync_exception(uint8_t vector, uint32_t pc, uint32_t next) {
     (void)next; fault_vector = vector; fault_address = pc; longjmp(fault, 1);
 }
 static unsigned rte_seam_calls;
-void m68k_rte(void) { rte_seam_calls++; }  /* stand-in; real seam: tests/test_address_error.c */
+void m68k_rte_checked(uint32_t stacked_pc) { (void)stacked_pc; rte_seam_calls++; }  /* stand-in */
 #define CHECK(c) do { if (!(c)) { fprintf(stderr, "status case=%u line=%d: %s\\n", current, __LINE__, #c); return 1; } } while (0)
 static const struct { char direction; uint32_t address; uint16_t value; } events[] = {
 ''' + ',\n'.join(events) + '''
@@ -2203,12 +2203,12 @@ int main(void) {
                 self.assertIn(f'm68k_insn_meta_phys(0x{0x1000 + offset:06X}u, 0x{int(raw[:4], 16):04X}u);', code)
                 self.assertIn(accessor, code)
                 self.assertEqual(code.count('m68k_insn_meta_phys('), 1)
-                # The checked emission is opt-out and the opt-out uses only raw bus accesses.
+                # Disabling checked data accesses does not disable instruction-fetch faults.
                 raw_code = self._translate_raw(raw, 0x1000, checked=False)
-                self.assertNotIn('m68k_insn_meta', raw_code)
+                self.assertNotIn('m68k_insn_meta_phys', raw_code)
                 self.assertNotIn('m68k_read', raw_code)
                 self.assertNotIn('m68k_write', raw_code)
-                self.assertNotIn('m68k_address_error', raw_code)
+                self.assertNotRegex(raw_code, r'm68k_address_error\([^;]*, false\);')
         # Byte operations never raise address errors and get no metadata.
         for raw in ('1010', '1080', 'd010', '4210'):
             with self.subTest(unwired=raw):
@@ -2229,13 +2229,14 @@ int main(void) {
         code = self._translate_raw('4e73', 0x800)
         self.assertIn('if (!g_m68k.flag_S) { if (m68k_sync_exception(8, func_table_logical_pc(0x00000800u), '
                       'func_table_logical_pc(0x00000802u))) { return; } } '
-                      'else { { m68k_rte(); return; } } /* RTE */', code)
+                      'else { { m68k_rte_checked(func_table_logical_pc(2050)); return; } } /* RTE */', code)
         self.assertIn('m68k_sync_exception(32, func_table_logical_pc(0x00000802u), '
                       'func_table_logical_pc(0x00000802u))', self._translate_raw('4e40', 0x800))
         self.assertIn('m68k_sync_exception(4, func_table_logical_pc(0x00000800u), '
                       'func_table_logical_pc(0x00000802u))', self._translate_raw('4afc', 0x800))
-        self.assertIn('func_table_rts(); return; }', self._translate_raw('4e75', 0x800))
-        self.assertIn('{ func_table_rts(); return; }', self._translate_raw('4e75', 0x800, checked=False))
+        checked_return = 'func_table_rts_checked(func_table_logical_pc(2050), 0x4E75u); return; }'
+        self.assertIn(checked_return, self._translate_raw('4e75', 0x800))
+        self.assertIn('{ ' + checked_return, self._translate_raw('4e75', 0x800, checked=False))
 
     def test_address_error_instruction_forms_execute_through_the_runtime(self):
         compiler = shutil.which('gcc') or shutil.which('clang')
@@ -2917,6 +2918,137 @@ int main(void) {
         run = subprocess.run([str(exe)], capture_output=True, text=True, timeout=15)
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
 
+    # (raw instruction, expected operand address, updated register or -1, its new value) for every
+    # TAS memory EA, from the register values set by the harness in
+    # test_tas_executes_like_a_mega_drive. Registers 0-7 are D0-D7, 8-15 are A0-A7.
+    TAS_MEMORY_CASES = (
+        ('4ad0', 0x00FF8010, -1, 0),                    # (a0)
+        ('4ad8', 0x00FF8010, 8, 0x00FF8011),            # (a0)+
+        ('4ae0', 0x00FF800F, 8, 0x00FF800F),            # -(a0)
+        ('4ad7', 0x00FF9000, -1, 0),                    # (a7)
+        ('4adf', 0x00FF9000, 15, 0x00FF9002),           # (a7)+ keeps SP even
+        ('4ae7', 0x00FF8FFE, 15, 0x00FF8FFE),           # -(a7)
+        ('4ae90010', 0x00FF8110, -1, 0),                # d16(a1)
+        ('4ae9fff0', 0x00FF80F0, -1, 0),                # -d16(a1)
+        ('4af21004', 0x00FF81F4, -1, 0),                # 4(a2,d1.w), index -16
+        ('4af21704', 0x00FF81F4, -1, 0),                # the same: a 68000 ignores bits 10-8
+        ('4af2b8fe', 0x010081FE, -1, 0),                # -2(a2,a3.l)
+        ('4af08000', 0x00FF0020, -1, 0),                # (a0,a0.w)
+        ('4af7f010', 0x00FF2010, -1, 0),                # $10(a7,a7.w)
+        ('4af81234', 0x00001234, -1, 0),                # (xxx).w
+        ('4af88000', 0xFFFF8000, -1, 0),                # (xxx).w, sign extended
+        ('4af900ff1235', 0x00FF1235, -1, 0),            # (xxx).l
+    )
+
+    def test_tas_rejects_illegal_effective_addresses(self):
+        """TAS is data alterable only: An, PC-relative and immediate forms must not translate."""
+        translator = M68KTranslator(None, {})
+        for raw, operands in (
+            ('4ac8', 'a0'), ('4acf', 'a7'), ('4afa0010', '$212(pc)'), ('4afb0010', '$212(pc, d0.w)'),
+            ('4afc0012', '#$12'), ('4afd', '$0'), ('4afe', '$0'), ('4aff', '$0'),
+            ('4a00', 'd0'),     # not a TAS opcode
+        ):
+            with self.subTest(raw=raw):
+                with self.assertRaisesRegex(TranslationError, 'invalid TAS encoding'):
+                    translator.translate_instruction(0x200, 'tas.b', operands, bytes.fromhex(raw), 0x200, 0x206)
+
+    def test_tas_translates_every_legal_effective_address_without_a_write(self):
+        for opcode in range(0x4AC0, 0x4AFA):
+            mode = (opcode >> 3) & 7
+            if mode == 1:
+                continue
+            extension = ('' if mode < 5 else '00001234' if opcode == 0x4AF9 else '1004')
+            with self.subTest(opcode=f'{opcode:04X}'):
+                code = self._translate_raw(f'{opcode:04x}{extension}', 0x200)
+                self.assertEqual(code, self._translate_raw(f'{opcode:04x}{extension}', 0x200, checked=False))
+                self.assertNotIn('bus_write', code)
+                self.assertEqual(code.count('bus_read8('), 0 if mode == 0 else 1)
+
+    def test_tas_executes_like_a_mega_drive(self):
+        """Compiled (C17, -O2, UBSan) TAS: N/Z from the original byte, V/C clear, X kept; Dn gets bit 7,
+        memory is read exactly once (one An update, A7 by two) and never written."""
+        compiler = shutil.which('gcc') or shutil.which('clang')
+        if not compiler:
+            self.skipTest('compiled emitted-C check requires GCC or Clang')
+        bodies, rows = [], []
+        for register in range(8):
+            name = f'tas_d{register}'
+            bodies.append(f'static void {name}(void) {{ {self._translate_raw(f"4ac{register}", 0x200).strip()} }}')
+            rows.append(f'{{ {name}, "d{register}", {register}, 0, -1, 0 }}')
+        for raw, address, updated, value in self.TAS_MEMORY_CASES:
+            name = f'tas_{raw}'
+            bodies.append(f'static void {name}(void) {{ {self._translate_raw(raw, 0x200).strip()} }}')
+            rows.append(f'{{ {name}, "{raw}", -1, 0x{address:08X}u, {updated}, 0x{value:08X}u }}')
+        generator = self.generator({})
+        generator._generate_registration([])
+        (self.root / 'recomp_funcs.h').write_text(generator.sources['recomp_funcs.h'], encoding='utf-8')
+        source = r'''#include "recomp_funcs.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#define CHECK(c) do { if (!(c)) { fprintf(stderr, "case=%s value=%02X ccr=%02X line=%d: %s\n", current, value, ccr, __LINE__, #c); exit(2); } } while (0)
+M68kContext g_m68k;
+static const char *current = "";
+static unsigned value, ccr, reads;
+static uint32_t read_at;
+uint8_t bus_read8(uint32_t a) { reads++; read_at = a; return (uint8_t)value; }
+uint16_t bus_read16(uint32_t a) { (void)a; CHECK(0); return 0; }
+uint32_t bus_read32(uint32_t a) { (void)a; CHECK(0); return 0; }
+void bus_write8(uint32_t a, uint8_t v) { (void)a; (void)v; CHECK(0); }
+void bus_write16(uint32_t a, uint16_t v) { (void)a; (void)v; CHECK(0); }
+void bus_write32(uint32_t a, uint32_t v) { (void)a; (void)v; CHECK(0); }
+''' + '\n'.join(bodies) + '''
+static const struct { void (*fn)(void); const char *name; int data; uint32_t address; int updated; uint32_t after; } cases[] = {
+''' + ',\n'.join(rows) + r'''
+};
+int main(void) {
+    static const uint32_t initial[16] = {
+        0xD0D0D000u, 0x1234FFF0u, 0xD2D2D200u, 0xD3D3D300u, 0xD4D4D400u, 0xD5D5D500u, 0xD6D6D600u, 0xD7D7D700u,
+        0x00FF8010u, 0x00FF8100u, 0x00FF8200u, 0x00010000u, 0xA4A4A4A4u, 0xA5A5A5A5u, 0xA6A6A6A6u, 0x00FF9000u };
+    unsigned runs = 0;
+    for (unsigned i = 0; i < sizeof cases / sizeof cases[0]; i++)
+    for (value = 0; value < 256; value++)
+    for (ccr = 0; ccr < 32; ccr++) {
+        uint32_t expected[16];
+        int data = cases[i].data;
+        current = cases[i].name; reads = 0; read_at = 0;
+        memset(&g_m68k, 0, sizeof g_m68k);
+        memcpy(g_m68k.d, initial, sizeof g_m68k.d); memcpy(g_m68k.a, initial + 8, sizeof g_m68k.a);
+        memcpy(expected, initial, sizeof expected);
+        if (data >= 0) {
+            g_m68k.d[data] = (initial[data] & 0xFFFFFF00u) | value;
+            expected[data] = g_m68k.d[data] | 0x80u;
+        } else if (cases[i].updated >= 0) {
+            expected[cases[i].updated] = cases[i].after;
+        }
+        g_m68k.flag_X = ccr & 16; g_m68k.flag_N = ccr & 8; g_m68k.flag_Z = ccr & 4;
+        g_m68k.flag_V = ccr & 2; g_m68k.flag_C = ccr & 1;
+        g_m68k.flag_S = true; g_m68k.usp = 0x11111111u; g_m68k.ssp = 0x22222222u;
+        cases[i].fn();
+        CHECK(g_m68k.flag_N == (value >= 0x80) && g_m68k.flag_Z == (value == 0));
+        CHECK(!g_m68k.flag_V && !g_m68k.flag_C && g_m68k.flag_X == !!(ccr & 16));
+        CHECK(g_m68k.flag_S && g_m68k.usp == 0x11111111u && g_m68k.ssp == 0x22222222u);
+        CHECK(!memcmp(g_m68k.d, expected, sizeof g_m68k.d) && !memcmp(g_m68k.a, expected + 8, sizeof g_m68k.a));
+        CHECK(reads == (data >= 0 ? 0u : 1u) && read_at == cases[i].address);
+        runs++;
+    }
+    printf("tas ok %u\n", runs);
+    return 0;
+}
+'''
+        c_file = self.root / 'tas.c'
+        exe = self.root / ('tas.exe' if sys.platform == 'win32' else 'tas')
+        c_file.write_text(source, encoding='utf-8')
+        repo = Path(__file__).resolve().parents[2]
+        build = subprocess.run([compiler, '-std=c17', '-O2', '-Wall', '-Wextra', '-fsanitize=undefined',
+                                '-fsanitize-undefined-trap-on-error', '-I', str(repo / 'include'), '-I', str(self.root),
+                                str(c_file), '-o', str(exe)],
+                               capture_output=True, text=True, timeout=60)
+        self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
+        run = subprocess.run([str(exe)], capture_output=True, text=True, timeout=30)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertIn(f'tas ok {len(rows) * 256 * 32}', run.stdout)
+
     # (name, raw opcode) for the UNLK / NBCD / ADDA / SUBA / MOVEP sequencing regressions.
     SEQUENCING_CASES = (
         ('unlk_a6', '4e5e'), ('unlk_a7', '4e5f'),
@@ -3208,7 +3340,7 @@ int main(void) {
              'func_table_logical_pc(0x000202), ' + pc + ', 10u);'),
             ('bsr.w', '$212', bytes.fromhex('61000010'), 'func_table_jsr_timed(func_table_logical_pc(0x00000212u), '
              'func_table_logical_pc(0x000204), ' + pc + ', 10u);'),
-            ('rts', '', bytes.fromhex('4e75'), 'func_table_rts_timed(' + pc + ', 8u); return; }'),
+            ('rts', '', bytes.fromhex('4e75'), 'func_table_rts_timed_checked(' + pc + ', 8u); return; }'),
         )
         for mnemonic, operands, raw, expected in cases:
             with self.subTest(mnemonic=mnemonic):
@@ -3216,7 +3348,7 @@ int main(void) {
                 self.assertIn(expected, timed)
                 self.assertNotIn('bus_insn', timed)   # the helpers own begin/end
                 # An odd-A7 fault is raised before the helper opens its interval.
-                self.assertLess(timed.index('m68k_address_error('), timed.index('_timed('))
+                self.assertLess(timed.index('m68k_address_error('), timed.index('_timed'))
                 legacy = translated(mnemonic, operands, raw)
                 self.assertNotIn('_timed', legacy)
                 self.assertNotIn('bus_insn', legacy)
@@ -3337,7 +3469,7 @@ int main(void) {
                 self.generate(generator)
                 source = (Path(generator.output_dir) / 'recomp_000200_000204.c').read_text()
                 self.assertIn('func_table_tail(func_table_logical_pc(0x00000300u));', source)
-                self.assertIn('func_table_rts();', source)  # Untaken path reaches the adjacent RTS.
+                self.assertIn('func_table_rts_checked(', source)  # Untaken path reaches the adjacent RTS.
 
     def test_internal_gap_and_final_fall_through_fail(self):
         for addresses in ([0x200, 0x206], [0x200]):
@@ -3351,7 +3483,7 @@ int main(void) {
                     self.generate(generator)
 
     def test_static_targets_cannot_escape_registration_checks(self):
-        for target in (0, 0x201, 0x400, 0xFFF200):
+        for target in (0, 0x400, 0xFFF200):
             with self.subTest(target=target):
                 for timed in (False, True):
                     generator = self.generator({0x200: ('jsr', f'${target:x}.l', 6,
@@ -3359,6 +3491,14 @@ int main(void) {
                     generator.translator.instrument_call_timing = timed
                     with self.assertRaisesRegex(GenerationError, rf'\${target:06X} \(from \$000200\)'):
                         self.generate(generator)
+
+    def test_static_odd_target_emits_fault_instead_of_requiring_an_entry(self):
+        run, output = self.run_cli(self.image({0x200: '66ff' '4e75'}), {})  # BNE.B $201; RTS
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        emitted = ''.join(p.read_text() for p in output.glob('*.c'))
+        self.assertIn('if (M68K_CC_NE)', emitted)
+        self.assertIn('m68k_address_error(func_table_logical_pc(0x00000201u), true, true)', emitted)
+        self.assertNotIn('func_table_tail(func_table_logical_pc(0x00000201u))', emitted)
 
     def test_overlapping_instructions_fail_before_emission(self):
         generator = self.generator({0x200: ('bra.w', '$202', 4, bytes.fromhex('60000000')),
@@ -3463,8 +3603,9 @@ int main(void) {
         # The complete instruction in the last four bytes is unaffected.
         run, output = self.run_cli(self.image({0x200: '4e75', 0x3FC: '4ee80010'}, {30: 0x3FC}), {})
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
-        self.assertIn('func_table_tail((g_m68k.a[0] + 0x10))',
-                      ''.join(p.read_text() for p in output.glob('*.c')))
+        emitted = ''.join(p.read_text() for p in output.glob('*.c'))
+        self.assertIn('g_m68k.a[0] + 0x10', emitted)
+        self.assertIn('func_table_tail(_j)', emitted)
 
     def test_heuristic_false_roots_do_not_fail_generation(self):
         rom = self.image({0x200: '41f900000300' '4e75', 0x300: '37c00000',

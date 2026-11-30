@@ -9,9 +9,18 @@ and SR control bits, sparse memory including pushed words and exception frames, 
 per-byte operand access counts. Stack and exception effects come from the production
 src/func_table.c and src/address_error.c.
 
-Address errors, odd instruction targets, privilege violations and trace entry are
-out of scope and counted as skips. Prefetch state, access order and cycles are not
-compared; timed emission and analyzer-discovered jump tables are not exercised.
+Odd instruction targets of Bcc, DBcc, BSR, JMP, JSR, RTS, RTR and RTE are run: a
+program-space read address error for the raw target must be raised (by the emitted code,
+or by the checked return entry points) and the production runtime must build the
+14-byte frame and enter vector 3. The runner's state comes only from the vector's
+initial state; reference final values are used only as expectations and to select the
+cohort. An odd static target has no local-goto variant. Returns run in a frameless
+top-level activation, so the dispatcher's activation/anchor rules are not exercised.
+
+Operand address errors, privilege violations and trace entry are out of scope and
+counted as skips. Not compared: prefetch state, the instruction fetches (including the
+failed odd-target bus beat, which the recompiled code never issues), access order and
+cycles. Timed emission and analyzer-discovered jump tables are not exercised.
 
 One decoder limitation is known: Capstone 5.0.6 returns dc.w for Bcc.B with displacement
 $FF. A conditional branch of that form which the reference did not take is counted and
@@ -45,18 +54,24 @@ FAMILIES = {
 # Families which may also be emitted as a goto inside one function.
 LOCAL_FAMILIES = {'Bcc', 'DBcc', 'JMP'}
 
+# Families whose odd-target address error is run. The others are skipped.
+ODD_TARGET_FAMILIES = {'Bcc', 'DBcc', 'BSR', 'JMP', 'JSR', 'RTS', 'RTR', 'RTE'}
+ADDRESS_ERROR_VECTOR = 3
+
 # Transfer routes, matching control_flow_runner.c.
-TAIL, CALL, LOCAL, FALL, JSR, RTS, RTE, EXCEPTION = (1 << n for n in range(8))
+TAIL, CALL, LOCAL, FALL, JSR, RTS, RTE, EXCEPTION, ADDRESS_ERROR = (1 << n for n in range(9))
 DISPATCH_ROUTES = {'Bcc': TAIL, 'DBcc': TAIL, 'JMP': TAIL, 'BSR': JSR, 'JSR': JSR,
                    'RTS': RTS, 'RTR': RTS, 'RTE': RTE, 'CHK': TAIL, 'TRAP': EXCEPTION}
+# An odd return target is found by the runtime, so the return entry point is on the route.
+RETURN_ROUTES = {'RTS': RTS, 'RTR': RTS, 'RTE': RTE}
 VARIANTS = ('dispatch', 'local')
 
 # Production translation units and the entry points the harness wraps.
 RUNTIME = {
     'func_table.c': ('func_table_logical_pc', 'func_table_tail', 'func_table_call',
-                     'func_table_jsr', 'func_table_rts'),
+                     'func_table_jsr', 'func_table_rts', 'func_table_rts_checked'),
     'address_error.c': ('func_table_logical_pc', 'm68k_sync_exception', 'm68k_rte',
-                        'm68k_address_error'),
+                        'm68k_rte_checked', 'm68k_address_error'),
 }
 
 args = arguments(__doc__, 'control-flow', families=list(FAMILIES), jobs=True)
@@ -99,13 +114,18 @@ def stacked_long(state, offset):
     return int.from_bytes(bytes(ram[(state['ssp'] + offset + n) & 0xFFFFFF] for n in range(4)), 'big')
 
 
+def odd_target_fault(test):
+    """True if the reference faulted on a program-space access (call after skip_reason)."""
+    return any(tx[0] == 're' and tx[2] in (2, 6) for tx in test['transactions'])
+
+
 def skip_reason(family, test):
     """Name of the out-of-scope case the reference took, or None. Raises if unverifiable."""
     initial = test['initial']
     faults = [tx for tx in test['transactions'] if tx[0] in ('re', 'we')]
     if faults:
         # Verify against the reference's own vector-3 frame: SSW at +0, access address at +2.
-        if not entered(test, 3):
+        if not entered(test, ADDRESS_ERROR_VECTOR):
             raise ValueError('address-error transaction without vector 3 entry')
         address = stacked_long(test['final'], 2)
         first = faults[0]
@@ -119,13 +139,14 @@ def skip_reason(family, test):
         if family == 'CHK' and not any(tx[0] == 'r' and tx[2] == 5 and tx[3] == 0x18
                                        for tx in test['transactions']):
             return 'address_error'
-        opcode = initial['prefetch'][0]
-        if family == 'DBcc':
-            register = initial[f'd{opcode & 7}']
-            if not condition(initial['sr'], (opcode >> 8) & 15) and not register & 0xFFFF:
-                # The 68000 prefetches the branch target before it sees the counter expire.
-                return 'odd_target_prefetch_on_dbcc_expiry'
-        return 'odd_instruction_target'
+        if family not in ODD_TARGET_FAMILIES:
+            return 'odd_instruction_target'
+        if len(faults) != 1:
+            raise ValueError('odd target with more than one failed access')
+        # Program read: R set and function code 2 or 6 in the reference status word.
+        if stacked_long(test['final'], 0) >> 16 & 0x13 != 0x12:
+            raise ValueError('odd-target status word is not a program-space read')
+        return None
     if family == 'RTE' and not initial['sr'] & 0x2000:
         if not entered(test, 8):
             raise ValueError('user-mode RTE without privilege violation')
@@ -168,8 +189,11 @@ def known_decoder_limitation(family, test, opcode, decoded):
     return 'untaken_bcc_b_ff_decoded_as_dc_w'
 
 
-def operand_accesses(family, test, size, opcode, address):
-    """Per-byte operand (reads, writes) Counters from the reference bus log."""
+def operand_accesses(family, test, size, opcode, address, odd_target):
+    """Per-byte operand (reads, writes) Counters from the reference bus log.
+
+    For an odd-target case the one failed program read is dropped: it is an instruction
+    fetch, so it is excluded like the others."""
     initial, final = test['initial'], test['final']
     target = (final['pc'] - 4) & 0xFFFFFF
     # Instruction fetches allowed in program space: the instruction stream, the new
@@ -183,7 +207,7 @@ def operand_accesses(family, test, size, opcode, address):
     reads, writes = Counter(), Counter()
     program_operands = 0
     for tx in test['transactions']:
-        if tx[0] == 'n':
+        if tx[0] == 'n' or odd_target and tx[0] == 're' and tx[2] in (2, 6):
             continue
         if tx[0] not in ('r', 'w'):
             raise ValueError(f'unsupported bus transaction kind: {tx[0]}')
@@ -212,6 +236,8 @@ def form_name(family, mnemonic, opcode):
 
 def outcome(family, test, opcode, vector):
     initial, final = test['initial'], test['final']
+    if vector == ADDRESS_ERROR_VECTOR:
+        return 'odd_target'
     if family == 'Bcc':
         return 'taken' if condition(initial['sr'], (opcode >> 8) & 15) else 'not_taken'
     if family == 'DBcc':
@@ -253,7 +279,8 @@ def emit(phys, decoded, variant):
         return None
     relative, unmasked = control
     # A goto keeps the logical-PC bias: invalid for a relative target which wraps 24 bits.
-    if relative and unmasked != target:
+    # An odd target is never an instruction, so there is no label to go to.
+    if relative and unmasked != target or target & 1:
         return None
     label = f'loc_{target:06X}'
     labels = {target: label}
@@ -317,7 +344,10 @@ def build_cases(family):
             continue
         try:
             vector = 0
-            if family == 'TRAP':
+            odd_target = odd_target_fault(test)
+            if odd_target:
+                vector = ADDRESS_ERROR_VECTOR
+            elif family == 'TRAP':
                 vector = 32 + (opcode & 15)
                 if not entered(test, vector):
                     raise ValueError(f'reference did not enter TRAP vector {vector}')
@@ -327,7 +357,7 @@ def build_cases(family):
                     raise ValueError('reference CHK wrote memory without entering vector 6')
             if vector:
                 stacked_long(test['final'], 2)  # the reference frame must be present
-            reads, writes = operand_accesses(family, test, size, opcode, address)
+            reads, writes = operand_accesses(family, test, size, opcode, address, odd_target)
             bodies = {}
             for variant in VARIANTS if family in LOCAL_FAMILIES else VARIANTS[:1]:
                 body = emit(phys, decoded, variant)
@@ -348,7 +378,10 @@ def build_cases(family):
             scenarios.append((built.synthetic[index], Counter(), Counter(), False, True))
         for scenario, scenario_reads, scenario_writes, branched, synthetic in scenarios:
             for variant, body in bodies.items():
-                if variant == 'dispatch':
+                if vector == ADDRESS_ERROR_VECTOR:
+                    # Taken odd targets have no local variant. All bits are required.
+                    routes = ADDRESS_ERROR | RETURN_ROUTES.get(family, 0)
+                elif variant == 'dispatch':
                     routes = EXCEPTION if vector else DISPATCH_ROUTES[family]
                 else:
                     routes = LOCAL if family == 'JMP' or branched else FALL
@@ -387,7 +420,11 @@ def add_case(built, index, test, variant, operation, routes, mask, reads, writes
     ram, after = dict(initial['ram']), dict(final['ram'])
     address = (initial['pc'] - 4) & 0xFFFFFFFF
     next_pc = (final['pc'] - 4) & 0xFFFFFFFF
-    stacked_pc = stacked_long(final, 2) if vector else 0
+    # Expectations only. The vector-3 frame holds the access address at +2 and the PC at
+    # +10; the short exception frame holds the PC at +2.
+    fault_address = stacked_long(final, 2) if vector == ADDRESS_ERROR_VECTOR else 0
+    pc_offset = 10 if vector == ADDRESS_ERROR_VECTOR else 2
+    stacked_pc = stacked_long(final, pc_offset) if vector else 0
     # A CHK trap's undefined flags also appear in the low byte of the SR it stacks.
     masks = {(final['ssp'] + 1) & 0xFFFFFF: 0xE0 | mask} if vector == 6 else {}
     addresses = sorted(set(ram) | set(after) | set(reads) | set(writes))
@@ -400,7 +437,8 @@ def add_case(built, index, test, variant, operation, routes, mask, reads, writes
         '{' + integers(register_values(initial)) + ',' + integers(register_values(final))
         + f',{initial["sr"]},{final["sr"]},{mask},{initial["prefetch"][0]},{index},{number},'
         f'{operation},{offset},{len(addresses)},{initial["usp"]}u,{initial["ssp"]}u,'
-        f'{final["usp"]}u,{final["ssp"]}u,{address}u,{next_pc}u,{vector},{stacked_pc}u,{routes}'
+        f'{final["usp"]}u,{final["ssp"]}u,{address}u,{next_pc}u,{vector},{stacked_pc}u,'
+        f'{fault_address}u,{routes}'
         + '}')
 
 
