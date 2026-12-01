@@ -89,6 +89,7 @@ typedef struct
     uint32_t fault_address; /* Expected raw access address of vector 3. */
     unsigned routes;        /* Allowed ROUTE_* bits. */
     uint32_t inline_pc;     /* Expected inline-continuation PC the emitted code passed. */
+    bool fault_program;     /* Program-space fetch or PC-relative operand read. */
 } Case;
 
 /* What the emitted code did. */
@@ -480,7 +481,7 @@ static bool address_error_route_differs(const Case *test)
         return true;
     if (!seen.fault_arguments) /* Only an RTE may raise out of the wrapper's sight. */
         return !(test->routes & ROUTE_RTE);
-    return seen.fault_address != test->fault_address || !seen.fault_read || !seen.fault_program;
+    return seen.fault_address != test->fault_address || !seen.fault_read || seen.fault_program != test->fault_program;
 }
 
 static void record(FILE *out, const Case *test, const int *set, uint32_t usp, uint32_t ssp)
@@ -505,9 +506,10 @@ static void record(FILE *out, const Case *test, const int *set, uint32_t usp, ui
             (unsigned)test->stacked_pc, (unsigned)test->inline_pc);
     fprintf(out,
             "\"fault_arguments_observed\":%u,\"fault_address\":%u,\"expected_fault_address\":%u,"
-            "\"fault_read\":%u,\"fault_program\":%u,\"fault_opcode\":%u},\"actual\":{",
+            "\"fault_read\":%u,\"fault_program\":%u,\"expected_fault_program\":%u,\"fault_opcode\":%u},\"actual\":{",
             (unsigned)seen.fault_arguments, (unsigned)seen.fault_address, (unsigned)test->fault_address,
-            (unsigned)seen.fault_read, (unsigned)seen.fault_program, (unsigned)seen.fault_opcode);
+            (unsigned)seen.fault_read, (unsigned)seen.fault_program, (unsigned)test->fault_program,
+            (unsigned)seen.fault_opcode);
     for (int n = 0; n < 8; n++)
         fprintf(out, "\"d%d\":%u,", n, (unsigned)g_m68k.d[n]);
     for (int n = 0; n < 8; n++)

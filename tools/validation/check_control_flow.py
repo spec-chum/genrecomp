@@ -17,8 +17,11 @@ initial state; reference final values are used only as expectations and to selec
 cohort. An odd static target has no local-goto variant. Returns run in a frameless
 top-level activation, so the dispatcher's activation/anchor rules are not exercised.
 
-Operand address errors and trace entry are out of scope and counted as skips. A
-user-mode RTE is a skipped privilege violation unless --suite privilege is given.
+CHK.W operand faults also run. The production runtime must enter vector 3 before
+any bound read or CHK comparison, and stack the original SR. The one known SST
+postincrement disagreement is reported separately from passes and failures. Other
+operand address errors and trace entry remain skips. A user-mode RTE is skipped
+unless --suite privilege is given.
 
 --suite privilege (opt-in; the default families are unchanged) validates the user-mode
 privilege violation, vector 8, of every privileged form the generator guards: RTE,
@@ -149,9 +152,8 @@ def stacked_long(state, offset):
     return int.from_bytes(bytes(ram[(state['ssp'] + offset + n) & 0xFFFFFF] for n in range(4)), 'big')
 
 
-def odd_target_fault(test):
-    """True if the reference faulted on a program-space access (call after skip_reason)."""
-    return any(tx[0] == 're' and tx[2] in (2, 6) for tx in test['transactions'])
+def address_faults(test):
+    return [tx for tx in test['transactions'] if tx[0] in ('re', 'we')]
 
 
 def checks_privilege(family):
@@ -181,6 +183,23 @@ def privilege_reference(test, address):
     reads = Counter(range(32, 36))
     writes = Counter((ssp - 6 + n) & 0xFFFFFF for n in range(6))
     return reads, writes
+
+
+def chk_fault_reference(test, opcode, faults):
+    """Validate that the reference took vector 3 directly on a CHK bound read."""
+    initial, final = test['initial'], test['final']
+    pc_relative = (opcode & 0x3F) in (0x3A, 0x3B)
+    fc = (4 if initial['sr'] & 0x2000 else 0) | (2 if pc_relative else 1)
+    ssw = stacked_long(final, 0) >> 16
+    fault = faults[0]
+    if (len(faults) != 1 or fault[0] != 're' or fault[2] != fc
+            or fault[4] != '.w' or ssw & 0x1F != (0x10 | fc)):
+        raise ValueError('reference CHK fault is not a single word read of its bound')
+    # Vector 3 must preserve the flags CHK would otherwise be free to change.
+    if (stacked_long(final, 8) >> 16 != initial['sr']
+            or final['sr'] != (initial['sr'] | 0x2000) & 0x7FFF
+            or final['ssp'] != (initial['ssp'] - 14) & 0xFFFFFFFF):
+        raise ValueError('reference CHK fault does not preserve SR or push a single vector-3 frame')
 
 
 # JSR EAs for which current WinUAE (MC68000 cycle-exact, e99268e4) and SST stack different PCs
@@ -222,7 +241,7 @@ def skip_reason(family, test):
     initial = test['initial']
     if checks_privilege(family) and initial['sr'] & 0x2000:
         return 'supervisor_mode'  # Not this suite. Supervisor RTE is in the default one.
-    faults = [tx for tx in test['transactions'] if tx[0] in ('re', 'we')]
+    faults = address_faults(test)
     if faults:
         # Verify against the reference's own vector-3 frame: SSW at +0, access address at +2.
         if not entered(test, ADDRESS_ERROR_VECTOR):
@@ -231,14 +250,12 @@ def skip_reason(family, test):
         first = faults[0]
         if not address & 1 or (address & 0xFFFFFE) != (first[3] & 0xFFFFFE):
             raise ValueError(f'address-error frame ({address:08X}) does not match an odd access')
+        if family == 'CHK':
+            return None  # Validated as an operand read after decoding the instruction.
         if first[2] not in (2, 6):
             return 'address_error'
         if first[0] != 're':
             raise ValueError('program-space address error on a write')
-        # CHK reads PC-relative operands in program space; its only odd target is the handler.
-        if family == 'CHK' and not any(tx[0] == 'r' and tx[2] == 5 and tx[3] == 0x18
-                                       for tx in test['transactions']):
-            return 'address_error'
         if family not in ODD_TARGET_FAMILIES:
             return 'odd_instruction_target'
         if len(faults) != 1:
@@ -289,11 +306,11 @@ def known_decoder_limitation(family, test, opcode, decoded):
     return 'untaken_bcc_b_ff_decoded_as_dc_w'
 
 
-def operand_accesses(family, test, size, opcode, address, odd_target):
+def operand_accesses(family, test, size, opcode, address, fault):
     """Per-byte operand (reads, writes) Counters from the reference bus log.
 
-    For an odd-target case the one failed program read is dropped: it is an instruction
-    fetch, so it is excluded like the others."""
+    The single failed read is checked separately. Native code raises before issuing
+    it, whether it is an instruction fetch or a CHK operand."""
     initial, final = test['initial'], test['final']
     target = (final['pc'] - 4) & 0xFFFFFF
     # Instruction fetches allowed in program space: the instruction stream, the new
@@ -307,7 +324,7 @@ def operand_accesses(family, test, size, opcode, address, odd_target):
     reads, writes = Counter(), Counter()
     program_operands = 0
     for tx in test['transactions']:
-        if tx[0] == 'n' or odd_target and tx[0] == 're' and tx[2] in (2, 6):
+        if tx[0] == 'n' or tx is fault:
             continue
         if tx[0] not in ('r', 'w'):
             raise ValueError(f'unsupported bus transaction kind: {tx[0]}')
@@ -319,7 +336,7 @@ def operand_accesses(family, test, size, opcode, address, odd_target):
             if not pc_operand or program_operands > 1:
                 raise ValueError(f'unexplained program-space read at {tx[3]:06X}')
         (reads if tx[0] == 'r' else writes).update(transaction_bytes(tx))
-    if pc_operand and program_operands != 1:
+    if pc_operand and program_operands != (0 if fault else 1):
         raise ValueError('PC-relative CHK operand read not identified')
     return reads, writes
 
@@ -340,7 +357,7 @@ def form_name(family, mnemonic, opcode):
 def outcome(family, test, opcode, vector):
     initial, final = test['initial'], test['final']
     if vector == ADDRESS_ERROR_VECTOR:
-        return 'odd_target'
+        return 'operand_address_error' if family == 'CHK' else 'odd_target'
     if family == 'Bcc':
         return 'taken' if condition(initial['sr'], (opcode >> 8) & 15) else 'not_taken'
     if family == 'DBcc':
@@ -452,10 +469,13 @@ def build_cases(family):
             continue
         try:
             vector, known = 0, None
-            odd_target = odd_target_fault(test)
-            if odd_target:
+            faults = address_faults(test)
+            fault = faults[0] if faults else None
+            fault_program = bool(fault and fault[2] in (2, 6))
+            if fault:
                 vector = ADDRESS_ERROR_VECTOR
-                fault = next(tx for tx in test['transactions'] if tx[0] == 're' and tx[2] in (2, 6))
+                if family == 'CHK':
+                    chk_fault_reference(test, opcode, faults)
                 known = winuae_stacked_pc_disagreement(family, test, opcode, fault)
             elif family == 'TRAP':
                 vector = 32 + (opcode & 15)
@@ -474,11 +494,15 @@ def build_cases(family):
             if vector == PRIVILEGE_VECTOR:
                 # Exactly the vector 8 entry: no operand read or write, no extra bus access.
                 reads, writes = privilege_reference(test, address)
-                seen_reads, seen_writes = operand_accesses(family, test, size, opcode, address, False)
+                seen_reads, seen_writes = operand_accesses(family, test, size, opcode, address, None)
                 if (seen_reads, seen_writes) != (reads, writes):
                     raise ValueError('privilege violation reference shows operand or extra accesses')
             else:
-                reads, writes = operand_accesses(family, test, size, opcode, address, odd_target)
+                reads, writes = operand_accesses(family, test, size, opcode, address, fault)
+                if fault and family == 'CHK':
+                    ssp = test['final']['ssp']
+                    if reads != Counter(range(12, 16)) or writes != Counter((ssp + n) & 0xFFFFFF for n in range(14)):
+                        raise ValueError('reference CHK fault shows accesses beyond the vector-3 frame and vector')
             bodies = {}
             for variant in VARIANTS if family in LOCAL_FAMILIES else VARIANTS[:1]:
                 body = emit(phys, decoded, variant)
@@ -491,7 +515,8 @@ def build_cases(family):
             continue
 
         # CHK: X is unaffected and N defined only when it traps; Z, V and C are undefined.
-        mask = (0x18 if vector else 0x10) if family == 'CHK' else 0x1F
+        # A faulting bound read aborts before CHK changes any flags.
+        mask = (0x18 if vector == 6 else 0x10) if family == 'CHK' and not fault else 0x1F
         result = outcome(family, test, opcode, vector)
         scenarios = [(test, reads, writes, result in ('taken', 'looped'), False)]
         if result == 'looped':
@@ -508,7 +533,7 @@ def build_cases(family):
                     routes = LOCAL if family == 'JMP' or branched else FALL
                 operation = built.operations.setdefault(body, len(built.operations))
                 add_case(built, index, scenario, variant, operation, routes, mask,
-                         scenario_reads, scenario_writes, vector, synthetic, size)
+                         scenario_reads, scenario_writes, vector, synthetic, size, fault_program)
                 if not synthetic:
                     built.variants[variant] += 1
         built.selected += 1
@@ -537,7 +562,7 @@ def expiry_test(test, register):
 
 
 def add_case(built, index, test, variant, operation, routes, mask, reads, writes, vector,
-             synthetic, size):
+             synthetic, size, fault_program):
     """Append one runner case and its sparse memory cells."""
     initial, final = test['initial'], test['final']
     ram, after = dict(initial['ram']), dict(final['ram'])
@@ -564,7 +589,7 @@ def add_case(built, index, test, variant, operation, routes, mask, reads, writes
         + f',{initial["sr"]},{final["sr"]},{mask},{initial["prefetch"][0]},{index},{number},'
         f'{operation},{offset},{len(addresses)},{initial["usp"]}u,{initial["ssp"]}u,'
         f'{final["usp"]}u,{final["ssp"]}u,{address}u,{next_pc}u,{vector},{stacked_pc}u,'
-        f'{fault_address}u,{routes},{inline_pc}u'
+        f'{fault_address}u,{routes},{inline_pc}u,{int(fault_program)}'
         + '}')
 
 
@@ -587,6 +612,19 @@ def shape(mnemonic, operands):
     return f'{mnemonic} {text}'.strip()
 
 
+def known_chk_postinc_disagreement(record):
+    """Match only the disputed early An increment, with every other check passing."""
+    opcode = int(record['opcode'], 16)
+    reg = opcode & 7
+    if (record['mnemonic'].split('.')[0] != 'chk' or record['control']['expected_vector'] != ADDRESS_ERROR_VECTOR
+            or (opcode >> 3) & 7 != 3 or reg == 7 or record['categories'] != ['registers']):
+        return False
+    base = f'a{reg}'
+    before = record['initial'][base]
+    return (record['control']['expected_fault_address'] == before
+            and record['differences'] == {base: {'actual': before, 'expected': (before + 2) & 0xFFFFFFFF}})
+
+
 def known_winuae_stacked_pc_disagreement(built, record):
     """Match only a native WinUAE frame which differs from SST in the stacked PC bytes.
 
@@ -604,7 +642,7 @@ def known_winuae_stacked_pc_disagreement(built, record):
             or control['next_pc'] != control['expected_next_pc']
             or control['vector'] != ADDRESS_ERROR_VECTOR or control['expected_vector'] != ADDRESS_ERROR_VECTOR
             or control['fault_arguments_observed'] != 1 or control['fault_read'] != 1
-            or control['fault_program'] != 1
+            or control['fault_program'] != 1 or control['expected_fault_program'] != 1
             or control['fault_address'] != control['expected_fault_address']
             or control['fault_opcode'] != int(record['opcode'], 16)
             or control['stacked_pc'] != winuae or control['expected_stacked_pc'] != sst):
@@ -616,9 +654,9 @@ def known_winuae_stacked_pc_disagreement(built, record):
     return len(record['memory']) == len(wanted) and changed == wanted
 
 
-def describe_failures(built, path):
-    """Add instruction and reference state to the runner's records, and group them."""
-    records, winuae_records, groups = [], [], {}
+def describe_failures(built, path, raw_failures):
+    """Enrich runner diagnostics and separate the known SST postincrement disagreement."""
+    records, disagreements, winuae_records, groups = [], [], [], {}
     for line in path.read_text(encoding='utf-8').splitlines():
         observed = json.loads(line)
         synthetic, number = divmod(observed['variant'], len(VARIANTS))
@@ -642,6 +680,9 @@ def describe_failures(built, path):
             'actual': observed['actual'], 'expected_ram': final['ram'],
             'transactions': test['transactions'],
         }
+        if known_chk_postinc_disagreement(record):
+            disagreements.append(record)
+            continue
         if known_winuae_stacked_pc_disagreement(built, record):
             built.winuae_matched[record['index']] = built.winuae[record['index']]
             winuae_records.append(record | {'sst_stacked_pc': record['control']['expected_stacked_pc'],
@@ -654,7 +695,12 @@ def describe_failures(built, path):
         group = groups.setdefault(key, {'instruction': key[0], 'variant': key[1], 'categories': key[2],
                                         'count': 0, 'example_index': detail['index']})
         group['count'] += 1
+    if len(records) + len(disagreements) + len(winuae_records) != raw_failures:
+        raise RuntimeError('runner failure records do not add up')
     path.write_text(''.join(json.dumps(r) + '\n' for r in records), encoding='utf-8')
+    if disagreements:
+        path.with_name('sst-postinc-disagreements.jsonl').write_text(
+            ''.join(json.dumps(r) + '\n' for r in disagreements), encoding='utf-8')
     if winuae_records:
         path.with_name('winuae-stacked-pc-disagreements.jsonl').write_text(
             ''.join(json.dumps(r) + '\n' for r in winuae_records), encoding='utf-8')
@@ -674,7 +720,7 @@ def describe_failures(built, path):
             'instruction': 'known SST/WinUAE odd-target cohort', 'variant': 'dispatch',
             'categories': ['native matched raw SST stacked PC'], 'count': len(raw_sst), 'example_index': raw_sst[0]}
         failed += len(raw_sst)
-    return failed, synthetic_failed, sorted(groups.values(), key=lambda g: (-g['count'], g['instruction']))
+    return failed, synthetic_failed, len(disagreements), sorted(groups.values(), key=lambda g: (-g['count'], g['instruction']))
 
 
 def compile_step(command, log):
@@ -689,13 +735,15 @@ def run_family(family):
     output.mkdir(parents=True, exist_ok=True)
     result = {'passed': 0, 'failed': 0, 'family': family, 'total': 0, 'selected': 0, 'forms': {},
               'outcomes': {}, 'variants': {}, 'skipped': {}, 'known_limitations': {},
-              'coverage_errors': 0, 'known_winuae_stacked_pc_disagreements': {},
+              'coverage_errors': 0, 'known_sst_postinc_disagreements': 0,
+              'known_winuae_stacked_pc_disagreements': {},
               'synthetic_expiry': {'vectors': 0, 'failed': 0}, 'error_examples': [],
               'family_error': None}
     executable = output / f'cf-vectors{EXE_SUFFIX}'
     # Never leave a previous run's evidence next to this run's summary.
     for name in ('cases.json', 'errors.json', 'limitations.json', 'cf-cases.h', 'compile.log',
-                 'failures.jsonl', 'winuae-stacked-pc-disagreements.jsonl',
+                 'failures.jsonl', 'sst-postinc-disagreements.jsonl',
+                 'winuae-stacked-pc-disagreements.jsonl',
                  'winuae-cohort-raw-sst-pc.jsonl', 'summary.json', executable.name,
                  *(f'{Path(s).stem}.o' for s in RUNTIME)):
         (output / name).unlink(missing_ok=True)
@@ -735,9 +783,13 @@ def run_family(family):
             counts = json.loads(run.stdout)
             if counts['cases_passed'] + counts['cases_failed'] != len(built.cases):
                 raise RuntimeError('runner case accounting does not add up')
-            failed, synthetic_failed, groups = describe_failures(built, records)
+            if bool(run.returncode) != bool(counts['cases_failed']):
+                raise RuntimeError('runner exit status disagrees with its case counts')
+            failed, synthetic_failed, disagreed, groups = describe_failures(built, records, counts['cases_failed'])
             winuae = Counter(known[0] for known in built.winuae_matched.values())
-            result.update(counts, failed=failed, passed=built.selected - failed - len(built.winuae_matched),
+            result.update(counts, failed=failed,
+                          passed=built.selected - failed - disagreed - len(built.winuae_matched),
+                          known_sst_postinc_disagreements=disagreed,
                           known_winuae_stacked_pc_disagreements=dict(sorted(winuae.items())),
                           synthetic_expiry={'vectors': len(built.synthetic),
                                             'failed': synthetic_failed},
@@ -752,12 +804,12 @@ def report(results):
     reasons = sorted({reason for r in results for reason in r['skipped']})
     limitations = sorted({reason for r in results for reason in r['known_limitations']})
     columns = ['Family', 'Total', 'Passed', 'Failed', *(f'Skip: {r}' for r in reasons),
-               'SST/WinUAE stacked-PC disagreements (ran)',
+               'SST/WinUAE stacked-PC disagreements (ran)', 'SST postincrement disagreements (ran)',
                'Known decoder limitation (not run)', 'Coverage errors']
     rows = [[r['family'], r['total'], r['passed'], r['failed'],
              *(r['skipped'].get(reason, 0) for reason in reasons),
              sum(r['known_winuae_stacked_pc_disagreements'].values()),
-             sum(r['known_limitations'].values()), r['coverage_errors']]
+             r['known_sst_postinc_disagreements'], sum(r['known_limitations'].values()), r['coverage_errors']]
             for r in results]
     totals = ['**All**', *(sum(row[n] for row in rows) for n in range(1, len(columns)))]
     lines = ['| ' + ' | '.join(map(str, row)) + ' |'
@@ -790,6 +842,7 @@ def report(results):
         'skipped': {reason: totals[4 + n] for n, reason in enumerate(reasons)},
         'known_limitations': limited,
         'known_winuae_stacked_pc_disagreements': winuae,
+        'known_sst_postinc_disagreements': totals[-3],
         'coverage_errors': totals[-1], 'synthetic_expiry': synthetic,
         'failing_families': [r['family'] for r in results if r['failed']],
         'families_with_known_limitations': [r['family'] for r in results if r['known_limitations']],

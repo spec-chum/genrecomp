@@ -2352,7 +2352,11 @@ int main(void) {
             spec('neg.w (a0)', '4450', 0x2001, 2), spec('not.l (a0)', '4690', 0x2001, 2),
             spec('clr.w (a0)+', '4258', 0x2001, 2, 0x2001), spec('clr.l (a0)+', '4298', 0x2001, 2, 0x2001),
             spec('tst.w (a0)', '4a50', 0x2001, 2),
+            # A zero bound would make D0 trap on vector 6 if the odd read were allowed.
             spec('chk.w (a0),d0', '4190', 0x2001, 2, zero=True),
+            spec('chk.w (a7)+,d0 user', '419f', 0x2000, 2, address=0x3001, user=True, usp=0x3001, zero=True),
+            spec('chk.w -(a7),d0 user', '41a7', 0x2000, 4, address=0x3001, user=True, usp=0x3003,
+                 usp_fault=0x3001, zero=True),
             spec('move sr,(a0)+', '40d8', 0x2001, 2, 0x2001),
             spec('move (a0),sr', '46d0', 0x2001, 2),
             # Aligned checked (An)+: no exception, A0 advances by 2 exactly once. One row per emission

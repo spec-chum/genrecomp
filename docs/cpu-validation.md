@@ -395,24 +395,24 @@ cases), coverage errors or a family which did not run, so check the report to
 distinguish them. The known decoder limitation below is reported separately and
 does not by itself cause a failure exit.
 
-Baseline: genrecomp `5c6e9a7` plus the odd-target PC corrections, on Windows x64 with
-UCRT64 GCC 16.2.0, Python 3.12.10 and
+Baseline: genrecomp `5c6e9a7` plus the odd-target PC corrections and CHK operand
+fault validation, on Windows x64 with UCRT64 GCC 16.2.0, Python 3.12.10 and
 Capstone 5.0.6 with all three patches. The SingleStepTests
 decoder and all ten vector files matched the pinned Git blobs.
 
-| Family | Vectors | Passed | Odd targets run | Failed | Skipped (privilege / operand address error) | SST PC disagreements | Known decoder limitation | Coverage errors |
+| Family | Vectors | Passed | Odd targets run | Failed | Skipped (privilege) | SST PC / postinc disagreements | Known decoder limitation | Coverage errors |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `Bcc` | 2,500 | 2,500 | 670 | 0 | 0 / 0 | 0 | 0 | 0 |
-| `DBcc` | 2,500 | 1,868 | 632 | 0 | 0 / 0 | 632 | 0 | 0 |
-| `BSR` | 2,500 | 2,500 | 1,271 | 0 | 0 / 0 | 0 | 0 | 0 |
-| `JMP` | 2,500 | 2,500 | 1,228 | 0 | 0 / 0 | 0 | 0 | 0 |
-| `JSR` | 2,500 | 1,738 | 1,159 | 0 | 0 / 0 | 762 | 0 | 0 |
-| `RTS` | 2,500 | 2,500 | 1,237 | 0 | 0 / 0 | 0 | 0 | 0 |
-| `RTR` | 2,500 | 2,500 | 1,215 | 0 | 0 / 0 | 0 | 0 | 0 |
-| `RTE` | 2,500 | 1,214 | 614 | 0 | 1,286 / 0 | 0 | 0 | 0 |
-| `CHK` | 2,500 | 1,523 | 0 | 0 | 0 / 977 | 0 | 0 | 0 |
-| `TRAP` | 2,500 | 2,500 | 0 | 0 | 0 / 0 | 0 | 0 | 0 |
-| **Total** | **25,000** | **21,343** | **8,026** | **0** | **1,286 / 977** | **1,394** | **0** | **0** |
+| `Bcc` | 2,500 | 2,500 | 670 | 0 | 0 | 0 / 0 | 0 | 0 |
+| `DBcc` | 2,500 | 1,868 | 632 | 0 | 0 | 632 / 0 | 0 | 0 |
+| `BSR` | 2,500 | 2,500 | 1,271 | 0 | 0 | 0 / 0 | 0 | 0 |
+| `JMP` | 2,500 | 2,500 | 1,228 | 0 | 0 | 0 / 0 | 0 | 0 |
+| `JSR` | 2,500 | 1,738 | 1,159 | 0 | 0 | 762 / 0 | 0 | 0 |
+| `RTS` | 2,500 | 2,500 | 1,237 | 0 | 0 | 0 / 0 | 0 | 0 |
+| `RTR` | 2,500 | 2,500 | 1,215 | 0 | 0 | 0 / 0 | 0 | 0 |
+| `RTE` | 2,500 | 1,214 | 614 | 0 | 1,286 | 0 / 0 | 0 | 0 |
+| `CHK` | 2,500 | 2,334 | 0 | 0 | 0 | 0 / 166 | 0 | 0 |
+| `TRAP` | 2,500 | 2,500 | 0 | 0 | 0 | 0 / 0 | 0 | 0 |
+| **Total** | **25,000** | **22,154** | **8,026** | **0** | **1,286** | **1,394 / 166** | **0** | **0** |
 
 - `DBT` translation recovered all 158 previous `DBcc` coverage errors. All
   611 synthetic `DBcc` counter-expiry cases also passed (`Dn.w` goes from `$0000`
@@ -440,6 +440,16 @@ decoder and all ten vector files matched the pinned Git blobs.
   register effects before the failed fetch. It tests returns from a frameless
   guest entry, not host adapter returns. An odd static target has no local-goto
   variant; an untaken branch with such a target still runs.
+- **CHK operand faults:** all 977 previously skipped vectors now run, across all
+  nine memory EA modes (55 PC-relative program-space reads). 811 match in full.
+  The other 166 are the known word-read postincrement disagreement: SST expects
+  `An + 2`, while genrecomp leaves `An` unchanged. Only that exact difference
+  is classified separately, and only if the fault route, complete 14-byte frame,
+  all other state, and the vector reads and stack writes match. These are not
+  counted as passes or skips; see `CHK/sst-postinc-disagreements.jsonl`. The
+  bound is not fetched and vector 6 is not taken, so all five CCR bits are
+  checked against the pre-fault SR. Local generated-C tests also cover odd
+  user-stack `(A7)+` and `-(A7)` operands, absent from this corpus.
 - Skips are not passes. This suite does not validate the skipped fault paths,
   trace entry, prefetch state, access order, cycles, timed emission, or
   analyzer-discovered jump tables. These are single-instruction tests, not
