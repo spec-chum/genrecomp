@@ -1645,8 +1645,9 @@ int main(void) {
         data = bytearray(0x400)
         struct.pack_into('>II', data, 0, 0xA5FFFE00, 0xAB000200)
         struct.pack_into('>I', data, 30 * 4, 0xCD000220)
-        # JSR (A0), arbitrary immediate, RTS: neither invents a static target.
-        data[0x200:0x20A] = bytes.fromhex('4e90203cab0002604e75')
+        # JSR (A0) and an arbitrary immediate don't invent static targets. LEA
+        # references both the untagged table and the tagged negative control.
+        data[0x200:0x216] = bytes.fromhex('4e90 203cab000260 41f900000280 43f9000002c0 4e75')
         for address in (0x220, 0x230, 0x240, 0x242, 0x244, 0x250, 0x252, 0x254,
                         0x260, 0x270, 0x272, 0x274):
             data[address:address + 2] = bytes.fromhex('4e75')
@@ -1666,7 +1667,8 @@ int main(void) {
         self.assertEqual(analyzer.labels[0x230], 'seeded')
         self.assertTrue({0x200, 0x220, 0x230, 0x240, 0x242, 0x244, 0x250, 0x252, 0x254}
                         <= analyzer.instructions.keys())
-        self.assertTrue({0x260, 0x270, 0x272, 0x274}.isdisjoint(analyzer.instructions))
+        self.assertTrue({0x260, 0x270, 0x272, 0x274, 0x280}.isdisjoint(analyzer.instructions))
+        self.assertEqual(analyzer.jump_tables, {0x280: [0x240, 0x242, 0x244]})
         self.assertFalse(any(0x200 in sources for sources in analyzer.xrefs_to.values()))
         self.assertTrue(all(address <= 0xFFFFFF for address in analyzer.labels))
         self.assertEqual(analyzer._parse_absolute_addr('$8000.w, a0'), 0xFF8000)

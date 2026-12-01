@@ -1,7 +1,9 @@
-"""Self-check for analyze.py on a synthetic ROM (no game data needed).
+"""Self-check for analyze.py on synthetic ROMs, with optional Titan ROM regressions.
 
-    python tools/recompiler/test_analyze.py
+    python tools/recompiler/test_analyze.py [--overdrive ROM] [--overdrive2 ROM]
 """
+import argparse
+import hashlib
 import os
 import struct
 import sys
@@ -456,13 +458,13 @@ def test_authoritative_roots_must_decode():
 def test_heuristic_false_roots_are_dropped_quietly():
     # LEA $300.L names bad bytes; a three-entry address table names $300, a MOVEM cut by the end of
     # the ROM and an indexed encoding that is not a 68000 instruction. All are guesses.
-    code = {0x200: '41f900000300' '4e75', 0x300: '37c00000', 0x304: 'e8f00000',
+    code = {0x200: '41f900000300' '43f900000340' '4e75', 0x300: '37c00000', 0x304: 'e8f00000',
             0x340: '00000300' '000003fe' '00000304', 0x3FE: '48e7'}
     a, error = analyse_image(code)
     assert error is None, error
     assert {0x300, 0x304} <= {t for entries in a.jump_tables.values() for t in entries}, a.jump_tables
     assert {0x300, 0x304, 0x3FE} <= a.visited, 'the guesses must actually have been tried'
-    assert set(a.functions) == {0x200} and set(a.instructions) == {0x200, 0x206}, (a.functions, a.instructions)
+    assert set(a.functions) == {0x200} and set(a.instructions) == {0x200, 0x206, 0x20C}, (a.functions, a.instructions)
     # The same address fails as soon as something authoritative names it.
     for arguments in (dict(seeds={'0x3fe': 'named'}), dict(vectors={30: 0x300})):
         _, error = analyse_image(code, **arguments)
@@ -470,7 +472,82 @@ def test_heuristic_false_roots_are_dropped_quietly():
     print('test_analyze heuristic false roots: ok')
 
 
+def test_referenced_longword_tables():
+    # Exercise absolute and PC-relative base loads and a direct indexed load, followed by JMP (A0).
+    # The three entries end exactly at EOF and include a shared case.
+    cases = {0x340: '7001 4e75', 0x344: '7002 4e75', 0x3F4: '00000340 00000344 00000340'}
+    for dispatch in ('41f9000003f4 20700000 4ed0',  # LEA abs.L,A0; MOVEA.L (A0,D0.W),A0
+                     '41fa0072 20700000 4ed0',      # LEA d(PC),A0; MOVEA.L (A0,D0.W),A0
+                     '207b0072 4ed0',               # MOVEA.L d(PC,D0.W),A0
+                     '207c000003f4 20700000 4ed0'):  # MOVEA.L #table,A0
+        a, error = analyse_image(cases | {0x380: dispatch}, reset=0x380)
+        assert error is None, error
+        assert a.jump_tables == {0x3F4: [0x340, 0x344, 0x340]}, (dispatch, a.jump_tables)
+        assert set(a.functions) == {0x340, 0x344, 0x380}, (dispatch, a.functions)
+        assert all(addr < 0x3F4 for addr in a.instructions), a.instructions
+
+    # Opaque consumers can still declare tables, even with no reference in decoded code.
+    a, error = analyse_image(cases | {0x200: '4e75'}, tables=[{'table': '3f4', 'count': 3, 'size': 4}])
+    assert error is None and set(a.functions) == {0x200, 0x340, 0x344}, (error, a.functions)
+    assert not a.jump_tables, a.jump_tables
+    print('test_analyze referenced and explicit longword tables: ok')
+
+
+def test_jump_tables_respect_known_code():
+    # $306 looks like a three-pointer run, beginning in the operand of JMP $340.L.
+    code = {0x2F0: '207b0014 4ef900000304',
+            0x304: '4ef900000340 00000344 00000348',
+            0x340: '4e75', 0x344: '4e75', 0x348: '4e75'}
+    a, error = analyse_image(code, reset=0x2F0)
+    assert error is None and not a.jump_tables, (error, a.jump_tables)
+    assert {0x304, 0x340} <= a.instructions.keys() and 0x344 not in a.instructions, a.instructions
+
+    # A genuine table base does not make pointers into decoded operands safe.
+    code = {0x200: '207b007e 4ef900000300', 0x280: '00000302 00000344 00000348',
+            0x300: '203c00000340 4e75', 0x344: '4e75', 0x348: '4e75'}
+    a, error = analyse_image(code)
+    assert error is None and not a.jump_tables, (error, a.jump_tables)
+    assert 0x300 in a.instructions and 0x302 not in a.instructions, a.instructions
+    print('test_analyze tables respect known code: ok')
+
+
+def test_unreferenced_pointer_runs():
+    # Recreate the two failure shapes without shipping ROM data: a run points
+    # into an undiscovered JSR operand and another into a TST operand.
+    code = {0x200: '4e75', 0x23E: '4eb90000030a 4e75', 0x2A0: '4e75', 0x30A: '4e75',
+            0x300: '00000240 00000242 000002a0', 0x320: '000002a0 000003e6 0000030a',
+            0x3E2: '4a3900ff0416 67f8 4e75'}
+    a, error = analyse_image(code)
+    assert error is None, error
+    assert not a.jump_tables and set(a.instructions) == {0x200}, (a.jump_tables, a.instructions)
+    print('test_analyze unreferenced pointer runs: ok')
+
+
+def check_titan_rom(path, overdrive2):
+    rom = analyze.GenesisROM(path)
+    expected = ('f722fc342bbd7008a743b9970e9ccaa7f2891c4b841126cb98d5dad93da45611' if overdrive2 else
+                '8c093b911a154d0fc8767724ca2bca16ed4c3383c2115b3fe366c471b6015f70')
+    assert hashlib.sha256(rom.data).hexdigest() == expected, f'{path}: not the regression ROM revision'
+    a = analyze.M68KAnalyzer(rom)
+    if not overdrive2:
+        # This exact ROM stores ASCII art in its TRAP vectors.
+        a.load_config({'omit_vectors': [{'vector': n, 'target': f'{rom.vector_raw[n]:08x}'}
+                                        for n in range(32, 48) if rom.VECTOR_NAMES[n] in rom.vectors]})
+    a.analyze()
+    bad = {0x3E6} if overdrive2 else {0x240, 0x242}
+    assert bad.isdisjoint(t for entries in a.jump_tables.values() for t in entries), a.jump_tables
+    assert bad.isdisjoint(a.instructions), (path, bad & a.instructions.keys())
+    if overdrive2:
+        # The false root is gone without losing the actual polling loop.
+        assert a.instructions[0x3E2][:3] == ('tst.b', '$ff0416.l', 6)
+    print(f'test_analyze Titan ROM regression: {path}: ok')
+
+
 if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--overdrive', metavar='ROM', help='uncompressed PAL hardware V1.1 ROM')
+    parser.add_argument('--overdrive2', metavar='ROM', help='uncompressed PAL/50 Hz ROM')
+    args = parser.parse_args()
     main()
     test_omit_vectors()
     test_sbcd_memory_decode()
@@ -481,3 +558,10 @@ if __name__ == '__main__':
     test_truncated_instructions_are_rejected()
     test_authoritative_roots_must_decode()
     test_heuristic_false_roots_are_dropped_quietly()
+    test_referenced_longword_tables()
+    test_jump_tables_respect_known_code()
+    test_unreferenced_pointer_runs()
+    if args.overdrive:
+        check_titan_rom(args.overdrive, overdrive2=False)
+    if args.overdrive2:
+        check_titan_rom(args.overdrive2, overdrive2=True)

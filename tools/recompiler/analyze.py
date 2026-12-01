@@ -331,6 +331,7 @@ class M68KAnalyzer:
         self.xrefs_to = defaultdict(set)
         self.labels = {}
         self.jump_tables = {}           # addr -> list of target addrs
+        self._jump_table_words = set()  # storage of accepted tables, not code roots
         self.pc_switches = {}           # JMP addr -> case targets (see _pc_switch)
         # ROM source spans of declared RAM code ((lo, hi, label) tuples, hi exclusive). Ordinary
         # discovery never decodes into them; see tools/recompiler/ramcode.py.
@@ -557,6 +558,8 @@ class M68KAnalyzer:
             return False
         if t in self.instructions:
             return True
+        if t in self._jump_table_words:
+            return False
         if not hasattr(self, '_cov_cache') or self._cov_n != len(self.instructions):
             self._cov_cache, self._cov_n = self._covered(), len(self.instructions)
         return t not in self._cov_cache and self._in_code_range(t)
@@ -578,39 +581,59 @@ class M68KAnalyzer:
                             all_func_entries.add(target)
             work = new_work
 
+    def _jump_table_bases(self):
+        """Find table bases referenced by code discovered before the heuristic scans."""
+        for mnemonic, operands, _, _ in self.instructions.values():
+            base = mnemonic.split('.')[0]
+            if base in ('lea', 'pea') or mnemonic in ('move.l', 'movea.l'):
+                target = self._parse_absolute_addr(operands)
+                if target is not None:
+                    yield target
+                elif mnemonic in ('move.l', 'movea.l'):
+                    # Capstone prints the resolved base before the PC and index register.
+                    match = re.match(r'\$([0-9a-f]+)\(pc,', operands, re.I)
+                    if match:
+                        yield int(match.group(1), 16) & 0xFFFFFF
+                    elif mnemonic == 'movea.l':
+                        match = re.match(r'#\$([0-9a-f]+),', operands, re.I)
+                        if match:
+                            yield int(match.group(1), 16) & 0xFFFFFF
+
     def _scan_jump_tables(self):
-        """Scan ROM for potential jump/address tables."""
-        targets = set()
+        """Look for consecutive longword code pointers at referenced ROM addresses.
+
+        A run of ROM-sized numbers alone is not evidence of code: graphics and
+        other data produce thousands of these runs in large ROMs. Require a
+        reference to the base, and do not read through known code or RAM-code data.
+        """
         rom = self.rom
-
-        # Look for sequences of 3+ longword addresses pointing into ROM code area
-        # (code area appears to be $0E8000+ based on entry point)
-        i = 0x200
-        while i < rom.size - 12:
+        code = self._covered() | self.instructions.keys()
+        candidates = {}
+        for base in sorted(set(self._jump_table_bases())):
+            if not 0x200 <= base <= rom.size - 12 or base & 1:
+                continue
             addrs = []
-            j = i
-            while j < rom.size - 3:
-                val = struct.unpack('>I', rom.data[j:j+4])[0]
-                # Guess only untagged ROM pointers; random data/VDP commands
-                # can have plausible low 24 bits. Explicit tables may alias.
-                if 0x200 <= val < rom.size and (val & 1) == 0:
-                    addrs.append(val)
-                    j += 4
-                else:
+            end = base
+            while end + 4 <= rom.size:
+                if any(a in code for a in range(end, end + 4)) or self._hits_excluded(end, 4):
                     break
-            if len(addrs) >= 3:
-                # Heuristic: tables within code area are more likely to be real
-                code_range = sum(1 for a in addrs if self._in_code_range(a))
-                if code_range >= len(addrs) * 0.5 and i not in self.instructions:
-                    self.jump_tables[i] = addrs
-                    for a in addrs:
-                        targets.add(a)
-                        if a not in self.labels:
-                            self.labels[a] = f"jt_{a:06X}"
-                i = j
-            else:
-                i += 2
+                val, = struct.unpack_from('>I', rom.data, end)
+                # Only untagged, plausible targets. Explicit tables may alias.
+                if not self._in_code_range(val) or not self._plausible(val):
+                    break
+                addrs.append(val)
+                end += 4
+            if len(addrs) >= 3 and not any(base <= a < end for a in addrs):
+                candidates[base] = addrs
 
+        # Table storage isn't an address-load/prologue root. A pointer into
+        # another candidate table is not reliable evidence of code either.
+        self.jump_tables.update(candidates)
+        for base, addrs in candidates.items():
+            self._jump_table_words.update(range(base, base + 4 * len(addrs), 2))
+        targets = {a for addrs in candidates.values() for a in addrs if a not in self._jump_table_words}
+        for a in targets:
+            self.labels.setdefault(a, f"jt_{a:06X}")
         print(f"Found {len(self.jump_tables)} jump tables with {len(targets)} unique targets")
         return targets
 

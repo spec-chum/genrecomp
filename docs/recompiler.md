@@ -69,8 +69,8 @@ skip the spans. Without a `ram_code` key the output is byte-for-byte unchanged. 
    and compiled `switch` tables (below).
 2. **Heuristic scans**, each followed by more descent: longword address
    tables, address loads (`lea`, `pea`, `move.l #`, absolute or PC-relative),
-   and function prologues (`link`, `movem.l ...,-(sp)`). They only look at
-   bytes descent didn't decode, inside `code_ranges`.
+   and function prologues (`link`, `movem.l ...,-(sp)`). New instruction
+   guesses are limited to `code_ranges`.
 3. **Overlap resolution.** Two decoded instructions that overlap can't both be
    code. Each instruction gets the rank of the best source that reaches it
    through control flow (0 for vectors and seeds, then one per scan), and the
@@ -78,6 +78,18 @@ skip the spans. Without a `ram_code` key the output is byte-for-byte unchanged. 
    "address" found in a table landed inside a `muls.w #6,d0`, turned the
    multiply into garbage, and a loop count overran a stack buffer (General
    Chaos, `$001870`).
+
+The longword table scan starts at bases referenced by already decoded code, such as `lea table,a0`
+followed by an indexed load, or a PC-relative indexed `movea.l`. A run of three or more even, untagged
+ROM pointers in `code_ranges` is a candidate. The run stops at known code, a declared RAM-code source
+span, or an implausible target. Accepted table storage is not itself a heuristic code root. A reference
+is evidence for where to look, not proof the table is used for control flow. Unreferenced runs are ignored:
+data in both Titan *Overdrive* demos produced such runs with pointers into instruction operands. Use
+`offset_tables` for tables whose base is computed or otherwise not visible to this scan. PC-relative word
+switches recognized during recursive descent are unchanged.
+
+To rerun the analyzer regressions on the exact PAL demo ROM revisions, pass `--overdrive ROM` and/or
+`--overdrive2 ROM` to `python tools/recompiler/test_analyze.py`. The default tests use synthetic ROMs.
 
 The reset vector, every retained vector, every seed and every `offset_tables` target is an
 **authoritative root**. After step 1 each must have a complete decodable instruction, otherwise
