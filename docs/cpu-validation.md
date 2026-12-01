@@ -6,6 +6,16 @@ works. The external control-flow runner checks the next PC and `CHK`/`TRAP`
 exception entry; prefetch state, trace entry and cycle timing remain out of scope.
 Trace-bit storage is tested separately; trace-exception delivery is not implemented.
 
+## Reference policy
+
+- Follow WinUAE for generic 68000 instruction semantics and exception behaviour.
+- Report conflicting SingleStepTests results separately. Do not count them as
+  passes or change the implementation just to match the vectors.
+- Follow Mega Drive hardware for platform-specific behaviour, such as memory
+  `TAS` write suppression. Use Genesis Plus GX and BlastEm as references, not
+  substitutes for hardware evidence.
+- Do not use WinUAE as an oracle for Mega Drive bus timing.
+
 ## Native and generator regressions
 
 With the normal CMake prerequisites installed, from the repository root:
@@ -385,24 +395,24 @@ cases), coverage errors or a family which did not run, so check the report to
 distinguish them. The known decoder limitation below is reported separately and
 does not by itself cause a failure exit.
 
-Baseline: genrecomp `2422b04` plus the immediate high-byte patch, Mega Drive
-`TAS` and odd-target fault changes, on Windows x64 with UCRT64 GCC 16.2.0,
-Python 3.12.10 and Capstone 5.0.6 with all three patches. The SingleStepTests
+Baseline: genrecomp `5c6e9a7` plus the odd-target PC corrections, on Windows x64 with
+UCRT64 GCC 16.2.0, Python 3.12.10 and
+Capstone 5.0.6 with all three patches. The SingleStepTests
 decoder and all ten vector files matched the pinned Git blobs.
 
-| Family | Vectors | Passed | Of which odd targets | Failed | Skipped (privilege / operand address error) | Known decoder limitation | Coverage errors |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `Bcc` | 2,500 | 2,500 | 670 | 0 | 0 / 0 | 0 | 0 |
-| `DBcc` | 2,500 | 2,500 | 632 | 0 | 0 / 0 | 0 | 0 |
-| `BSR` | 2,500 | 2,500 | 1,271 | 0 | 0 / 0 | 0 | 0 |
-| `JMP` | 2,500 | 2,500 | 1,228 | 0 | 0 / 0 | 0 | 0 |
-| `JSR` | 2,500 | 2,500 | 1,159 | 0 | 0 / 0 | 0 | 0 |
-| `RTS` | 2,500 | 2,500 | 1,237 | 0 | 0 / 0 | 0 | 0 |
-| `RTR` | 2,500 | 2,500 | 1,215 | 0 | 0 / 0 | 0 | 0 |
-| `RTE` | 2,500 | 1,214 | 614 | 0 | 1,286 / 0 | 0 | 0 |
-| `CHK` | 2,500 | 1,523 | 0 | 0 | 0 / 977 | 0 | 0 |
-| `TRAP` | 2,500 | 2,500 | 0 | 0 | 0 / 0 | 0 | 0 |
-| **Total** | **25,000** | **22,737** | **8,026** | **0** | **1,286 / 977** | **0** | **0** |
+| Family | Vectors | Passed | Odd targets run | Failed | Skipped (privilege / operand address error) | SST PC disagreements | Known decoder limitation | Coverage errors |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `Bcc` | 2,500 | 2,500 | 670 | 0 | 0 / 0 | 0 | 0 | 0 |
+| `DBcc` | 2,500 | 1,868 | 632 | 0 | 0 / 0 | 632 | 0 | 0 |
+| `BSR` | 2,500 | 2,500 | 1,271 | 0 | 0 / 0 | 0 | 0 | 0 |
+| `JMP` | 2,500 | 2,500 | 1,228 | 0 | 0 / 0 | 0 | 0 | 0 |
+| `JSR` | 2,500 | 1,738 | 1,159 | 0 | 0 / 0 | 762 | 0 | 0 |
+| `RTS` | 2,500 | 2,500 | 1,237 | 0 | 0 / 0 | 0 | 0 | 0 |
+| `RTR` | 2,500 | 2,500 | 1,215 | 0 | 0 / 0 | 0 | 0 | 0 |
+| `RTE` | 2,500 | 1,214 | 614 | 0 | 1,286 / 0 | 0 | 0 | 0 |
+| `CHK` | 2,500 | 1,523 | 0 | 0 | 0 / 977 | 0 | 0 | 0 |
+| `TRAP` | 2,500 | 2,500 | 0 | 0 | 0 / 0 | 0 | 0 | 0 |
+| **Total** | **25,000** | **21,343** | **8,026** | **0** | **1,286 / 977** | **1,394** | **0** | **0** |
 
 - `DBT` translation recovered all 158 previous `DBcc` coverage errors. All
   611 synthetic `DBcc` counter-expiry cases also passed (`Dn.w` goes from `$0000`
@@ -434,6 +444,66 @@ decoder and all ten vector files matched the pinned Git blobs.
   trace entry, prefetch state, access order, cycles, timed emission, or
   analyzer-discovered jump tables. These are single-instruction tests, not
   multi-instruction call/return or gameplay tests.
+
+### Odd-target stacked PC audit
+
+Scope: a failed instruction fetch at an odd branch, jump, call or return target.
+This is not the odd A7 push/pop path, an odd operand, or an odd exception vector.
+`P` is the opcode address; `T` is the odd target, stored separately as the access
+address. The table compares the pinned SingleStepTests frames, the older
+cputest snapshot `025b999`, and the native reference, WinUAE master at
+[`e99268e4`](https://github.com/tonioni/WinUAE/tree/e99268e4fa8dc09004e22efdf16f141c04fd84fe).
+WinUAE results here come from reading the MC68000 cycle-exact generated
+[`_14_ff` handlers](https://github.com/tonioni/WinUAE/blob/e99268e4fa8dc09004e22efdf16f141c04fd84fe/cpuemu_13.cpp)
+and following the
+[exception helpers](https://github.com/tonioni/WinUAE/blob/e99268e4fa8dc09004e22efdf16f141c04fd84fe/newcpu.cpp#L7861-L7925)
+through to the frame, not from running WinUAE or a console.
+
+| Faulting transfer | SST stacked PC | Older WinUAE cputest | WinUAE MC68000 cycle-exact / native | SST vectors that differ from current WinUAE |
+| --- | --- | --- | --- | ---: |
+| Taken `BRA` / `Bcc`, byte or word | P+2 | P | P+2 | 0 |
+| `DBcc`, condition false, odd speculative target | P+4 | T | T+2 | 632 |
+| `BSR`, byte or word | T | T | T | 0 |
+| `JMP`, all seven control EAs | P+2 | P | P+2 | 0 |
+| `JSR (An)`, absolute short/long | P+2/4/6 respectively | P | P+2/4/6 respectively | 0 |
+| `JSR d16(An)`, `d8(An,Xn)`, `d16(PC)`, `d8(PC,Xn)` | P+4 | P | P+2 | 762 |
+| `RTS`, `RTR`, supervisor `RTE` with an odd popped PC | P+2 | P | P+2 | 0 |
+
+For current WinUAE, `exception3_read_prefetch` advances the MC68000 PC by two;
+`exception3_read_prefetch_only` does not. `DBcc` has already loaded T before the
+former helper, whereas `BSR` backs up by two so the helper stacks T. `JSR`
+faults before pushing a return address in all seven modes; `BSR` has already
+pushed it. The four differing `JSR` modes account for 329, 344, 41 and 48
+vectors respectively. Both references fault `DBcc` before decrement in the
+observed cases. WinUAE also reaches the fault with a zero counter when the
+condition is false; that specific odd-target case is absent from the SST cohort.
+
+[Motorola's M68000 User's Manual](https://datasheets.chipdb.org/Motorola/68000/MC68000UM.9.pdf),
+§6.2.5 (printed p. 6-11), calls the PC stacked for bus and address errors
+**unpredictable**. §6.3.10 (p. 6-19) specifies the odd-access exception and its
+frame, but does not promise a restart PC. The 2–10 byte discussion in the bus
+error section is not a per-instruction rule for odd instruction fetches. An
+architectural non-guarantee does not establish that different MC68000 masks
+actually differ; there is no physical Mega Drive capture for these paths here.
+
+The runtime uses the stacked PC as frame data, not to select the exception
+handler or identify the frame's owner. After the handler skips eight bytes,
+`RTE` reads the SR and PC from the frame as it then exists. A handler that
+supplies its own even, registered continuation is unaffected by changing the
+initial saved PC. `DBcc` saves an **odd** PC, so a checked `RTE` that leaves
+it alone raises a fresh vector 3. The four `JSR` forms save the address of the
+extension word, not normally a registered entry, so an unedited `RTE` there
+fails closed. This is not automatic
+fault retry: neither `RTE` nor changing the frame PC rolls back a push, pop or
+other effect. The MC68010's suspended-instruction continuation is a different
+mechanism; genrecomp's separate vector-8 inline retry is unchanged.
+
+The runner reports the 1,394 SST stacked-PC disagreements separately from
+passes and failures. It requires the WinUAE PC for those cases and compares all
+other state and accesses against SST. `test_generate.py` also executes emitted
+instructions and checks both edited and unedited returns, the full frame,
+logical aliases, 32-bit wrap, and a zero-count `DBcc` fault. Only the two
+stacked-PC rules changed; the dispatch and return policy did not.
 
 ### Privilege violation (vector 8)
 

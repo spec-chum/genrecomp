@@ -38,6 +38,14 @@ Not compared: prefetch state, the instruction fetches (including the
 failed odd-target bus beat, which the recompiled code never issues), access order and
 cycles. Timed emission and analyzer-discovered jump tables are not exercised.
 
+Known SST/WinUAE odd-target stacked-PC disagreements (DBcc, and JSR with d16(An), d8(An,Xn),
+d16(PC) or d8(PC,Xn); see docs/cpu-validation.md) are classified only when the reference shows
+the audited SST frame (P+4 and the displacement target for DBcc) and the failing vector differs
+from SST in exactly the route's stacked PC and those frame bytes, the native PC being WinUAE's
+(DBcc target+2, JSR P+2). Anything else stays a failure. A cohort vector which stacks the raw
+SST PC is also a failure. Matches are written to winuae-stacked-pc-disagreements.jsonl, are
+counted apart from passes and do not affect the exit status.
+
 One decoder limitation is known: Capstone 5.0.6 returns dc.w for Bcc.B with displacement
 $FF. A conditional branch of that form which the reference did not take is counted and
 listed as a known limitation. It is not run, is not a pass and does not affect the exit
@@ -173,6 +181,40 @@ def privilege_reference(test, address):
     reads = Counter(range(32, 36))
     writes = Counter((ssp - 6 + n) & 0xFFFFFF for n in range(6))
     return reads, writes
+
+
+# JSR EAs for which current WinUAE (MC68000 cycle-exact, e99268e4) and SST stack different PCs
+# for a failed odd-target fetch, keyed by mode (5, 6) or by mode 7 EA ($3A, $3B). DBcc differs
+# too. See docs/cpu-validation.md, "Odd-target stacked PC audit".
+JSR_WINUAE_MODES = {5: 'd16(An)', 6: 'd8(An,Xn)', 0x3A: 'd16(PC)', 0x3B: 'd8(PC,Xn)'}
+
+
+def winuae_stacked_pc_disagreement(family, test, opcode, fault):
+    """(form, SST PC, WinUAE PC) if this odd-target vector is a known SST/WinUAE split.
+
+    Only a DBcc, or a JSR with a displacement or index EA, can match. The reference must
+    show the SST frame (P+4) and the odd target the audit assumes, otherwise this raises
+    and the vector is a coverage error. Whether native stacks the WinUAE PC is decided later."""
+    if family == 'DBcc':
+        form = 'DBcc'
+    else:
+        ea = (opcode & 0x3F) if opcode & 0x38 == 0x38 else (opcode >> 3) & 7
+        if family != 'JSR' or ea not in JSR_WINUAE_MODES:
+            return None
+        form = f'JSR {JSR_WINUAE_MODES[ea]}'
+    initial, final = test['initial'], test['final']
+    address = (initial['pc'] - 4) & 0xFFFFFFFF
+    target = stacked_long(final, 2)
+    sst = stacked_long(final, 10)
+    if (not fault or fault[2] not in (2, 6) or fault[0] != 're' or not target & 1
+            or sst != (address + 4) & 0xFFFFFFFF):
+        raise ValueError(f'{form} odd-target frame is not the audited SST P+4 frame')
+    if family == 'DBcc':
+        displacement = initial['prefetch'][1]
+        if target != (address + 2 + displacement - ((displacement & 0x8000) << 1)) & 0xFFFFFFFF:
+            raise ValueError('DBcc odd target is not its displacement target')
+        return form, sst, (target + 2) & 0xFFFFFFFF
+    return form, sst, (address + 2) & 0xFFFFFFFF
 
 
 def skip_reason(family, test):
@@ -366,7 +408,7 @@ def build_cases(family):
     position = 8
     built = SimpleNamespace(total=total, selected=0, skips=Counter(), forms=Counter(),
                             outcomes=Counter(), variants=Counter(), errors=[], limitations=[],
-                            details={},
+                            details={}, winuae={}, winuae_matched={},
                             cases=[], cells=[], operations={}, tests={}, synthetic={})
     for index in range(total):
         position, test = decoder.decode_test(data, position)
@@ -409,10 +451,12 @@ def build_cases(family):
             error(f'unexpected operands: {mnemonic} {operands}')
             continue
         try:
-            vector = 0
+            vector, known = 0, None
             odd_target = odd_target_fault(test)
             if odd_target:
                 vector = ADDRESS_ERROR_VECTOR
+                fault = next(tx for tx in test['transactions'] if tx[0] == 're' and tx[2] in (2, 6))
+                known = winuae_stacked_pc_disagreement(family, test, opcode, fault)
             elif family == 'TRAP':
                 vector = 32 + (opcode & 15)
                 if not entered(test, vector):
@@ -474,6 +518,8 @@ def build_cases(family):
                                 'operands': operands, 'bytes': instruction_bytes.hex(),
                                 'address': address, 'flag_mask': mask, 'code': bodies}
         built.tests[index] = test
+        if known:
+            built.winuae[index] = known
     unrun_total = sum(built.skips.values()) + len(built.limitations) + len(built.errors)
     if total != built.selected + unrun_total:
         raise RuntimeError(f'{family}: vector accounting does not add up')
@@ -541,9 +587,38 @@ def shape(mnemonic, operands):
     return f'{mnemonic} {text}'.strip()
 
 
+def known_winuae_stacked_pc_disagreement(built, record):
+    """Match only a native WinUAE frame which differs from SST in the stacked PC bytes.
+
+    Everything else must agree with SST: registers, SR, stacks, vector, routes and
+    their count, fault address, kind and opcode, every other memory byte and every bus access
+    count. The runner fails only the route (stacked PC) and memory (its frame bytes)."""
+    expected = built.winuae.get(record['index'])
+    if expected is None or record['synthetic']:
+        return False
+    form, sst, winuae = expected
+    control = record['control']
+    if (record['categories'] != ['route', 'memory'] or record['exception'] or record['differences']
+            or record['access'] or record['stray']
+            or control['transfers'] != 1 or control['routes'] != control['allowed_routes']
+            or control['next_pc'] != control['expected_next_pc']
+            or control['vector'] != ADDRESS_ERROR_VECTOR or control['expected_vector'] != ADDRESS_ERROR_VECTOR
+            or control['fault_arguments_observed'] != 1 or control['fault_read'] != 1
+            or control['fault_program'] != 1
+            or control['fault_address'] != control['expected_fault_address']
+            or control['fault_opcode'] != int(record['opcode'], 16)
+            or control['stacked_pc'] != winuae or control['expected_stacked_pc'] != sst):
+        return False
+    frame = (built.tests[record['index']]['final']['ssp'] + 10) & 0xFFFFFF
+    wanted = {(frame + n) & 0xFFFFFF: (winuae >> (24 - 8 * n) & 0xFF, sst >> (24 - 8 * n) & 0xFF)
+              for n in range(4) if (winuae ^ sst) >> (24 - 8 * n) & 0xFF}
+    changed = {m['address']: (m['actual'], m['expected']) for m in record['memory']}
+    return len(record['memory']) == len(wanted) and changed == wanted
+
+
 def describe_failures(built, path):
     """Add instruction and reference state to the runner's records, and group them."""
-    records, groups = [], {}
+    records, winuae_records, groups = [], [], {}
     for line in path.read_text(encoding='utf-8').splitlines():
         observed = json.loads(line)
         synthetic, number = divmod(observed['variant'], len(VARIANTS))
@@ -567,6 +642,11 @@ def describe_failures(built, path):
             'actual': observed['actual'], 'expected_ram': final['ram'],
             'transactions': test['transactions'],
         }
+        if known_winuae_stacked_pc_disagreement(built, record):
+            built.winuae_matched[record['index']] = built.winuae[record['index']]
+            winuae_records.append(record | {'sst_stacked_pc': record['control']['expected_stacked_pc'],
+                                            'winuae_stacked_pc': record['control']['stacked_pc']})
+            continue
         records.append(record)
         key = (shape(detail['mnemonic'], detail['operands']),
                f'{variant} synthetic' if synthetic else variant,
@@ -575,8 +655,25 @@ def describe_failures(built, path):
                                         'count': 0, 'example_index': detail['index']})
         group['count'] += 1
     path.write_text(''.join(json.dumps(r) + '\n' for r in records), encoding='utf-8')
+    if winuae_records:
+        path.with_name('winuae-stacked-pc-disagreements.jsonl').write_text(
+            ''.join(json.dumps(r) + '\n' for r in winuae_records), encoding='utf-8')
     failed, synthetic_failed = (len({r['index'] for r in records if r['synthetic'] == synthetic})
                                 for synthetic in (False, True))
+    # The cohort is defined as "WinUAE differs from SST". A vector which stacked the raw SST PC
+    # (the runner passed it) is not a disagreement and not a pass: it is a failure.
+    failed_indices = {r['index'] for r in records if not r['synthetic']}
+    raw_sst = [index for index in built.winuae if index not in failed_indices and index not in built.winuae_matched]
+    if raw_sst:
+        path.with_name('winuae-cohort-raw-sst-pc.jsonl').write_text(''.join(
+            json.dumps({'index': i, 'name': built.details[i]['name'], 'form': built.winuae[i][0],
+                        'raw_sst_stacked_pc': built.winuae[i][1], 'winuae_stacked_pc': built.winuae[i][2],
+                        'error': 'expected WinUAE stacked PC, native stacked the raw SST PC'}) + '\n'
+            for i in raw_sst), encoding='utf-8')
+        groups['winuae-cohort-raw-sst-pc'] = {
+            'instruction': 'known SST/WinUAE odd-target cohort', 'variant': 'dispatch',
+            'categories': ['native matched raw SST stacked PC'], 'count': len(raw_sst), 'example_index': raw_sst[0]}
+        failed += len(raw_sst)
     return failed, synthetic_failed, sorted(groups.values(), key=lambda g: (-g['count'], g['instruction']))
 
 
@@ -592,13 +689,14 @@ def run_family(family):
     output.mkdir(parents=True, exist_ok=True)
     result = {'passed': 0, 'failed': 0, 'family': family, 'total': 0, 'selected': 0, 'forms': {},
               'outcomes': {}, 'variants': {}, 'skipped': {}, 'known_limitations': {},
-              'coverage_errors': 0,
+              'coverage_errors': 0, 'known_winuae_stacked_pc_disagreements': {},
               'synthetic_expiry': {'vectors': 0, 'failed': 0}, 'error_examples': [],
               'family_error': None}
     executable = output / f'cf-vectors{EXE_SUFFIX}'
     # Never leave a previous run's evidence next to this run's summary.
     for name in ('cases.json', 'errors.json', 'limitations.json', 'cf-cases.h', 'compile.log',
-                 'failures.jsonl', 'summary.json', executable.name,
+                 'failures.jsonl', 'winuae-stacked-pc-disagreements.jsonl',
+                 'winuae-cohort-raw-sst-pc.jsonl', 'summary.json', executable.name,
                  *(f'{Path(s).stem}.o' for s in RUNTIME)):
         (output / name).unlink(missing_ok=True)
     try:
@@ -638,7 +736,9 @@ def run_family(family):
             if counts['cases_passed'] + counts['cases_failed'] != len(built.cases):
                 raise RuntimeError('runner case accounting does not add up')
             failed, synthetic_failed, groups = describe_failures(built, records)
-            result.update(counts, failed=failed, passed=built.selected - failed,
+            winuae = Counter(known[0] for known in built.winuae_matched.values())
+            result.update(counts, failed=failed, passed=built.selected - failed - len(built.winuae_matched),
+                          known_winuae_stacked_pc_disagreements=dict(sorted(winuae.items())),
                           synthetic_expiry={'vectors': len(built.synthetic),
                                             'failed': synthetic_failed},
                           failure_groups=groups)
@@ -652,9 +752,11 @@ def report(results):
     reasons = sorted({reason for r in results for reason in r['skipped']})
     limitations = sorted({reason for r in results for reason in r['known_limitations']})
     columns = ['Family', 'Total', 'Passed', 'Failed', *(f'Skip: {r}' for r in reasons),
+               'SST/WinUAE stacked-PC disagreements (ran)',
                'Known decoder limitation (not run)', 'Coverage errors']
     rows = [[r['family'], r['total'], r['passed'], r['failed'],
              *(r['skipped'].get(reason, 0) for reason in reasons),
+             sum(r['known_winuae_stacked_pc_disagreements'].values()),
              sum(r['known_limitations'].values()), r['coverage_errors']]
             for r in results]
     totals = ['**All**', *(sum(row[n] for row in rows) for n in range(1, len(columns)))]
@@ -669,6 +771,12 @@ def report(results):
         lines += ['', 'Known decoder limitations (vectors not run and not passes; see each '
                   "family's limitations.json):", '',
                   *(f'- {reason}: {count}' for reason, count in limited.items())]
+    winuae = dict(sorted(sum((Counter(r['known_winuae_stacked_pc_disagreements']) for r in results),
+                             Counter()).items()))
+    if winuae:
+        lines += ['', 'Known SST/WinUAE odd-target stacked-PC disagreements (ran, native stacks the '
+                  "WinUAE PC, not passes; see each family's winuae-stacked-pc-disagreements.jsonl):", '',
+                  *(f'- {form}: {count}' for form, count in winuae.items())]
     synthetic = {key: sum(r['synthetic_expiry'][key] for r in results)
                  for key in ('vectors', 'failed')}
     if synthetic['vectors']:
@@ -681,6 +789,7 @@ def report(results):
         'families': len(results), 'total': totals[1], 'passed': totals[2], 'failed': totals[3],
         'skipped': {reason: totals[4 + n] for n, reason in enumerate(reasons)},
         'known_limitations': limited,
+        'known_winuae_stacked_pc_disagreements': winuae,
         'coverage_errors': totals[-1], 'synthetic_expiry': synthetic,
         'failing_families': [r['family'] for r in results if r['failed']],
         'families_with_known_limitations': [r['family'] for r in results if r['known_limitations']],

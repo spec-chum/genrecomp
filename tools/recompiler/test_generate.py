@@ -4152,6 +4152,55 @@ int main(int argc, char **argv) {
         self.assertIn('m68k_address_error(func_table_logical_pc(0x00000201u), true, true)', emitted)
         self.assertNotIn('func_table_tail(func_table_logical_pc(0x00000201u))', emitted)
 
+    def test_winuae_odd_target_frames_and_rte(self):
+        """Compare the full frame and exercise real RTE with or without editing its saved PC."""
+        compiler = shutil.which('gcc') or shutil.which('clang')
+        if compiler is None:
+            self.skipTest('Odd-target frame execution requires GCC or Clang')
+        # All bodies start at physical $200. Relative fault addresses carry the
+        # entry bias; An-based addresses retain their own raw upper byte.
+        cases = [
+            ('56c90003', 0x205, True, 0x12340002, 0x8315, False),
+            ('56c90003', 0x205, True, 0x12340000, 0x8315, False),  # Zero count, still faults first.
+            ('56c9fdfd', 0xFFFFFFFF, True, 0x12340000, 0x8315, False),  # Stacked PC wraps.
+            ('4ea80001', 0xCD003001, False, 0x12340002, 0x8315, False),
+            ('4eb01001', 0xCD003003, False, 0x12340002, 0x8315, False),
+            ('4eba0003', 0x205, True, 0x12340002, 0x8315, False),
+            ('4ebb1001', 0x205, True, 0x12340002, 0x8315, False),
+            ('56c90003', 0x205, True, 0x12340002, 0x8311, True),  # NE true, no fetch/decrement.
+        ]
+        bodies, rows = [], []
+        for i, (raw, target, relative, d1, sr, no_fault) in enumerate(cases):
+            code = self._translate_raw(raw, 0x200)
+            bodies.append(f'static void operation_{i}(void) {{\n{code}\n    fell_through++;\n}}')
+            rows.append(f'{{operation_{i}, 0x{raw[:4]}u, 0x{target:X}u, 0x{d1:X}u, 0x{sr:X}u, '
+                        f'{int(relative)}, {int(no_fault)}}},')
+        bodies.append(f'static void guest_rte(void) {{\n{self._translate_raw("4e73", 0x800)}\n}}')
+        (self.root / 'odd-target-ops.h').write_text('\n'.join(bodies + [
+            'static const struct { void (*operation)(void); uint16_t opcode; uint32_t target, d1; '
+            'uint16_t sr; bool relative, no_fault; } cases[] = {', *rows, '};\n']), encoding='utf-8')
+        repo = Path(__file__).resolve().parents[2]
+        exe = self.root / ('odd-target.exe' if sys.platform == 'win32' else 'odd-target')
+        build = subprocess.run([compiler, '-std=c17', '-O1', '-I', str(repo / 'include'), '-I', str(self.root),
+                                str(Path(__file__).with_name('test_odd_target_frames.c')),
+                                *(str(repo / 'src' / unit) for unit in ('m68k.c', 'func_table.c', 'address_error.c')),
+                                '-o', str(exe)], capture_output=True, text=True, timeout=120)
+        self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
+        for i, (raw, *_) in enumerate(cases):
+            for alias in ('0', 'AB000000'):
+                for mode in ('edit', 'keep'):
+                    with self.subTest(raw=raw, case=i, alias=alias, mode=mode):
+                        run = subprocess.run([str(exe), str(i), alias, mode], capture_output=True,
+                                             text=True, timeout=10)
+                        if mode == 'keep' and raw.startswith('4e'):
+                            self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
+                            self.assertEqual(run.stdout.strip(), 'checked JSR frame before unedited RTE')
+                            self.assertIn('RTE continuation has no registered entry', run.stderr)
+                            self.assertIn(f'${int(alias, 16) + 0x202:08X}', run.stderr)
+                        else:
+                            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+                            self.assertEqual(run.stdout.strip(), 'odd target ok')
+
     def test_overlapping_instructions_fail_before_emission(self):
         generator = self.generator({0x200: ('bra.w', '$202', 4, bytes.fromhex('60000000')),
                                     0x202: ('rts', '', 2, b'\x4e\x75')})

@@ -1890,15 +1890,18 @@ class M68KTranslator:
                 f'/* JMP indirect via {ops[0]} */')
 
     def _gen_jsr(self, ops, addr, raw_bytes):
-        # An odd-A7 fault stacks the return address (instruction + length) for every JSR EA.
+        # Odd A7 still stacks the return address. For an odd target, WinUAE's MC68000
+        # stacks PC+2 for displacement and indexed EAs, before the return address is pushed.
         guard = self._call_stack_guard(addr, raw_bytes, len(raw_bytes))
+        ret = self._logical_pc(f"0x{self._ret:06X}")
+        ea = raw_bytes[1] & 0x3F
+        stacked_pc = self._logical_pc(addr + 2) if ea >> 3 in (5, 6) or ea in (0x3A, 0x3B) else ret
         control = self._control(raw_bytes, addr)
         if control is not None:
             target, expression, _, _ = control
             label = self.labels.get(target, f'sub_{target:06X}')
-            ret = self._logical_pc(f"0x{self._ret:06X}")
             if target & 1:
-                fault = self._fetch_error(expression, ret, raw_bytes)
+                fault = self._fetch_error(expression, stacked_pc, raw_bytes)
                 return f'{{ {fault} }}'
             # Only JSR (xxx).L (opcode $4EB9, 6 bytes) is timed; every other form keeps legacy emission.
             if self.instrument_call_timing and raw_bytes[:2] == bytes.fromhex('4eb9') and len(raw_bytes) == 6:
@@ -1907,8 +1910,7 @@ class M68KTranslator:
             return f'{guard}func_table_jsr({expression}, {ret}); /* {label} */'
         # Unlike BSR, the target fetch faults before JSR pushes anything.
         ea_addr = self._ea_addr(ops[0])
-        ret = self._logical_pc(f"0x{self._ret:06X}")
-        fault = self._fetch_error('_t', ret, raw_bytes)
+        fault = self._fetch_error('_t', stacked_pc, raw_bytes)
         return (f'{{ uint32_t _t = {ea_addr}; if (_t & 1u) {{ {fault} }} '
                 f'{guard}func_table_jsr(_t, {ret}); }} /* JSR indirect via {ops[0]} */')
 
@@ -1972,8 +1974,10 @@ class M68KTranslator:
         if r and control is not None:
             target, expression, local, _ = control
             if target & 1:
-                # The speculative fetch occurs before the counter is decremented, even on expiry.
-                fault = self._fetch_error(expression, self._logical_pc(addr + 4), raw_bytes)
+                # The speculative fetch occurs before decrement, even on expiry. WinUAE
+                # advances the target PC by one word before stacking it on this fault.
+                fault = self._fetch_error('_t', '_t + 2u', raw_bytes)
+                fault = f'uint32_t _t = {expression}; {fault}'
                 return f'{{ {fault} }}' if cc_macro == '0' else f'if (!({cc_macro})) {{ {fault} }}'
             decrement = (f'int16_t _cnt = (int16_t)(uint16_t){r}; _cnt--; '
                          f'{r} = ({r} & 0xFFFF0000u) | (uint16_t)_cnt; ')
