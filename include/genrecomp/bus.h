@@ -83,19 +83,30 @@ const uint8_t *bus_get_rom(uint32_t *size_out);
 typedef void (*bus_vblank_callback_t)(void);
 void bus_set_vblank_callback(bus_vblank_callback_t cb);
 
-/* ---- Opt-in line-batched 68K-bus DMA (default off) ----
+/* ---- Opt-in line-batched VDP DMA (default off) ----
  *
- * Off: every VDP DMA completes inside the write that triggers it (unchanged).
+ * Off: every VDP DMA completes inside the write that triggers it and the DMA busy status bit is cleared on every
+ * bus access (unchanged).
  *
- * On: a DMA from the 68000 bus (ROM, work RAM or I/O area to VRAM/CRAM/VSRAM) follows Genesis Plus GX's
- * frame-loop schedule. The control port write that starts it does not return until the transfer's time has
- * passed on the bus clock: scanlines, the Z80, audio, HInt/VBlank latches and line rendering advance meanwhile,
- * and the resulting callback/IRQ is delivered afterwards under the usual rules (several VBlanks during one
- * very long transfer coalesce into one callback). Works with and without instruction intervals.
+ * On: DMA follows Genesis Plus GX's frame-loop schedule.
+ *  - From the 68000 bus (ROM, work RAM or I/O area to VRAM/CRAM/VSRAM): the control port write that starts it does
+ *    not return until the transfer's time has passed on the bus clock. Scanlines, the Z80, audio, HInt/VBlank
+ *    latches and line rendering advance meanwhile, and the resulting callback/IRQ is delivered afterwards under the
+ *    usual rules (several VBlanks during one very long transfer coalesce into one callback).
+ *  - VRAM fill (started by the data port write after its command) and VRAM copy (started by the control port write):
+ *    the write does not wait for the DMA and the guest keeps running. Later batches move as the bus clock enters
+ *    lines, so progress needs bus accesses or instruction-interval time. The DMA busy bit stays set from the fill
+ *    command or copy start until a status read at or after the end of the last batch.
+ * Works with and without instruction intervals.
  *
- * Granularity is GPGX's line batches, not real VDP access slots: each batch's words are written at the start of
- * the batch and the CPU is released at its end; an active (or last blanking) line is one batch; the rest of
- * VBlank is a single batch. VRAM fill and VRAM copy still complete instantly. FIFO behaviour is untouched.
+ * Granularity is GPGX's line batches, not real VDP access slots: each batch's data is written at the start of the
+ * batch (so up to a line, or most of VBlank, earlier than on hardware) and the CPU stall or busy bit lasts to its
+ * computed end. An active, forced-blank or last blanking line is one batch; the rest of VBlank is a single batch,
+ * so there is no line-by-line progress within it. A fill started too late in a batch for GPGX's start delay moves
+ * one byte at once and the rest from the next batch. Not modelled: CPU/FIFO contention with a running fill or copy.
+ * As in GPGX, port and DMA register writes made while one is running are not arbitrated (they can redirect or
+ * replace it), so guests should poll the busy bit. DMA started by the Z80 is not covered. FIFO behaviour is
+ * otherwise untouched.
  *
  * A configuration setting: kept across bus_insn_reset(). Do not change it from inside a bus handler. */
 void bus_set_dma_line_timing(bool enabled);

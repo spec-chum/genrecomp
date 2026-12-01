@@ -87,6 +87,29 @@ def vdp_burst(trace, labels):
     raise ValueError(f'{trace}: missing DMA/FIFO burst anchors')
 
 
+def local_dma_result(trace, labels, *, busy):
+    state = (trace.parent / 'ram_000000.bin').read_bytes()
+    statuses = struct.unpack_from('<2H', state, 0x20)
+    if any(bool(status & 2) != busy for status in statuses):
+        raise ValueError(f'{trace}: expected initial fill/copy busy={busy}, got {statuses}')
+    # Native GPGX dump: 64K RAM, 32 regs, 128 CRAM, 128 VSRAM, then raw VRAM.
+    vram = 0x10120
+    expected = b'\x5a\xa5' + b'\xa5\x00' * 47
+    for offset in (0x800, 0xA00):
+        if state[vram + offset:vram + offset + len(expected)] != expected:
+            raise ValueError(f'{trace}: unexpected final fill/copy bytes at VRAM ${offset:04X}')
+
+    marks = {labels[f'{kind}_{where}']: (kind, where)
+             for kind in ('fill', 'copy') for where in ('trigger', 'done')}
+    ticks = {}
+    for _, event in read_trace(trace):
+        if event['event'] == 'insn' and event['pc'] in marks:
+            ticks.setdefault(marks[event['pc']], event['tick'])
+        if len(ticks) == 4:
+            return tuple(ticks[kind, 'done'] - ticks[kind, 'trigger'] for kind in ('fill', 'copy'))
+    raise ValueError(f'{trace}: missing fill/copy instruction anchors')
+
+
 def startup_phase(trace):
     first = None
     for _, event in read_trace(trace):
@@ -169,20 +192,29 @@ def main():
             return 1
         print('PASS: timed H/V read completes at +84 mclk, instruction ends at +112 mclk')
 
-        if 'dma_trigger' in labels:
+        if 'dma_trigger' in labels or 'fill_trigger' in labels:
             trace = launch(args.timed, rom, output / 'timed-vdp', 'runtime', vdp_timing=True)
             samples(trace.parent)
-            reference, _ = vdp_burst(traces['reference'], labels)
-            legacy, _ = vdp_burst(traces['timed'], labels)
-            timed, waits = vdp_burst(trace, labels)
-            if timed - legacy < 3420 or not waits:
-                raise ValueError(f'expected a multi-line DMA stall and positive FIFO waits: {legacy}, {timed}, {waits}')
             if args.verify_repeat:
                 repeat = launch(args.timed, rom, output / 'timed-vdp-repeat', 'runtime', vdp_timing=True)
                 if repeat.read_bytes() != trace.read_bytes():
                     raise ValueError('timed-vdp: repeated trace was not identical')
-            print(f'PASS: DMA trigger duration {legacy} -> {timed} mclk (reference {reference}); '
-                  f'{len(waits)} FIFO waits ({sum(waits)} mclk total)')
+            if 'fill_trigger' in labels:
+                reference = local_dma_result(traces['reference'], labels, busy=True)
+                legacy = local_dma_result(traces['timed'], labels, busy=False)
+                timed = local_dma_result(trace, labels, busy=True)
+                if any(on - off < 3420 for on, off in zip(timed, legacy)):
+                    raise ValueError(f'expected multi-line fill and copy: off {legacy}, on {timed}')
+                print(f'PASS: fill/copy busy and final VRAM; trigger-to-done {legacy} -> {timed} mclk '
+                      f'(reference {reference})')
+            else:
+                reference, _ = vdp_burst(traces['reference'], labels)
+                legacy, _ = vdp_burst(traces['timed'], labels)
+                timed, waits = vdp_burst(trace, labels)
+                if timed - legacy < 3420 or not waits:
+                    raise ValueError(f'expected a multi-line DMA stall and positive FIFO waits: {legacy}, {timed}, {waits}')
+                print(f'PASS: DMA trigger duration {legacy} -> {timed} mclk (reference {reference}); '
+                      f'{len(waits)} FIFO waits ({sum(waits)} mclk total)')
     except (OSError, ValueError, KeyError, struct.error, subprocess.TimeoutExpired) as exc:
         print(f'timing probe: {exc}', file=sys.stderr)
         return 2

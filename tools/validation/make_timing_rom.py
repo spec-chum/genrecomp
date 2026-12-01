@@ -17,7 +17,9 @@ WORK_RAM = 0xFF0000
 HV_PORT = 0xC00008
 
 
-def build_rom(*, pal=False, h40=False, vdp_burst=False):
+def build_rom(*, pal=False, h40=False, vdp_burst=False, local_dma=False):
+    if vdp_burst and local_dma:
+        raise ValueError('VDP fixtures are separate; select either vdp_burst or local_dma')
     rom = bytearray(ROM_SIZE)
     pc = ENTRY
     labels = {}
@@ -68,6 +70,26 @@ def build_rom(*, pal=False, h40=False, vdp_burst=False):
             emit(0x33FC, 0x1200 + value, 0x00C0, 0x0000)
         emit(0x33FC, 0x8104, 0x00C0, 0x0004)  # blank again for H/V sampling
 
+    if local_dma:
+        # Fill every other byte, then copy the entire source range byte by byte.
+        # Both run during active display while the CPU polls the VDP busy bit.
+        for name, setup, trigger, reg_offset in (
+                ('fill', (0x8154, 0x8F02, 0x9330, 0x9400, 0x9780, 0x4800, 0x0080),
+                 (0xA55A, 0x0000), 0x20),
+                ('copy', (0x8F01, 0x9360, 0x9400, 0x9500, 0x9608, 0x97C0, 0x4A00),
+                 (0x00C0, 0x0004), 0x22)):
+            for value in setup:
+                emit(0x33FC, value, 0x00C0, 0x0004)
+            mark(f'{name}_trigger')
+            emit(0x33FC, trigger[0], 0x00C0, trigger[1])
+            emit(0x3839, 0x00C0, 0x0004)  # move.w $c00004.l,d4
+            emit(0x33C4, 0x00FF, reg_offset)  # preserve first status word
+            mark(f'{name}_poll')
+            emit(0x3839, 0x00C0, 0x0004, 0x0244, 0x0002)  # status; andi.w #2,d4
+            branch(0x6600, f'{name}_poll')
+            mark(f'{name}_done')
+        emit(0x33FC, 0x8104, 0x00C0, 0x0004)
+
     mark('cycle_start')
     emit(0x7000, 0x7209)                     # moveq #0,d0; moveq #9,d1
     mark('cycle_loop')
@@ -116,10 +138,12 @@ def main():
     parser.add_argument('output', type=Path)
     parser.add_argument('--pal', action='store_true', help='choose PAL/50 Hz in the ROM region header')
     parser.add_argument('--h40', action='store_true', help='select H40 instead of H32 in the VDP')
-    parser.add_argument('--vdp-burst', action='store_true', help='prepend an active-display DMA and FIFO burst')
+    vdp = parser.add_mutually_exclusive_group()
+    vdp.add_argument('--vdp-burst', action='store_true', help='prepend an active-display DMA and FIFO burst')
+    vdp.add_argument('--local-dma', action='store_true', help='prepend an active-display DMA fill and copy')
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
-    rom, config, labels = build_rom(pal=args.pal, h40=args.h40, vdp_burst=args.vdp_burst)
+    rom, config, labels = build_rom(pal=args.pal, h40=args.h40, vdp_burst=args.vdp_burst, local_dma=args.local_dma)
     (args.output / 'timing-hv.bin').write_bytes(rom)
     (args.output / 'recomp.json').write_text(json.dumps(config, indent=2) + '\n', encoding='utf-8')
     (args.output / 'labels.json').write_text(json.dumps(labels, indent=2) + '\n', encoding='utf-8')

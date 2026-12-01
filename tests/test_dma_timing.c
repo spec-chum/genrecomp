@@ -1,8 +1,9 @@
 /*
- * 68K-bus DMA through the production bus and GPGX's real VDP port handlers: the unchanged instant default and
- * the opt-in line-batched schedule (bus_set_dma_line_timing). H40 expectations are worked out by hand from
- * GPGX's per-line word budgets: VRAM 9 active / 102 blanking, CRAM 198 blanking, 3420 master clocks per line,
- * NTSC 262 lines. They describe GPGX's batch model, not measured hardware.
+ * VDP DMA through the production bus and GPGX's real VDP port handlers: the unchanged instant default and
+ * the opt-in line-batched schedule (bus_set_dma_line_timing) for 68K-bus transfers, VRAM fill and VRAM copy.
+ * H40 expectations are worked out by hand from GPGX's per-line budgets: 68K to VRAM 9 words active / 102 blanking,
+ * CRAM 198 blanking, 3420 master clocks per line, NTSC 262 lines. They describe GPGX's batch model, not measured
+ * hardware.
  */
 #include "shared.h"
 #include "genrecomp/address_error.h"
@@ -392,35 +393,320 @@ static void test_long_write(void)
     check_vram(100);
 }
 
-static void test_fill_and_copy_stay_instant(void)
+/* ---- VRAM fill and copy. H40 bytes per line: fill 18 active / 204 blanking, copy 9 / 102. A fill starts two
+ * slots after its data write: 380 clocks active, 32 blanking. ---- */
+
+#define FILL_DEST 0u
+#define COPY_SOURCE 0x2000u
+#define COPY_DEST 0x1000u
+
+/* Absolute frame time of the CPU. */
+static uint32_t at(unsigned line, unsigned offset)
+{
+    return line * LINE + offset;
+}
+
+/* Place the clock `offset` clocks into `line`, minus the next access's own 28. */
+static void place(unsigned line, unsigned offset)
+{
+    v_counter = line;
+    mcycles_vdp = Z80.cycles = line * LINE;
+    m68k.cycles = mcycles_vdp + offset - 28;
+    if (line >= ACTIVE_LINES)
+        status |= 0x08;
+    else
+        status &= ~0x08;
+    memset(fifo_cycles, 0, sizeof fifo_cycles);
+}
+
+/* One bus access which enters the next line. */
+static void next_line(void)
+{
+    m68k.cycles = mcycles_vdp + LINE;
+    (void)bus_read16(RAM_SOURCE);
+}
+
+static bool busy(void)
+{
+    return bus_read16(CTRL) & 0x02;
+}
+
+/* Fill command for `length` bytes at FILL_DEST; the transfer waits for the data write. */
+static void fill_arm(const char *name, bool timed, unsigned line, unsigned length)
+{
+    setup(name, timed, line, 0);
+    put_reg(15, 1);
+    put_reg(19, length);
+    put_reg(20, length >> 8);
+    put_reg(21, 0x34);
+    put_reg(22, 0x12);
+    put_reg(23, 0x80);
+    bus_write16(CTRL, 0x4000);
+    bus_write16(CTRL, 0x0080);
+}
+
+static void fill_start(const char *name, bool timed, unsigned line, unsigned offset, unsigned length)
+{
+    fill_arm(name, timed, line, length);
+    place(line, offset);
+    bus_write16(DATA, 0xABAB);
+}
+
+static void copy_start(const char *name, bool timed, unsigned line, unsigned offset, unsigned length)
+{
+    setup(name, timed, line, 0);
+    for (unsigned i = 0; i < length; i++)
+        vram[COPY_SOURCE + i] = (uint8_t)(i % 251 + 1);
+    put_reg(15, 1);
+    put_reg(19, length);
+    put_reg(20, length >> 8);
+    put_reg(21, COPY_SOURCE & 0xFF);
+    put_reg(22, COPY_SOURCE >> 8);
+    put_reg(23, 0xC0);
+    bus_write16(CTRL, COPY_DEST);
+    place(line, offset);
+    bus_write16(CTRL, 0x00C0);
+}
+
+/* Bytes written so far. The fill's data word covers two bytes, then each fill byte adds one. */
+static unsigned filled(void)
+{
+    unsigned count = 0;
+    for (unsigned i = 0; i < 0x1000; i++)
+        count += vram[FILL_DEST + i] == 0xAB;
+    return count;
+}
+
+static unsigned copied(void)
+{
+    unsigned count = 0;
+    for (unsigned i = 0; i < 0x1000; i++)
+        count += vram[COPY_DEST + i] != 0;
+    return count;
+}
+
+static void check_copy_data(unsigned length)
+{
+    for (unsigned i = 0; i < length; i++)
+        CHECK(vram[COPY_DEST + i] == vram[COPY_SOURCE + i]);
+    CHECK(vram[COPY_DEST + length] == 0);
+}
+
+static void check_source_end(unsigned source)
+{
+    CHECK(reg[19] == 0 && reg[20] == 0);
+    CHECK(reg[21] == (source & 0xFF) && reg[22] == ((source >> 8) & 0xFF));
+}
+
+/* Guest keeps polling and writing work RAM; data and busy must follow `done(line)` until the end time. */
+static unsigned poll_to_end(unsigned (*count)(void), const unsigned *per_line, unsigned first_line, uint32_t end)
+{
+    unsigned polls = 0;
+    for (;;)
+    {
+        bool is_busy = busy();
+        CHECK(v_counter >= first_line && at(v_counter, 0) <= end);
+        CHECK(count() == per_line[v_counter - first_line]);
+        /* GPGX's status read adds the interpreter's current instruction time. */
+        CHECK(is_busy == ((uint32_t)(m68k.cycles + m68k_cycles()) < end));
+        if (!is_busy)
+            break;
+        bus_ram_write16(0, (uint16_t)polls);
+        bus_write16(RAM_SOURCE, (uint16_t)++polls);
+    }
+    CHECK(dma_length == 0 && !busy());
+    return polls;
+}
+
+static void test_default_fill_and_copy(void)
 {
     const unsigned lines[] = {10, 230, 261};
     for (unsigned i = 0; i < sizeof lines / sizeof lines[0]; i++)
     {
-        setup("fill", true, lines[i], 100);
-        put_reg(15, 1);
-        put_reg(19, 100);
-        put_reg(20, 0);
-        put_reg(23, 0x80);
-        bus_write16(CTRL, 0x4000);
-        bus_write16(CTRL, 0x0080);
-        CHECK(dma_endCycles == 0xFFFFFFFFu);
-        bus_write16(DATA, 0xABAB);
-        CHECK(v_counter == lines[i] && dma_length == 0);
-        for (unsigned n = 0; n < 100; n++)
-            CHECK(vram[n] == 0xAB);
+        fill_start("default fill", false, lines[i], 128, 100);
+        CHECK(v_counter == lines[i] && (uint32_t)m68k.cycles == at(lines[i], 128) && dma_length == 0);
+        CHECK(filled() == 101 && !busy());
 
-        put_reg(19, 50);
-        put_reg(21, 0);
-        put_reg(22, 0);
-        put_reg(23, 0xC0);
-        bus_write16(CTRL, 0x1000);
-        bus_write16(CTRL, 0x00C0);
-        CHECK(v_counter == lines[i] && dma_length == 0);
-        for (unsigned n = 0; n < 50; n++)
-            CHECK(vram[0x1000 + n] == 0xAB);
+        copy_start("default copy", false, lines[i], 128, 50);
+        CHECK(v_counter == lines[i] && (uint32_t)m68k.cycles == at(lines[i], 128) && dma_length == 0);
+        check_copy_data(50);
+        CHECK(!busy());
         CHECK(!!(status & 0x08) == (lines[i] >= ACTIVE_LINES));
     }
+}
+
+static void test_active_fill(void)
+{
+    fill_arm("active fill", true, 10, 100);
+    CHECK(dma_endCycles == 0xFFFFFFFFu && busy() && filled() == 0);
+    place(10, 128);
+    bus_write16(DATA, 0xABAB);
+    /* The write returns at once: 15 bytes fit after the start delay. */
+    CHECK(v_counter == 10 && (uint32_t)m68k.cycles == at(10, 128) && dma_length == 85);
+    const unsigned per_line[] = {16, 34, 52, 70, 88, 101};
+    uint32_t end = at(15, 13 * LINE / 18);
+    CHECK(poll_to_end(filled, per_line, 10, end) > 100);
+    CHECK(v_counter == 15);
+    check_source_end(0x1234 + 100);
+
+    /* Instruction-interval time alone moves the next batch. */
+    fill_start("fill in interval", true, 10, 128, 100);
+    bus_insn_begin(0x200);
+    bus_insn_advance(LINE / 7 + 1);
+    CHECK(v_counter == 11 && filled() == 34 && busy());
+    bus_insn_end(0x202, 0);
+
+    /* Forced blank in the active area: blanking rate, still one batch per line. */
+    fill_arm("forced blank fill", true, 10, 300);
+    put_reg(1, 0x34); /* a register write replaces the access code, so issue the command again */
+    bus_write16(CTRL, 0x4000);
+    bus_write16(CTRL, 0x0080);
+    place(10, 128);
+    bus_write16(DATA, 0xABAB);
+    CHECK(filled() == 1 + (LINE - 160) * 204 / LINE);
+    next_line();
+    CHECK(v_counter == 11 && dma_length == 0 && filled() == 301);
+}
+
+static void test_active_copy(void)
+{
+    copy_start("active copy", true, 10, 128, 20);
+    CHECK(v_counter == 10 && (uint32_t)m68k.cycles == at(10, 128) && dma_length == 12);
+    const unsigned per_line[] = {8, 17, 20};
+    CHECK(poll_to_end(copied, per_line, 10, at(12, 3 * LINE / 9)) > 50);
+    CHECK(v_counter == 12);
+    check_copy_data(20);
+    check_source_end(COPY_SOURCE + 20);
+
+    /* Too late in the line for even one byte: busy, nothing moved until the next line. */
+    copy_start("late copy", true, 10, LINE - 100, 20);
+    CHECK(dma_length == 20 && copied() == 0 && busy());
+    next_line();
+    CHECK(copied() == 9 && dma_length == 11);
+}
+
+static void test_late_fill_start(void)
+{
+    /* Start exactly at the line end: GPGX's own empty batch. */
+    fill_start("fill at limit", true, 10, LINE - 380, 100);
+    CHECK(filled() == 2 && dma_length == 100 && busy());
+    next_line();
+    CHECK(filled() == 19 && dma_length == 82);
+
+    /* One clock later GPGX alone would move everything; here one byte moves and the rest follows by line. */
+    fill_start("late fill", true, 10, LINE - 379, 100);
+    CHECK(v_counter == 10 && filled() == 2 && dma_length == 99 && busy());
+    unsigned expected = 2;
+    for (unsigned line = 11; line <= 15; line++)
+    {
+        next_line();
+        expected += 18;
+        CHECK(v_counter == line && filled() == expected && busy());
+    }
+    next_line();
+    CHECK(v_counter == 16 && filled() == 101 && dma_length == 0 && dma_endCycles == at(16, 9 * LINE / 18) && busy());
+    check_source_end(0x1234 + 100);
+    m68k.cycles = dma_endCycles;
+    CHECK(!busy());
+
+    /* A FIFO stall alone pushes the start past the line end. */
+    fill_arm("late fill after FIFO stall", true, 10, 100);
+    place(10, 128);
+    const uint32_t full[4] = {at(10, 3124), at(10, 3364), at(10, 3380), at(11, 352)};
+    memcpy(fifo_cycles, full, sizeof full);
+    bus_write16(DATA, 0xABAB);
+    CHECK((uint32_t)m68k.cycles == (at(10, 3124) + 6) / 7 * 7 && memcmp(fifo_cycles, full, sizeof full));
+    CHECK(filled() == 2 && dma_length == 99 && busy());
+    next_line();
+    CHECK(filled() == 20);
+
+    /* A zero length register means 65536. */
+    fill_start("late maximum fill", true, 10, LINE - 100, 0);
+    CHECK(filled() == 2 && dma_length == 0xFFFF && busy());
+
+    /* One byte has nothing to leave for later. */
+    fill_start("late one byte fill", true, 10, LINE - 100, 1);
+    CHECK(filled() == 2 && dma_length == 0);
+}
+
+static void test_blanking_fill_and_copy(void)
+{
+    /* Mid-VBlank everything moves in one batch measured from VBlank entry; the CPU is not held. */
+    fill_arm("blanking fill", true, 230, 3000);
+    place(230, 128);
+    bus_write8(DATA, 0xAB); /* a byte write starts it too */
+    CHECK(v_counter == 230 && (uint32_t)m68k.cycles == at(230, 128) && dma_length == 0 && filled() == 3001);
+    uint32_t end = at(230, 128 + 32) + 3000 * LINE / 204;
+    CHECK(dma_endCycles == end && (status & 0x08));
+    unsigned per_line[32];
+    for (unsigned i = 0; i < 32; i++)
+        per_line[i] = 3001;
+    poll_to_end(filled, per_line, 230, end);
+    CHECK(v_counter == end / LINE);
+
+    copy_start("blanking copy", true, 230, 128, 200);
+    CHECK(v_counter == 230 && (uint32_t)m68k.cycles == at(230, 128) && dma_length == 0);
+    end = at(230, 128) + 200 * LINE / 102;
+    CHECK(dma_endCycles == end);
+    for (unsigned i = 0; i < 32; i++)
+        per_line[i] = 200;
+    poll_to_end(copied, per_line, 230, end);
+    check_copy_data(200);
+
+    /* Too long for this VBlank: 302 bytes at once, nothing on 259-260, then one line per batch into the next frame. */
+    copy_start("copy into next frame", true, 258, 128, 1000);
+    CHECK(copied() == 302 && dma_length == 698);
+    const unsigned after[] = {302, 302, 311, 320, 329};
+    const unsigned lines[] = {259, 260, 261, 0, 1};
+    for (unsigned i = 0; i < 5; i++)
+    {
+        next_line();
+        CHECK(v_counter == lines[i] && copied() == after[i] && busy());
+    }
+    CHECK(g_bus_test_audio_flushes == 1);
+    while (dma_length)
+        next_line();
+    CHECK(v_counter == 76 && !(status & 0x08));
+    check_copy_data(1000);
+
+    /* A fill running into VBlank: the entry batch finishes it, and VBlank is delivered while it is still busy. */
+    fill_start("fill into VBlank", true, 222, 128, 2000);
+    CHECK(filled() == 16);
+    next_line();
+    CHECK(filled() == 34 && vblanks == 0);
+    next_line();
+    CHECK(v_counter == 224 && filled() == 2001 && vblanks == 1 && busy());
+    CHECK(dma_endCycles == at(224, 0) + 1967 * LINE / 204);
+
+    /* Late in the VBlank batch: no burst, the last line takes over. */
+    fill_start("late fill in VBlank", true, 260, LINE - 20, 100);
+    CHECK(filled() == 2 && dma_length == 99 && (status & 0x02)); /* a status read here would itself cross the line */
+    next_line();
+    CHECK(v_counter == 261 && filled() == 20 && (status & 0x08));
+
+    /* The last line is an ordinary line, and a FIFO stamp written there survives the clock view. */
+    fill_start("fill on last line", true, 261, 128, 100);
+    CHECK(filled() == 16 && dma_length == 85 && (status & 0x08));
+    uint32_t newest = 0;
+    for (unsigned i = 0; i < 4; i++)
+        if (fifo_cycles[i] > newest)
+            newest = fifo_cycles[i];
+    CHECK(newest > at(261, 128) && newest <= at(261, LINE));
+    next_line();
+    CHECK(v_counter == 0 && filled() == 34 && busy());
+
+    /* A fill armed across the frame wrap stays armed and busy until its data write. */
+    fill_arm("armed across frames", true, 261, 100);
+    next_line();
+    CHECK(v_counter == 0 && g_bus_test_audio_flushes == 1);
+    CHECK(dma_endCycles == 0xFFFFFFFFu && busy() && filled() == 0);
+    place(0, 128);
+    bus_write16(DATA, 0xABAB);
+    CHECK(filled() == 16 && busy());
+
+    /* Other VDP-region writes no longer force a running fill to completion. */
+    bus_write16(0xC00018, 0); /* unused VDP-region word */
+    CHECK(dma_length == 85);
 }
 
 int main(void)
@@ -441,7 +727,11 @@ int main(void)
     test_blanking();
     test_deferred_delivery();
     test_long_write();
-    test_fill_and_copy_stay_instant();
-    puts("DMA default, line batches, VBlank origin, deferred delivery and long writes passed");
+    test_default_fill_and_copy();
+    test_active_fill();
+    test_active_copy();
+    test_late_fill_start();
+    test_blanking_fill_and_copy();
+    puts("DMA default, line batches, VBlank origin, deferred delivery, long writes, fill and copy passed");
     return 0;
 }

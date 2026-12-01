@@ -225,7 +225,7 @@ static void bus_account_hint(int line, int vblank_line)
 }
 
 /* ================================================================
- * Opt-in line-batched 68K-bus DMA (bus_set_dma_line_timing, see bus.h)
+ * Opt-in line-batched VDP DMA (bus_set_dma_line_timing, see bus.h)
  *
  * vdp_dma_update() measures an active-line batch from mcycles_vdp, but a
  * VBlank batch as (lines_per_frame - height - 1) lines minus an absolute
@@ -233,15 +233,21 @@ static void bus_account_hint(int line, int vblank_line)
  * frame starts at line 0, and GPGX also treats the last blanking line as an
  * ordinary single line.
  *
- * Only two calls are bracketed to present that view: a control port write and the
- * accounting loop's own vdp_dma_update(). Invariants of the bracket:
+ * Three calls are bracketed to present that view: a control port write, the data
+ * port write that starts an armed VRAM fill, and the accounting loop's own
+ * vdp_dma_update(). Invariants of the bracket:
  *  - m68k.cycles >= mcycles_vdp >= origin, so both shift exactly. The origin is
  *    non-zero only while the accounting loop's VBlank bit is set.
  *  - Z80.cycles, dma_endCycles and the FIFO stamps may be older than the origin.
  *    GPGX compares them unsigned, so they read as 0 inside, never wrapped, and
  *    get their original value back unless the call wrote them.
- *  - Neither call runs the Z80 or writes a FIFO stamp.
- * Data port writes (FIFO stalls, fill start) are deliberately not bracketed.
+ *  - None of them runs the Z80. Only the fill-start write can write a FIFO stamp,
+ *    which is then kept (translated back), like a new dma_endCycles.
+ * Other data port writes are deliberately not bracketed.
+ *
+ * A 68K-bus DMA stalls the CPU here. Fill and copy do not: the CPU keeps running,
+ * the accounting loop moves one batch per line and GPGX's status read clears the
+ * busy flag once the last batch's time has passed.
  * ================================================================ */
 static bool s_dma_line_timing;
 static bool s_fifo_timing;
@@ -263,7 +269,8 @@ typedef struct
     uint32_t origin;                 /* subtracted from the timestamps during the call */
     uint32_t z80, dma_end, fifo[4];  /* original values */
     uint32_t z80_seen, dma_end_seen; /* values presented to GPGX */
-    uint16_t vblank;                 /* VBlank status bit to restore */
+    uint32_t fifo_seen[4];
+    uint16_t vblank; /* VBlank status bit to restore */
 } bus_dma_frame_t;
 
 static uint32_t bus_dma_stamp(uint32_t stamp, uint32_t origin)
@@ -289,7 +296,7 @@ static bus_dma_frame_t bus_dma_frame_enter(void)
     for (int i = 0; i < 4; i++)
     {
         frame.fifo[i] = fifo_cycles[i];
-        fifo_cycles[i] = bus_dma_stamp(frame.fifo[i], frame.origin);
+        fifo_cycles[i] = frame.fifo_seen[i] = bus_dma_stamp(frame.fifo[i], frame.origin);
     }
     return frame;
 }
@@ -304,18 +311,70 @@ static void bus_dma_frame_leave(const bus_dma_frame_t *frame)
     else if (dma_endCycles != BUS_DMA_NOT_STARTED)
         dma_endCycles += frame->origin;
     for (int i = 0; i < 4; i++)
-        fifo_cycles[i] = frame->fifo[i];
+        fifo_cycles[i] = fifo_cycles[i] == frame->fifo_seen[i] ? frame->fifo[i] : fifo_cycles[i] + frame->origin;
     status = (status & ~0x08) | frame->vblank;
+}
+
+static bool bus_dma_fill_armed(void)
+{
+    return dma_type == 2 && dma_endCycles == BUS_DMA_NOT_STARTED;
+}
+
+/* The data port write that starts an armed fill; call inside the DMA clock view.
+ *
+ * GPGX begins the fill two access slots after the write. If that lands beyond the current batch (end
+ * of line, or of the VBlank batch), possibly after a FIFO stall, vdp_dma_update() computes a negative
+ * budget which wraps unsigned and moves the whole fill at once. In that case let this write move a
+ * single byte and leave the rest, still busy, to the next line batch. */
+static void bus_dma_fill_start(uint32_t addr, unsigned value, void (*write)(unsigned, unsigned))
+{
+    static const uint8_t rates[2][2] = {{16, 18}, {166, 204}}; /* GPGX dma_timing[blanking][H40] */
+    bool blanking = (status & 0x08) || !(reg[1] & 0x40);
+    uint32_t start = m68k.cycles;
+    if (!blanking)
+    { /* a full FIFO delays the write to the oldest entry's slot, as in vdp_68k_data_w_m5() */
+        uint32_t oldest = fifo_cycles[0];
+        for (int i = 1; i < 4; i++)
+            if (fifo_cycles[i] < oldest)
+                oldest = fifo_cycles[i];
+        if (start < oldest)
+            start = (oldest + 6) / 7 * 7;
+    }
+    uint32_t limit = (status & 0x08) ? (uint32_t)(lines_per_frame - bitmap.viewport.h - 1) * MCYCLES_PER_LINE
+                                     : mcycles_vdp + MCYCLES_PER_LINE;
+    uint32_t length = reg[19] | (uint32_t)reg[20] << 8;
+    if (!length)
+        length = 0x10000;
+    if (length == 1 || start + 2 * (MCYCLES_PER_LINE / rates[blanking][reg[12] & 1]) <= limit)
+    {
+        write(addr, value);
+        return;
+    }
+
+    uint8_t length_low = reg[19], length_high = reg[20];
+    reg[19] = 1;
+    reg[20] = 0;
+    write(addr, value);
+    if (bus_dma_fill_armed())
+    { /* the write did not start the fill after all */
+        reg[19] = length_low;
+        reg[20] = length_high;
+        return;
+    }
+    dma_length = length - 1; /* GPGX already advanced the source registers past the first byte */
+    reg[19] = (uint8_t)dma_length;
+    reg[20] = (uint8_t)(dma_length >> 8);
+    dma_endCycles = limit;
 }
 
 /* The per-line vdp_dma_update() calls of system_frame_gen(): VBlank entry (one batch for
  * the blanking period), the last blanking line, and every active line. */
 static void bus_dma_line(int vblank_line)
 {
-    if (!s_dma_line_timing || !dma_length || dma_type >= 2)
+    if (!s_dma_line_timing || !dma_length)
         return;
     if ((status & 0x08) && v_counter != vblank_line && v_counter != lines_per_frame - 1)
-        return; /* covered by the batch that already stalled the CPU */
+        return; /* covered by an earlier batch of this blanking period */
     bus_dma_frame_t frame = bus_dma_frame_enter();
     vdp_dma_update(mcycles_vdp);
     bus_dma_frame_leave(&frame);
@@ -369,7 +428,8 @@ static void bus_account_lines(void)
             m68k.cycles -= mcycles_vdp;
             Z80.cycles -= mcycles_vdp;
             mcycles_vdp = 0;
-            dma_endCycles = 0;
+            if (!(s_dma_line_timing && bus_dma_fill_armed()))
+                dma_endCycles = 0; /* opted in, an armed fill stays armed and busy across frames */
             fifo_cycles[0] = fifo_cycles[1] = fifo_cycles[2] = fifo_cycles[3] = 0;
             bus_apply_pending_viewport(); /* new frame: pending display change takes effect (see above) */
             vblank_line = bitmap.viewport.h > 0 ? bitmap.viewport.h : 224;
@@ -408,11 +468,11 @@ static void bus_clock(unsigned mclk, bool is_access)
         m68k.pc = g_m68k.pc;
 
         /* Auto-clear DMA busy flag.
-         * In recompiled code, VDP DMA is triggered by register writes but
-         * never "processed" by the emulator's DMA engine. Clear the DMA busy
-         * bit in the VDP status register so games don't spin-wait forever.
-         * DMA effectively completes instantly in recompiled code. */
-        status &= ~0x0002;
+         * By default a DMA completes inside the write that triggers it, so
+         * clear the busy bit in the VDP status register so games don't
+         * spin-wait forever. With line timing on, GPGX's status read owns it. */
+        if (!s_dma_line_timing)
+            status &= ~0x0002;
     }
 
     /* The accounting loop is not re-entrant, and nothing it runs can reach the bus. */
@@ -559,12 +619,13 @@ void bus_timing_trace_open(void)
  * system_frame_gen, so a large DMA would stay pending forever, and while
  * a 68K-bus DMA is pending GPGX latches (and here, loses) further control
  * port writes, wedging the VDP. So after any VDP write we run the DMA to
- * completion, as if it happened between two instructions. This is the default;
- * bus_set_dma_line_timing() replaces it for 68K-bus transfers only.
+ * completion, as if it happened between two instructions. This is the default.
+ * With bus_set_dma_line_timing() the line scheduler owns fill and copy, and this
+ * only remains as a backstop for 68K-bus transfers.
  * ================================================================ */
 static void bus_finish_dma(void)
 {
-    if (!dma_length)
+    if (!dma_length || (s_dma_line_timing && dma_type >= 2))
         return;
     unsigned int saved_cycles = m68k.cycles;
     uint16 saved_vblank = status & 0x08;
@@ -578,18 +639,23 @@ static void bus_finish_dma(void)
 /* One write into a VDP region. Opted in, a control port write runs in the DMA clock view and
  * the CPU stays frozen here while the accounting loop advances the lines a 68K-bus DMA takes.
  * No guest code runs meanwhile; VBlank/HInt raised on those lines stay queued for delivery.
- * Anything else, including VRAM fill and copy, is completed instantly. */
+ * A VRAM copy (control port) or fill (data port) only starts here and the CPU carries on.
+ * Not opted in, every DMA is completed instantly. */
 static void bus_vdp_write(uint32_t addr, unsigned value, void (*write)(unsigned, unsigned))
 {
     bool hint_was = g_timing_trace_on && bus_hint_asserted();
     unsigned port = addr & 0xE700FC;
     bool timed = s_dma_line_timing && port == 0xC00004;
+    bool fill = s_dma_line_timing && port == 0xC00000 && bus_dma_fill_armed();
     bool observe_fifo = (s_fifo_timing || g_timing_trace_on) && port == 0xC00000;
     int before = m68k.cycles;
-    if (timed)
+    if (timed || fill)
     {
         bus_dma_frame_t frame = bus_dma_frame_enter();
-        write(addr, value);
+        if (fill)
+            bus_dma_fill_start(addr, value, write);
+        else
+            write(addr, value);
         bus_dma_frame_leave(&frame);
     }
     else

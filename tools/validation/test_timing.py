@@ -90,6 +90,16 @@ class TimingRomTests(unittest.TestCase):
         self.assertLessEqual(int(config['code_ranges'][0][1], 16), 0x400)
         self.assertEqual(struct.unpack_from('>32H', rom, 0x400), tuple(range(0x100, 0x120)))
 
+    def test_local_dma_trigger_and_poll_anchors(self):
+        rom, _, labels = build_rom(local_dma=True)
+        self.assertEqual(rom[labels['fill_trigger']:labels['fill_trigger'] + 8].hex(), '33fca55a00c00000')
+        self.assertEqual(rom[labels['copy_trigger']:labels['copy_trigger'] + 8].hex(), '33fc00c000c00004')
+        for kind in ('fill', 'copy'):
+            self.assertLess(labels[f'{kind}_trigger'], labels[f'{kind}_poll'])
+            self.assertLess(labels[f'{kind}_poll'], labels[f'{kind}_done'])
+        with self.assertRaisesRegex(ValueError, 'separate'):
+            build_rom(local_dma=True, vdp_burst=True)
+
     def test_pal_h40_variant(self):
         rom, _, labels = build_rom(pal=True, h40=True)
         self.assertEqual(rom[0x1F0:0x200].strip(), b'E')

@@ -47,9 +47,9 @@ For a separate nominal timing-table check, run `python tools/validation/check_cp
 
 ## Opt-in VDP timing
 
-Call `bus_set_dma_line_timing(true)` to let 68000-source DMA stall the guest CPU while the bus scheduler advances the VDP, Z80 and audio clocks. The default still drains the transfer without accounting for its full elapsed time. Active display uses GPGX's per-line transfer budget; VBlank uses a single batch through the start of the last blanking line. The bridge temporarily translates VBlank-relative timestamps for the backend, then restores the runtime's clock origin.
+Call `bus_set_dma_line_timing(true)` to let 68000-source DMA stall the guest CPU while the bus scheduler advances the VDP, Z80 and audio clocks. DMA fill and copy also use the line scheduler: they keep the CPU running and expose the VDP busy flag until the scheduled end. The default still drains transfers without accounting for their full elapsed time. Active display uses GPGX's per-line transfer budget; VBlank uses a single batch through the start of the last blanking line. The bridge temporarily translates VBlank-relative timestamps for the backend, then restores the runtime's clock origin.
 
-`ctest --test-dir build -R dma_timing --output-on-failure` checks the legacy control, active and blanking budgets, wrapping into a new frame, deferred callbacks, final VRAM and fill/copy compatibility. This is not slot scheduling: data becomes visible at batch start, fill/copy still use the legacy completion path, and Z80 contention is not yet qualified.
+`ctest --test-dir build -R dma_timing --output-on-failure` checks the legacy control, active and blanking budgets, wrapping into a new frame, deferred callbacks, final VRAM and fill/copy compatibility. The line model is not slot scheduling: a batch's data becomes visible at batch start, and Z80 contention is not yet qualified.
 
 `bus_set_fifo_timing(true)` makes the scheduler account for line crossings before a stalled 68000 data-port write returns. Both modes use GPGX's existing FIFO slot table and charge the same stall; the default catches up at the next clock tick. The `bus_timing` test checks H32 and H40 with four unstalled writes followed by a stall on the current line and another that crosses into the next. Runtime traces record `cpu_wait` with `src: "vdp_fifo"` at the **end** of each observed wait, even when this option is off. This does not delay VRAM/CRAM visibility until a FIFO entry drains or implement exact mid-line rendering.
 
@@ -62,9 +62,11 @@ Set `GENRECOMP_VDP_TIMING=1` when launching a recomp to enable both options. For
 
 All runtime columns use timed 68000 instructions. The reference trace does not separately expose FIFO waits; the DMA durations include the command instruction itself. These are integration measurements, not console baselines.
 
+Use `--local-dma` instead of `--vdp-burst` for an active-display VRAM fill and copy probe. It checks that first status reads report busy with VDP timing on and clear with it off, that the CPU can poll while the transfers run, and that the final fill and copy byte patterns match the reference. In NTSC/H32 the option changed trigger-to-done times from 588/588 to **10,822/41,524** mclk (reference 10,976/41,412); in PAL/H40 the timed results were **9,870/37,002** mclk (reference 9,786/37,058). These totals include software polling.
+
 ## Next hardware milestones
 
 1. Expand timing to more opcodes, starting with data-dependent shifts and multiply/divide. Then validate placement of fetch, operand, dummy and stack beats, with bus-refresh waits kept distinct from nominal CPU cycles.
 2. Measure the H/V transitions and split IRQ assertion from acceptance on a common device timeline. Model real IRQ entry and stack-frame return, plus shared Z80 bus waits. The existing IRQ adapter and scanline scheduling do not implement these timings.
-3. Verify VDP waits against ROMs and hardware, schedule DMA fill/copy and individual transfer slots, and validate mid-line visibility. The ignored `test_roms/` directory may contain `VDPFIFOTesting`, `Direct-Color-DMA`, `vctest` and `cram flicker`; they are not required for CI.
+3. Verify VDP waits against ROMs and hardware, schedule individual transfer slots, and validate mid-line visibility. The ignored `test_roms/` directory may contain `VDPFIFOTesting`, `Direct-Color-DMA`, `vctest` and `cram flicker`; they are not required for CI.
 4. Qualify the original hardware build of *Overdrive*, then *Overdrive 2* in PAL/50 Hz. Compare GPGX for integration; use BlastEm as a second emulator and a named hardware revision for claims about the console. Capture actual mid-line effects and audio, not just boot or framebuffer output at the end of a frame. See [Kabuto's hardware notes](https://plutiedev.com/mirror/kabuto-hardware-notes) for DMA/FIFO contention and board-specific effects.
