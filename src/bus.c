@@ -490,6 +490,10 @@ static void bus_account_lines(void)
             bus_apply_pending_viewport(); /* new frame: pending display change takes effect (see above) */
             vblank_line = bitmap.viewport.h > 0 ? bitmap.viewport.h : 224;
         }
+#ifdef GENRECOMP_GPGX_DMA_SLOTS
+        if (s_dma_slot_timing)
+            vdp_dma_slots_publish_window();
+#endif
         bus_dma_line(vblank_line);         /* opt-in; before the line is rendered, as in GPGX */
         genrecomp_line_entered(v_counter); /* the clock has entered this line */
         bus_account_hint(v_counter, vblank_line);
@@ -762,6 +766,21 @@ static void bus_vdp_write(uint32_t addr, unsigned value, void (*write)(unsigned,
 #endif
     }
     bus_trace_hint(hint_was, "hint_ie1");
+#ifdef GENRECOMP_GPGX_DMA_SLOTS
+    if (!s_in_tick && timed && s_dma_slot_timing && vdp_dma_slots_stalling())
+    {
+        int64_t start = s_tick_base + before;
+        do
+        {
+            uint32_t next = mcycles_vdp + vdp_dma_slots_next_phase();
+            if ((uint32_t)m68k.cycles < next)
+                m68k.cycles = next;
+            bus_account_lines();
+        } while (vdp_dma_slots_stalling());
+        if (g_timing_trace_on)
+            timing_trace_wait((unsigned)(s_tick_base + m68k.cycles - start), "vdp_dma68k");
+    }
+#endif
     bool fifo_wait = observe_fifo && m68k.cycles > before;
     if (fifo_wait && g_timing_trace_on)
         timing_trace_wait((unsigned)(m68k.cycles - before), "vdp_fifo");

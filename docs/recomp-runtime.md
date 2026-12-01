@@ -99,7 +99,7 @@ See [Timing validation](timing.md) for raw traces, the H/V fixture and timing li
 The default drains DMA after a VDP write without advancing through the full
 transfer. `GENRECOMP_VDP_TIMING=1` schedules GPGX batches instead: 68K-source DMA
 stalls the CPU, while fill and copy run alongside it. The experimental slot
-mode goes further for VRAM fill/copy only. See [VDP timing](timing.md#opt-in-vdp-timing)
+mode goes further for VRAM fill/copy and standard 68000-source transfers. See [VDP timing](timing.md#opt-in-vdp-timing)
 for configuration, supported cases, and remaining raster limitations.
 
 ## Display width (`genrecomp_end_frame`)

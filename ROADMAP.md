@@ -2,7 +2,7 @@
 
 ## Next
 
-- **Improve CPU/device timing.** The [timing trace and standalone H/V probe](docs/timing.md) now separate nominal instruction cycles from reference bus-refresh waits. Expand instruction coverage, validate bus/IRQ phases, and extend opt-in VDP slots to 68000-source DMA and shared-bus contention. The Titan demos still have translation blockers before native timing comparison.
+- **Improve CPU/device timing.** The [timing trace and standalone H/V probe](docs/timing.md) now separate nominal instruction cycles from reference bus-refresh waits. Expand instruction coverage, validate bus/IRQ phases, and validate opt-in VDP slots and refine shared-bus contention. The Titan demos still have translation blockers before native timing comparison.
 - **Hear the audio.** The Z80 and sound chips run and mix every frame, but
   nobody has listened to a windowed run yet, and `--record` writes video only.
   Add the audio track to `--record`.

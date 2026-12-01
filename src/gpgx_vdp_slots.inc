@@ -91,12 +91,25 @@ void genrecomp_gpgx_dma_slots_begin(unsigned cycles)
     dma_endCycles = cycles; /* dma_length keeps busy set; fill is no longer armed */
 }
 
-unsigned genrecomp_gpgx_dma_slot_after(unsigned phase, bool blank)
+bool genrecomp_gpgx_dma_68k_supported(void)
+{
+    return system_hw == SYSTEM_MD && !svp && (reg[23] >> 4) != 5 &&
+           (dma_type == 1 ? (code & 0x0F) == 1 : (code & 0x0F) == 3 || (code & 0x0F) == 5);
+}
+
+unsigned genrecomp_gpgx_dma_fifo_deadline(void)
+{
+    return fifo_cycles[(fifo_idx + 3) & 3];
+}
+
+unsigned genrecomp_gpgx_dma_slot_after(unsigned phase, bool blank, bool cpu_word)
 {
     unsigned width = reg[12] & 1;
     unsigned count = dma_timing[blank][width];
     if (blank)
     {
+        if (cpu_word)
+            count -= width ? 6 : 5; /* GPGX's CRAM/VSRAM word budget excludes refresh slots */
         /* No blanking slot table upstream. Use its per-line budget spread evenly. */
         unsigned slot = (phase * count) / MCYCLES_PER_LINE + 1;
         return (slot * MCYCLES_PER_LINE + count - 1) / count;
@@ -113,6 +126,36 @@ unsigned genrecomp_gpgx_dma_slot_after(unsigned phase, bool blank)
 uint8_t genrecomp_gpgx_dma_copy_read(void)
 {
     return READ_BYTE(vram, dma_src ^ 1);
+}
+
+static void finish_slot_dma(unsigned cycles)
+{
+    uint16 end = reg[21] + (reg[22] << 8) + reg[19] + (reg[20] << 8);
+    reg[21] = end & 0xff;
+    reg[22] = end >> 8;
+    reg[19] = reg[20] = 0;
+    dma_endCycles = cycles;
+}
+
+void genrecomp_gpgx_dma_68k_word(unsigned cycles)
+{
+    int saved_cycles = m68k.cycles;
+    m68k.cycles = cycles;
+    --dma_length; /* same ordering as vdp_dma_update */
+    dma_func[reg[23] >> 4](1);
+    if (!dma_length)
+    {
+        finish_slot_dma(cycles);
+        if ((zstate & 4) && Z80.cycles < cycles)
+            Z80.cycles = cycles;
+        zstate &= ~4;
+        if (cached_write >= 0)
+        {
+            vdp_68k_ctrl_w(cached_write);
+            cached_write = -1;
+        }
+    }
+    m68k.cycles = saved_cycles;
 }
 
 void genrecomp_gpgx_dma_slot_write(bool fill, uint8_t copy_byte, unsigned cycles)
@@ -136,11 +179,5 @@ void genrecomp_gpgx_dma_slot_write(bool fill, uint8_t copy_byte, unsigned cycles
     }
 
     if (!--dma_length)
-    {
-        uint16 end = reg[21] + (reg[22] << 8) + reg[19] + (reg[20] << 8);
-        reg[21] = end & 0xff;
-        reg[22] = end >> 8;
-        reg[19] = reg[20] = 0;
-        dma_endCycles = cycles;
-    }
+        finish_slot_dma(cycles);
 }

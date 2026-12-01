@@ -7,6 +7,9 @@
  * services the current line before changing its counters or calling the VDP. */
 void vdp_dma_slots_reset(void);
 bool vdp_dma_slots_pending(void);
+bool vdp_dma_slots_stalling(void);
+unsigned vdp_dma_slots_next_phase(void);
+void vdp_dma_slots_publish_window(void);
 void vdp_dma_slots_service(unsigned phase);
 void vdp_dma_slots_next_line(void);
 

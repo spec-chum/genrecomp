@@ -66,11 +66,13 @@ Use `--local-dma` instead of `--vdp-burst` for an active-display VRAM fill and c
 
 ## Experimental DMA slot visibility
 
-Build with `-DGENRECOMP_BUILD_DMA_SLOTS=ON`, then set `GENRECOMP_DMA_SLOTS=1` when launching the recomp. This includes the line timing and FIFO options above, but replaces eager batches for 68000-started **VRAM fill and VRAM copy**. The adapter hooks a build-directory copy of the pinned GPGX source; the submodule is unchanged and the reference never installs the hook.
+Build with `-DGENRECOMP_BUILD_DMA_SLOTS=ON`, then set `GENRECOMP_DMA_SLOTS=1` when launching the recomp. This includes line timing and FIFO stall accounting. It replaces eager batches for 68000-started **VRAM fill and copy**, and for standard Mega Drive **68000-source ROM/RAM DMA**. The adapter hooks a build-directory copy of the pinned GPGX source; the submodule is unchanged and the reference never installs the hook.
 
 - In active display, fill bytes become visible on individual GPGX H32/H40 table slots after two startup accesses. The initial CPU data-port seed word still uses the existing write path.
 - A copy latches the source byte on one access and writes the destination on the next. The latch survives scanline and frame boundaries. The CPU can continue running and the busy flag lasts through the final destination write.
-- Blanking slots are evenly distributed from the GPGX line budget, not a measured blanking slot table. Ordinary FIFO entry visibility, competing CPU/Z80 accesses, DMA starts by the Z80, CRAM/VSRAM fill, and mid-line rendering are not covered by the slot model. 68000-source DMA still uses line batches.
+- Blanking slots are evenly distributed from the GPGX line budget, not a measured blanking slot table. DMA starts by the Z80, CRAM/VSRAM fill, I/O sources, SVP and Mega CD remain on existing paths. Z80 scheduling is still scanline-based and does not order every bus transaction against VDP slots.
+
+For 68000-source transfers, the CPU is held through the last slot. VRAM words use two accesses; CRAM and VSRAM words use one. Source data is sampled at the word commit, not on a separate cartridge-bus phase. Earlier FIFO writes retain their ordering. The `--vdp-burst` ROM with `--verify-cpu-dma --verify-repeat` checks the final 32-word payload and the separate `vdp_dma68k` wait event. Measured trigger-instruction durations were 13,698 mclk in NTSC/H32 and 12,490 in PAL/H40, compared with 14,012 and 12,504 in GPGX's line-batch model.
 
 The native `dma_timing` test checks bytes immediately before and at slot boundaries, including a copy whose source changes after the read slot. Use `--verify-slots --verify-repeat` with the `--local-dma` ROM to also compare busy polling and final bytes. The observed slot-mode fill/copy times were 11,060/41,048 mclk (NTSC/H32) and 9,870/36,764 mclk (PAL/H40). GPGX uses batches and is not the oracle for individual slot timestamps.
 

@@ -17,10 +17,10 @@ endfunction()
 set(_vdp_entry "void vdp_dma_update(unsigned int cycles)\n{\n  int dma_cycles, dma_bytes;")
 _vdp_replace("${_vdp_entry}" "${_vdp_entry}
 
+  if (dma_length && genrecomp_gpgx_dma_hook && genrecomp_gpgx_dma_hook(cycles, dmafill))
+    return;
   if (dma_length)
-    genrecomp_gpgx_fifo_flush();
-  if (dma_length && dma_type >= 2 && genrecomp_gpgx_dma_hook && genrecomp_gpgx_dma_hook(cycles, dmafill))
-    return;")
+    genrecomp_gpgx_fifo_flush();")
 
 _vdp_replace("void vdp_reset(void)\n{\n  int i;" "void vdp_reset(void)\n{\n  int i;\n  genrecomp_gpgx_fifo_reset();")
 

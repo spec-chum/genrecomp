@@ -92,6 +92,28 @@ def vdp_burst(trace, labels):
     raise ValueError(f'{trace}: missing DMA/FIFO burst anchors')
 
 
+def cpu_dma_result(trace, labels):
+    trigger = labels['dma_trigger']
+    bus_tick = None
+    span = None
+    for _, event in read_trace(trace):
+        if event['pc'] != trigger:
+            continue
+        if event['event'] == 'w16' and event.get('addr') == 0xC00004 and event.get('value') == 0x80:
+            bus_tick = event['tick']
+        elif event['event'] == 'cpu_wait' and event.get('src') == 'vdp_dma68k':
+            span = event['mclk']
+            if bus_tick is None or span != event['tick'] - bus_tick or span < 3420:
+                raise ValueError(f'{trace}: unexpected slotted DMA wait: {event}')
+            break
+    if span is None:
+        raise ValueError(f'{trace}: missing slotted DMA wait')
+    state = (trace.parent / 'ram_000000.bin').read_bytes()
+    if struct.unpack_from('<32H', state, 0x10120) != tuple(range(0x100, 0x120)):
+        raise ValueError(f'{trace}: no expected ROM-to-VRAM payload')
+    return span
+
+
 def fifo_result(trace):
     writes = {}
     commits = []
@@ -171,14 +193,15 @@ def main():
     parser.add_argument('--verify-repeat', action='store_true', help='also check byte-for-byte trace determinism')
     parser.add_argument('--verify-slots', action='store_true', help='capture the experimental slot mode for --local-dma')
     parser.add_argument('--verify-fifo', action='store_true', help='capture deferral of the --vdp-burst data writes')
+    parser.add_argument('--verify-cpu-dma', action='store_true', help='capture slotted ROM-to-VRAM DMA in --vdp-burst')
     args = parser.parse_args()
     try:
         fixture = args.fixture.resolve()
         labels = json.loads((fixture / 'labels.json').read_text(encoding='utf-8'))
         if args.verify_slots and 'fill_trigger' not in labels:
             raise ValueError('--verify-slots requires a fixture built with --local-dma')
-        if args.verify_fifo and 'dma_trigger' not in labels:
-            raise ValueError('--verify-fifo requires a fixture built with --vdp-burst')
+        if (args.verify_fifo or args.verify_cpu_dma) and 'dma_trigger' not in labels:
+            raise ValueError('--verify-fifo/--verify-cpu-dma require a fixture built with --vdp-burst')
         rom = fixture / 'timing-hv.bin'
         output = Path(tempfile.mkdtemp(prefix='run-', dir=fixture))
         print(f'artifacts: {output}', flush=True)
@@ -270,6 +293,20 @@ def main():
                         if repeat.read_bytes() != fifo.read_bytes():
                             raise ValueError('timed-fifo: repeated trace was not identical')
                     print(f'PASS: 12 ordered FIFO commits; first/last write-to-slot {first}/{last} mclk')
+                if args.verify_cpu_dma:
+                    slot_dma = launch(args.timed, rom, output / 'timed-cpu-dma', 'runtime', dma_slots=True,
+                                      fifo_visibility=args.verify_fifo)
+                    samples(slot_dma.parent)
+                    wait = cpu_dma_result(slot_dma, labels)
+                    if args.verify_fifo:
+                        fifo_result(slot_dma)
+                    if args.verify_repeat:
+                        repeat = launch(args.timed, rom, output / 'timed-cpu-dma-repeat', 'runtime', dma_slots=True,
+                                        fifo_visibility=args.verify_fifo)
+                        if repeat.read_bytes() != slot_dma.read_bytes():
+                            raise ValueError('timed-cpu-dma: repeated trace was not identical')
+                    trigger_ticks, _ = vdp_burst(slot_dma, labels)
+                    print(f'PASS: slotted ROM-to-VRAM DMA, {wait} mclk wait, {trigger_ticks} mclk trigger duration')
     except (OSError, ValueError, KeyError, struct.error, subprocess.TimeoutExpired) as exc:
         print(f'timing probe: {exc}', file=sys.stderr)
         return 2

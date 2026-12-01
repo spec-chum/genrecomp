@@ -31,10 +31,10 @@
  *   irq_clear       level, src  the request at level is withdrawn (ref only)
  *   irq_accept      level       the CPU takes the interrupt (before the vector fetch)
  *   fifo_commit     slot_tick, code, addr, value  deferred FIFO word; tick is the observation time
- *   cpu_wait        mclk, src   derived GPGX "refresh" wait at fetch (ref), or "vdp_fifo" at wait end (runtime)
- *   vblank          VDP VBlank flag set at the VBlank line crossing (runtime only)
- *   vblank_deliver  the runtime VBlank callback starts running (runtime only)
- *   trace_end       reason ("limit" | "exit"), events (records written, excluding begin/end)
+ *   cpu_wait        mclk, src   derived GPGX "refresh" wait at fetch (ref), or "vdp_fifo"/"vdp_dma68k" at wait end
+ * (runtime) vblank          VDP VBlank flag set at the VBlank line crossing (runtime only) vblank_deliver  the runtime
+ * VBlank callback starts running (runtime only) trace_end       reason ("limit" | "exit"), events (records written,
+ * excluding begin/end)
  *
  * The tick of a bus record is the clock the device handler observed: the runtime charges each beat before
  * the handler runs; the interpreter charges cycles at instruction end, so its beats share a tick. Ticks are

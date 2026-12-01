@@ -111,7 +111,8 @@ void bus_set_vblank_callback(bus_vblank_callback_t cb);
  * A configuration setting: kept across bus_insn_reset(). Do not change it from inside a bus handler. */
 void bus_set_dma_line_timing(bool enabled);
 
-/* Experimental VRAM fill/copy slot model. Enabling also selects line timing
+/* Experimental VDP slot model for standard 68K-source DMA and VRAM fill/copy.
+ * Enabling also selects line timing
  * for other DMA kinds. Returns false if this build lacks the slot adapter. */
 bool bus_set_dma_slot_timing(bool enabled);
 

@@ -10,7 +10,10 @@
 extern bool (*genrecomp_gpgx_dma_hook)(unsigned cycles, int fill_start);
 bool genrecomp_gpgx_dma_vram_supported(bool fill);
 void genrecomp_gpgx_dma_slots_begin(unsigned cycles);
-unsigned genrecomp_gpgx_dma_slot_after(unsigned phase, bool blank);
+bool genrecomp_gpgx_dma_68k_supported(void);
+unsigned genrecomp_gpgx_dma_fifo_deadline(void);
+unsigned genrecomp_gpgx_dma_slot_after(unsigned phase, bool blank, bool cpu_word);
+void genrecomp_gpgx_dma_68k_word(unsigned cycles);
 uint8_t genrecomp_gpgx_dma_copy_read(void);
 void genrecomp_gpgx_dma_slot_write(bool fill, uint8_t copy_byte, unsigned cycles);
 

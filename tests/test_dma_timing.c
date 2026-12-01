@@ -85,6 +85,8 @@ extern unsigned g_bus_test_audio_flushes;
 static const char *scenario = "";
 #ifdef GENRECOMP_GPGX_DMA_SLOTS
 static bool s_test_slots;
+static unsigned s_read_phases[8];
+static bool s_read_check_vram;
 #endif
 static uint16_t vectors[128];
 static unsigned words_on_line[313];
@@ -97,6 +99,16 @@ static uint16_t pattern(unsigned word)
 
 static unsigned source_read16(unsigned address)
 {
+#ifdef GENRECOMP_GPGX_DMA_SLOTS
+    if (s_test_slots && words_read < sizeof s_read_phases / sizeof s_read_phases[0])
+        s_read_phases[words_read] = m68k.cycles - mcycles_vdp;
+    if (s_read_check_vram)
+    {
+        CHECK(*(uint16 *)&vram[2 * words_read] == 0);
+        if (words_read)
+            CHECK(*(uint16 *)&vram[2 * (words_read - 1)] == pattern(words_read - 1));
+    }
+#endif
     words_read++;
     words_on_line[v_counter]++;
     delivered_during_dma += vblanks + hints;
@@ -724,6 +736,42 @@ static void reach(unsigned line, unsigned phase)
     bus_sync_reset_clock();
 }
 
+static void test_68k_slot_visibility(void)
+{
+    s_test_slots = true;
+    s_read_check_vram = true;
+    dma_start(true, "slotted 68k VRAM", 10, 128, SOURCE, 3, 0x4000);
+    check_clock(10, 1460);
+    CHECK(words_read == 3 && s_read_phases[0] == 820 && s_read_phases[1] == 1076 && s_read_phases[2] == 1460);
+    check_vram(3);
+    dma_start(true, "slotted 68k VRAM across frame", 261, 3379, SOURCE, 2, 0x4000);
+    check_clock(0, 948);
+    CHECK(words_on_line[261] == 0 && words_on_line[0] == 2 && s_read_phases[0] == 352 && s_read_phases[1] == 948);
+    check_vram(2);
+    s_read_check_vram = false;
+
+    dma_start(true, "slotted 68k CRAM", 10, 128, SOURCE, 3, 0xC000);
+    check_clock(10, 948);
+    CHECK(words_read == 3 && s_read_phases[0] == 352 && s_read_phases[1] == 820 && s_read_phases[2] == 948);
+    CHECK(*(uint16 *)&cram[0] == ((pattern(0) & 0xE00) >> 3 | (pattern(0) & 0x0E0) >> 2 | (pattern(0) & 0x00E) >> 1));
+
+    setup("slotted 68k waits for older FIFO data", true, 10, 0);
+    CHECK(bus_set_fifo_visibility(true));
+    dma_prepare(SOURCE, 1);
+    bus_write16(CTRL, 0x4200);
+    bus_write16(CTRL, 0);
+    m68k.cycles = at(10, 100);
+    bus_write16(DATA, 0xA55A);
+    CHECK(*(uint16 *)&vram[0x200] == 0);
+    bus_write16(CTRL, 0x4000);
+    bus_write16(CTRL, 0x0080);
+    check_clock(10, 1076); /* FIFO at 820, DMA at the second following access */
+    CHECK(*(uint16 *)&vram[0x200] == 0xA55A && *(uint16 *)&vram[0] == pattern(0));
+    CHECK(bus_set_fifo_visibility(false));
+    CHECK(bus_set_dma_slot_timing(false));
+    s_test_slots = false;
+}
+
 static void test_slot_visibility(void)
 {
     s_test_slots = true;
@@ -805,6 +853,7 @@ int main(void)
     test_blanking_fill_and_copy();
 #ifdef GENRECOMP_GPGX_DMA_SLOTS
     test_slot_visibility();
+    test_68k_slot_visibility();
 #endif
     puts("DMA default, line batches, VBlank origin, deferred delivery, long writes, fill and copy passed");
     return 0;
