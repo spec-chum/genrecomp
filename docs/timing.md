@@ -51,6 +51,17 @@ Call `bus_set_dma_line_timing(true)` to let 68000-source DMA stall the guest CPU
 
 `ctest --test-dir build -R dma_timing --output-on-failure` checks the legacy control, active and blanking budgets, wrapping into a new frame, deferred callbacks, final VRAM and fill/copy compatibility. This is not slot scheduling: data becomes visible at batch start, fill/copy still use the legacy completion path, and Z80 contention is not yet qualified.
 
+`bus_set_fifo_timing(true)` makes the scheduler account for line crossings before a stalled 68000 data-port write returns. Both modes use GPGX's existing FIFO slot table and charge the same stall; the default catches up at the next clock tick. The `bus_timing` test checks H32 and H40 with four unstalled writes followed by a stall on the current line and another that crosses into the next. Runtime traces record `cpu_wait` with `src: "vdp_fifo"` at the **end** of each observed wait, even when this option is off. This does not delay VRAM/CRAM visibility until a FIFO entry drains or implement exact mid-line rendering.
+
+Set `GENRECOMP_VDP_TIMING=1` when launching a recomp to enable both options. For a repeatable comparison, run the H/V fixture steps above in a separate directory and add `--vdp-burst` to the builder. It prepends an active-display 32-word ROM-to-VRAM DMA and 12 CPU data writes. The runner automatically adds an opt-in capture, checks for the multi-line DMA stall and positive FIFO waits, and reports the interpreter's trigger-instruction duration separately:
+
+| Region / width | VDP timing off | VDP timing on | GPGX reference | Runtime FIFO waits (on) |
+| --- | ---: | ---: | ---: | ---: |
+| NTSC / H32 | 388 mclk | 14,068 mclk | 14,012 mclk | 7 / 1,696 mclk |
+| PAL / H40 | 386 mclk | 12,546 mclk | 12,504 mclk | 5 / 1,406 mclk |
+
+All runtime columns use timed 68000 instructions. The reference trace does not separately expose FIFO waits; the DMA durations include the command instruction itself. These are integration measurements, not console baselines.
+
 ## Next hardware milestones
 
 1. Expand timing to more opcodes, starting with data-dependent shifts and multiply/divide. Then validate placement of fetch, operand, dummy and stack beats, with bus-refresh waits kept distinct from nominal CPU cycles.

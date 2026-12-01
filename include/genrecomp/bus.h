@@ -100,6 +100,10 @@ void bus_set_vblank_callback(bus_vblank_callback_t cb);
  * A configuration setting: kept across bus_insn_reset(). Do not change it from inside a bus handler. */
 void bus_set_dma_line_timing(bool enabled);
 
+/* Opt in to accounting for any line crossings before a stalled 68K VDP data write returns.
+ * GPGX computes the FIFO stall in both modes. Default: false, catch up at the next bus tick. */
+void bus_set_fifo_timing(bool enabled);
+
 /* ---- Opt-in instruction intervals (runtime pilot; legacy behaviour when unused) ----
  *
  * Without these calls every data beat advances the clock by 28 master clocks and may run the

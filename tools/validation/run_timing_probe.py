@@ -16,10 +16,11 @@ TRACE_LIMIT = 12000
 CPU_LOOP_TICKS = 152 * 7
 
 
-def launch(executable, rom, directory, side):
+def launch(executable, rom, directory, side, *, vdp_timing=False):
     directory.mkdir()
     trace = directory / 'trace.jsonl'
-    env = dict(os.environ, GENRECOMP_TIMING_TRACE=str(trace), GENRECOMP_TIMING_TRACE_LIMIT=str(TRACE_LIMIT))
+    env = dict(os.environ, GENRECOMP_TIMING_TRACE=str(trace), GENRECOMP_TIMING_TRACE_LIMIT=str(TRACE_LIMIT),
+               GENRECOMP_VDP_TIMING='1' if vdp_timing else '0')
     with (directory / 'run.log').open('wb') as log:
         result = subprocess.run([str(executable.resolve()), '--headless', '--frames', '1',
                                  '--ram-dump', f'{directory}:1', str(rom)], env=env, timeout=45,
@@ -62,6 +63,28 @@ def loop_ticks(trace, labels, *, nominal=False):
         elif start is not None and event['pc'] == labels['cycle_end']:
             return event['tick'] - start
     raise ValueError(f'{trace}: missing loop anchors')
+
+
+def vdp_burst(trace, labels):
+    start = elapsed = last_write = None
+    waits = []
+    for _, event in read_trace(trace):
+        if event['event'] == 'insn':
+            if event['pc'] == labels['dma_trigger'] and start is None:
+                start = event['tick']
+            elif event['pc'] == labels['dma_return'] and start is not None:
+                elapsed = event['tick'] - start
+            elif event['pc'] == labels['cycle_start'] and elapsed is not None:
+                return elapsed, waits
+        elif elapsed is not None and event['event'] == 'w16' and event.get('addr') == 0xC00000:
+            last_write = event
+        elif elapsed is not None and event['event'] == 'cpu_wait' and event.get('src') == 'vdp_fifo':
+            if (last_write is None or event['pc'] != last_write['pc'] or
+                    event['tick'] - last_write['tick'] != event['mclk'] or event['mclk'] <= 0):
+                raise ValueError(f'{trace}: FIFO wait is not paired with its data write')
+            waits.append(event['mclk'])
+            last_write = None
+    raise ValueError(f'{trace}: missing DMA/FIFO burst anchors')
 
 
 def startup_phase(trace):
@@ -145,6 +168,21 @@ def main():
             print(f'FAIL: unexpected H/V read / instruction-end placement: {polls}', file=sys.stderr)
             return 1
         print('PASS: timed H/V read completes at +84 mclk, instruction ends at +112 mclk')
+
+        if 'dma_trigger' in labels:
+            trace = launch(args.timed, rom, output / 'timed-vdp', 'runtime', vdp_timing=True)
+            samples(trace.parent)
+            reference, _ = vdp_burst(traces['reference'], labels)
+            legacy, _ = vdp_burst(traces['timed'], labels)
+            timed, waits = vdp_burst(trace, labels)
+            if timed - legacy < 3420 or not waits:
+                raise ValueError(f'expected a multi-line DMA stall and positive FIFO waits: {legacy}, {timed}, {waits}')
+            if args.verify_repeat:
+                repeat = launch(args.timed, rom, output / 'timed-vdp-repeat', 'runtime', vdp_timing=True)
+                if repeat.read_bytes() != trace.read_bytes():
+                    raise ValueError('timed-vdp: repeated trace was not identical')
+            print(f'PASS: DMA trigger duration {legacy} -> {timed} mclk (reference {reference}); '
+                  f'{len(waits)} FIFO waits ({sum(waits)} mclk total)')
     except (OSError, ValueError, KeyError, struct.error, subprocess.TimeoutExpired) as exc:
         print(f'timing probe: {exc}', file=sys.stderr)
         return 2

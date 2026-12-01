@@ -244,6 +244,12 @@ static void bus_account_hint(int line, int vblank_line)
  * Data port writes (FIFO stalls, fill start) are deliberately not bracketed.
  * ================================================================ */
 static bool s_dma_line_timing;
+static bool s_fifo_timing;
+
+void bus_set_fifo_timing(bool enabled)
+{
+    s_fifo_timing = enabled;
+}
 
 void bus_set_dma_line_timing(bool enabled)
 {
@@ -541,7 +547,7 @@ static void bus_trace_irq(m68k_irq_trace_t kind, uint8_t level)
 
 void bus_timing_trace_open(void)
 {
-    if (timing_trace_open("runtime", bus_trace_clock, "\"irq_clear\",\"cpu_wait\""))
+    if (timing_trace_open("runtime", bus_trace_clock, "\"irq_clear\""))
         g_m68k_irq_trace = bus_trace_irq;
 }
 
@@ -576,7 +582,10 @@ static void bus_finish_dma(void)
 static void bus_vdp_write(uint32_t addr, unsigned value, void (*write)(unsigned, unsigned))
 {
     bool hint_was = g_timing_trace_on && bus_hint_asserted();
-    bool timed = s_dma_line_timing && (addr & 0xE700FC) == 0xC00004;
+    unsigned port = addr & 0xE700FC;
+    bool timed = s_dma_line_timing && port == 0xC00004;
+    bool observe_fifo = (s_fifo_timing || g_timing_trace_on) && port == 0xC00000;
+    int before = m68k.cycles;
     if (timed)
     {
         bus_dma_frame_t frame = bus_dma_frame_enter();
@@ -588,7 +597,11 @@ static void bus_vdp_write(uint32_t addr, unsigned value, void (*write)(unsigned,
         write(addr, value);
     }
     bus_trace_hint(hint_was, "hint_ie1");
-    if (timed && (uint32_t)m68k.cycles >= mcycles_vdp)
+    bool fifo_wait = observe_fifo && m68k.cycles > before;
+    if (fifo_wait && g_timing_trace_on)
+        timing_trace_wait((unsigned)(m68k.cycles - before), "vdp_fifo");
+    if (!s_in_tick && (timed || (s_fifo_timing && fifo_wait)) && m68k.cycles >= 0 &&
+        (uint32_t)m68k.cycles >= mcycles_vdp && (uint32_t)m68k.cycles - mcycles_vdp >= MCYCLES_PER_LINE)
         bus_account_lines();
     bus_finish_dma();
 }

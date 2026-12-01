@@ -30,7 +30,7 @@
  *   irq_assert      level, src  an interrupt request becomes visible at this tick
  *   irq_clear       level, src  the request at level is withdrawn (ref only)
  *   irq_accept      level       the CPU takes the interrupt (before the vector fetch)
- *   cpu_wait        mclk, src   derived GPGX refresh wait at the instruction's fetch (ref only)
+ *   cpu_wait        mclk, src   derived GPGX "refresh" wait at fetch (ref), or "vdp_fifo" at wait end (runtime)
  *   vblank          VDP VBlank flag set at the VBlank line crossing (runtime only)
  *   vblank_deliver  the runtime VBlank callback starts running (runtime only)
  *   trace_end       reason ("limit" | "exit"), events (records written, excluding begin/end)

@@ -422,6 +422,49 @@ static void check_hv_phase(void)
     }
 }
 
+/* Six VRAM writes late in an active line. Four enter the FIFO, the fifth waits for the
+ * last in-line slot, and the sixth stalls across the line boundary. Values are the H32/H40
+ * slot clocks rounded up to a 7-master-clock CPU boundary, not measured cycle totals. */
+static void check_fifo_stalls(bool timed)
+{
+    static const unsigned fifth[] = {3374, 3381};
+    static const unsigned sixth[] = {3934, 4242};
+    scenario = timed ? "vdp-fifo-timed" : "vdp-fifo-legacy";
+    bus_set_fifo_timing(timed);
+    system_hw = SYSTEM_MD;
+    vdp_pal = 0;
+    for (k_cur = 0; k_cur < 2; k_cur++)
+    {
+        reset_world();
+        vdp_reset();
+        memset(fifo_cycles, 0, sizeof fifo_cycles);
+        zstate = 0;
+        m68k.memory_map[0xC0].write16 = vdp_write_word;
+        vdp_68k_ctrl_w(0x8004);
+        vdp_68k_ctrl_w(0x8144);
+        vdp_68k_ctrl_w(k_cur ? 0x8C81 : 0x8C00);
+        vdp_68k_ctrl_w(0x8F02);
+        vdp_68k_ctrl_w(0x4000); /* VRAM write, address 0 */
+        vdp_68k_ctrl_w(0x0000);
+        status &= ~8;
+        v_counter = 10;
+        m68k.cycles = 3200;
+        for (unsigned i = 1; i <= 4; ++i)
+        {
+            bus_write16(0xC00000, (uint16_t)i);
+            CHECK(m68k.cycles == 3200 + 28 * i);
+        }
+        bus_write16(0xC00000, 5);
+        CHECK(m68k.cycles == fifth[k_cur]);
+        bus_write16(0xC00000, 6);
+        CHECK(m68k.cycles == sixth[k_cur]);
+        CHECK(v_counter == (timed ? 11 : 10));
+        CHECK(mcycles_vdp == (timed ? 3420 : 0));
+        (void)bus_read16(SRC);
+        CHECK(v_counter == 11 && mcycles_vdp == 3420);
+    }
+}
+
 int main(void)
 {
     install(0x00);
@@ -585,6 +628,8 @@ int main(void)
     CHECK(re_cb_seq < re_dest_seq && re_dest_seq < re_alias_seq);
 
     check_hv_phase();
+    check_fifo_stalls(false);
+    check_fifo_stalls(true);
     printf("test_bus_timing: all scenarios passed\n");
     return 0;
 }

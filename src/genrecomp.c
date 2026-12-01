@@ -92,6 +92,12 @@ bool genrecomp_load_rom(const char *path)
     /* Hard reset everything */
     system_reset();
     bus_insn_reset();
+    const char *vdp_timing = getenv("GENRECOMP_VDP_TIMING");
+    if (vdp_timing && !strcmp(vdp_timing, "1"))
+    {
+        bus_set_dma_line_timing(true);
+        bus_set_fifo_timing(true);
+    }
 
     /* Re-point bitmap after reset */
     bitmap.data = (uint8 *)s_bitmap_data;

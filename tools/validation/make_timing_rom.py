@@ -17,7 +17,7 @@ WORK_RAM = 0xFF0000
 HV_PORT = 0xC00008
 
 
-def build_rom(*, pal=False, h40=False):
+def build_rom(*, pal=False, h40=False, vdp_burst=False):
     rom = bytearray(ROM_SIZE)
     pc = ENTRY
     labels = {}
@@ -56,6 +56,18 @@ def build_rom(*, pal=False, h40=False):
     for value in (0x8004, 0x8104, 0x8C81 if h40 else 0x8C00):  # IRQs/display off, Mode 5, width
         emit(0x33FC, value, 0x00C0, 0x0004)  # move.w #value,$c00004.l
 
+    if vdp_burst:
+        # Active display, 32 words from ROM $000400 to VRAM, then 12 CPU writes.
+        for value in (0x8154, 0x8F02, 0x9320, 0x9400, 0x9500, 0x9602, 0x9700, 0x4000):
+            emit(0x33FC, value, 0x00C0, 0x0004)
+        mark('dma_trigger')
+        emit(0x33FC, 0x0080, 0x00C0, 0x0004)
+        mark('dma_return')
+        emit(0x33FC, 0x4200, 0x00C0, 0x0004, 0x33FC, 0, 0x00C0, 0x0004)
+        for value in range(12):
+            emit(0x33FC, 0x1200 + value, 0x00C0, 0x0000)
+        emit(0x33FC, 0x8104, 0x00C0, 0x0004)  # blank again for H/V sampling
+
     mark('cycle_start')
     emit(0x7000, 0x7209)                     # moveq #0,d0; moveq #9,d1
     mark('cycle_loop')
@@ -80,6 +92,9 @@ def build_rom(*, pal=False, h40=False):
     emit(0x3039, HV_PORT >> 16, HV_PORT & 0xFFFF)   # move.w $c00008.l,d0
     branch(0x6000, 'idle')                   # bra.s idle (keeps time advancing even in legacy mode)
     end = pc
+    if vdp_burst:
+        assert end <= 0x400
+        struct.pack_into('>32H', rom, 0x400, *range(0x100, 0x120))
 
     for address, opcode, label in branches:
         displacement = labels[label] - (address + 2)
@@ -101,9 +116,10 @@ def main():
     parser.add_argument('output', type=Path)
     parser.add_argument('--pal', action='store_true', help='choose PAL/50 Hz in the ROM region header')
     parser.add_argument('--h40', action='store_true', help='select H40 instead of H32 in the VDP')
+    parser.add_argument('--vdp-burst', action='store_true', help='prepend an active-display DMA and FIFO burst')
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
-    rom, config, labels = build_rom(pal=args.pal, h40=args.h40)
+    rom, config, labels = build_rom(pal=args.pal, h40=args.h40, vdp_burst=args.vdp_burst)
     (args.output / 'timing-hv.bin').write_bytes(rom)
     (args.output / 'recomp.json').write_text(json.dumps(config, indent=2) + '\n', encoding='utf-8')
     (args.output / 'labels.json').write_text(json.dumps(labels, indent=2) + '\n', encoding='utf-8')

@@ -84,6 +84,12 @@ class TimingRomTests(unittest.TestCase):
         self.assertEqual(rom[labels['hv_poll']:labels['hv_poll'] + 6].hex(), '323900c00008')
         self.assertEqual(rom[labels['sample_done']:labels['sample_done'] + 8].hex(), '33fc600d00ff0002')
 
+    def test_vdp_burst_anchors_and_dma_source(self):
+        rom, config, labels = build_rom(vdp_burst=True)
+        self.assertEqual(rom[labels['dma_trigger']:labels['dma_return']].hex(), '33fc008000c00004')
+        self.assertLessEqual(int(config['code_ranges'][0][1], 16), 0x400)
+        self.assertEqual(struct.unpack_from('>32H', rom, 0x400), tuple(range(0x100, 0x120)))
+
     def test_pal_h40_variant(self):
         rom, _, labels = build_rom(pal=True, h40=True)
         self.assertEqual(rom[0x1F0:0x200].strip(), b'E')
