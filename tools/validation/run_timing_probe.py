@@ -16,19 +16,22 @@ TRACE_LIMIT = 12000
 CPU_LOOP_TICKS = 152 * 7
 
 
-def launch(executable, rom, directory, side, *, vdp_timing=False, dma_slots=False):
+def launch(executable, rom, directory, side, *, vdp_timing=False, dma_slots=False, fifo_visibility=False):
     directory.mkdir()
     trace = directory / 'trace.jsonl'
     env = dict(os.environ, GENRECOMP_TIMING_TRACE=str(trace), GENRECOMP_TIMING_TRACE_LIMIT=str(TRACE_LIMIT),
-               GENRECOMP_VDP_TIMING='1' if vdp_timing else '0', GENRECOMP_DMA_SLOTS='1' if dma_slots else '0')
+               GENRECOMP_VDP_TIMING='1' if vdp_timing else '0', GENRECOMP_DMA_SLOTS='1' if dma_slots else '0',
+               GENRECOMP_FIFO_VISIBILITY='1' if fifo_visibility else '0')
     with (directory / 'run.log').open('wb') as log:
         result = subprocess.run([str(executable.resolve()), '--headless', '--frames', '1',
                                  '--ram-dump', f'{directory}:1', str(rom)], env=env, timeout=45,
                                 stdout=log, stderr=subprocess.STDOUT)
     if result.returncode:
         raise ValueError(f'{executable}: exit {result.returncode}; see {directory / "run.log"}')
-    if dma_slots and b'GENRECOMP_DMA_SLOTS requires' in (directory / 'run.log').read_bytes():
-        raise ValueError('DMA slot probe requires a runtime built with -DGENRECOMP_BUILD_DMA_SLOTS=ON')
+    if dma_slots or fifo_visibility:
+        log_data = (directory / 'run.log').read_bytes()
+        if any(f'{name} requires'.encode() in log_data for name in ('GENRECOMP_DMA_SLOTS', 'GENRECOMP_FIFO_VISIBILITY')):
+            raise ValueError('slot probes require a runtime built with -DGENRECOMP_BUILD_DMA_SLOTS=ON')
     records = read_trace(trace)
     _, begin = next(records, (0, {}))
     if (begin.get('event'), begin.get('schema'), begin.get('side')) != ('trace_begin', 1, side):
@@ -89,6 +92,28 @@ def vdp_burst(trace, labels):
     raise ValueError(f'{trace}: missing DMA/FIFO burst anchors')
 
 
+def fifo_result(trace):
+    writes = {}
+    commits = []
+    for _, event in read_trace(trace):
+        value = event.get('value', -1)
+        if event['event'] == 'w16' and event.get('addr') == 0xC00000 and 0x1200 <= value < 0x120C:
+            writes[value] = event['tick']
+        elif event['event'] == 'fifo_commit':
+            index = len(commits)
+            slot = event['slot_tick']
+            if ((event['code'], event['addr'], value) != (1, 0x200 + index * 2, 0x1200 + index) or
+                    not writes.get(value, slot) < slot <= event['tick'] or (commits and slot <= commits[-1])):
+                raise ValueError(f'{trace}: inconsistent FIFO commit: {event}')
+            commits.append(slot)
+    if len(commits) != 12:
+        raise ValueError(f'{trace}: expected 12 FIFO commits, got {len(commits)}')
+    state = (trace.parent / 'ram_000000.bin').read_bytes()
+    if struct.unpack_from('<12H', state, 0x10120 + 0x200) != tuple(range(0x1200, 0x120C)):
+        raise ValueError(f'{trace}: final VRAM does not contain the FIFO burst')
+    return commits[0] - writes[0x1200], commits[-1] - writes[0x120B]
+
+
 def local_dma_result(trace, labels, *, busy):
     state = (trace.parent / 'ram_000000.bin').read_bytes()
     statuses = struct.unpack_from('<2H', state, 0x20)
@@ -145,12 +170,15 @@ def main():
     parser.add_argument('--timed', type=Path, required=True, help='emitted probe with trace and timing on')
     parser.add_argument('--verify-repeat', action='store_true', help='also check byte-for-byte trace determinism')
     parser.add_argument('--verify-slots', action='store_true', help='capture the experimental slot mode for --local-dma')
+    parser.add_argument('--verify-fifo', action='store_true', help='capture deferral of the --vdp-burst data writes')
     args = parser.parse_args()
     try:
         fixture = args.fixture.resolve()
         labels = json.loads((fixture / 'labels.json').read_text(encoding='utf-8'))
         if args.verify_slots and 'fill_trigger' not in labels:
             raise ValueError('--verify-slots requires a fixture built with --local-dma')
+        if args.verify_fifo and 'dma_trigger' not in labels:
+            raise ValueError('--verify-fifo requires a fixture built with --vdp-burst')
         rom = fixture / 'timing-hv.bin'
         output = Path(tempfile.mkdtemp(prefix='run-', dir=fixture))
         print(f'artifacts: {output}', flush=True)
@@ -231,6 +259,17 @@ def main():
                     raise ValueError(f'expected a multi-line DMA stall and positive FIFO waits: {legacy}, {timed}, {waits}')
                 print(f'PASS: DMA trigger duration {legacy} -> {timed} mclk (reference {reference}); '
                       f'{len(waits)} FIFO waits ({sum(waits)} mclk total)')
+                if args.verify_fifo:
+                    fifo = launch(args.timed, rom, output / 'timed-fifo', 'runtime', vdp_timing=True,
+                                  fifo_visibility=True)
+                    samples(fifo.parent)
+                    first, last = fifo_result(fifo)
+                    if args.verify_repeat:
+                        repeat = launch(args.timed, rom, output / 'timed-fifo-repeat', 'runtime', vdp_timing=True,
+                                        fifo_visibility=True)
+                        if repeat.read_bytes() != fifo.read_bytes():
+                            raise ValueError('timed-fifo: repeated trace was not identical')
+                    print(f'PASS: 12 ordered FIFO commits; first/last write-to-slot {first}/{last} mclk')
     except (OSError, ValueError, KeyError, struct.error, subprocess.TimeoutExpired) as exc:
         print(f'timing probe: {exc}', file=sys.stderr)
         return 2

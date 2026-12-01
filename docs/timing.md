@@ -74,6 +74,18 @@ Build with `-DGENRECOMP_BUILD_DMA_SLOTS=ON`, then set `GENRECOMP_DMA_SLOTS=1` wh
 
 The native `dma_timing` test checks bytes immediately before and at slot boundaries, including a copy whose source changes after the read slot. Use `--verify-slots --verify-repeat` with the `--local-dma` ROM to also compare busy polling and final bytes. The observed slot-mode fill/copy times were 11,060/41,048 mclk (NTSC/H32) and 9,870/36,764 mclk (PAL/H40). GPGX uses batches and is not the oracle for individual slot timestamps.
 
+## Experimental FIFO data visibility
+
+With the same slot-enabled build, set `GENRECOMP_FIFO_VISIBILITY=1` to defer active-display Mode 5 writes to VRAM, CRAM and VSRAM. GPGX still computes FIFO status and CPU stalls. The data word, destination and address increment are recorded at acceptance, but the memory, palette and sprite-cache effects happen at the scheduled drain slot. The test checks VRAM byte swapping, CRAM and VSRAM writes, and a full-FIFO stall across a scanline.
+
+Run the `--vdp-burst` ROM with `--verify-fifo --verify-repeat`. Runtime `fifo_commit` records have both `slot_tick` (the modeled drain time) and `tick` (when the CPU-driven scheduler observed it, which can be later). Both NTSC/H32 and PAL/H40 probes produce 12 ordered commits with the expected final bytes. The reference does not expose FIFO commit events.
+
+This does not implement VDP read-side FIFO waits, FIFO arbitration with DMA or the Z80, or new mid-line rendering. Ordinary blanking writes and fill seed writes keep the eager path. Where the modes meet, pending writes flush before DMA or another eager data write so writes are not reordered; those flushes are not slot-timed.
+
+## Overdrive checkpoint
+
+At `9faec02`, the PAL hardware build of *Overdrive* and PAL *Overdrive 2* both ran 600 reference frames and produced repeatable bounded traces. Neither produces a native build yet: the first ROM has ASCII-art TRAP entries and, after omitting them, a decode overlap at `$000242`; the second has a decode overlap at `$0003E6` and uses the SSF mapper. Static discovery also misses RTS-based transfers in the first ROM. These are translation blockers, not evidence of a timing regression or a pass.
+
 ## Next hardware milestones
 
 1. Expand timing to more opcodes, starting with data-dependent shifts and multiply/divide. Then validate placement of fetch, operand, dummy and stack beats, with bus-refresh waits kept distinct from nominal CPU cycles.

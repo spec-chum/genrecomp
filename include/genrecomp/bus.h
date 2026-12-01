@@ -119,6 +119,9 @@ bool bus_set_dma_slot_timing(bool enabled);
  * GPGX computes the FIFO stall in both modes. Default: false, catch up at the next bus tick. */
 void bus_set_fifo_timing(bool enabled);
 
+/* Delay supported active-display Mode 5 writes until their FIFO slot. */
+bool bus_set_fifo_visibility(bool enabled);
+
 /* ---- Opt-in instruction intervals (runtime pilot; legacy behaviour when unused) ----
  *
  * Without these calls every data beat advances the clock by 28 master clocks and may run the

@@ -108,6 +108,10 @@ bool genrecomp_load_rom(const char *path)
             fprintf(stderr, "genrecomp: GENRECOMP_DMA_SLOTS requires -DGENRECOMP_BUILD_DMA_SLOTS=ON\n");
     }
 
+    const char *fifo_visibility = getenv("GENRECOMP_FIFO_VISIBILITY");
+    if (fifo_visibility && !strcmp(fifo_visibility, "1") && !bus_set_fifo_visibility(true))
+        fprintf(stderr, "genrecomp: GENRECOMP_FIFO_VISIBILITY requires -DGENRECOMP_BUILD_DMA_SLOTS=ON\n");
+
     /* Re-point bitmap after reset */
     bitmap.data = (uint8 *)s_bitmap_data;
 

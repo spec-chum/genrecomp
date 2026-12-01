@@ -150,9 +150,10 @@ int __wrap_vdp_68k_irq_ack(int int_level)
     return __real_vdp_68k_irq_ack(int_level);
 }
 
-#define REF_TRACE_UNAVAILABLE "\"vblank\",\"vblank_deliver\""
+#define REF_TRACE_UNAVAILABLE "\"vblank\",\"vblank_deliver\",\"fifo_commit\""
 #else
-#define REF_TRACE_UNAVAILABLE "\"vblank\",\"vblank_deliver\",\"irq_assert\",\"irq_clear\",\"irq_accept\""
+#define REF_TRACE_UNAVAILABLE                                                                                          \
+    "\"vblank\",\"vblank_deliver\",\"irq_assert\",\"irq_clear\",\"irq_accept\",\"fifo_commit\""
 #endif
 
 int main(int argc, char *argv[])

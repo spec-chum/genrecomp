@@ -14,4 +14,12 @@ unsigned genrecomp_gpgx_dma_slot_after(unsigned phase, bool blank);
 uint8_t genrecomp_gpgx_dma_copy_read(void);
 void genrecomp_gpgx_dma_slot_write(bool fill, uint8_t copy_byte, unsigned cycles);
 
+extern bool genrecomp_gpgx_fifo_port;
+extern void (*genrecomp_gpgx_fifo_observer)(unsigned cycles, unsigned code, unsigned target, unsigned data);
+bool genrecomp_gpgx_fifo_capture(unsigned data);
+void genrecomp_gpgx_fifo_flush(void);
+void genrecomp_gpgx_fifo_service(unsigned cycles);
+void genrecomp_gpgx_fifo_reset(void);
+void genrecomp_gpgx_fifo_rebase(unsigned cycles);
+
 #endif

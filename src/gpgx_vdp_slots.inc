@@ -1,6 +1,84 @@
 /* Compiled in the generated GPGX VDP translation unit to use the backend's
  * own access tables and private DMA state without exporting that state. */
 bool (*genrecomp_gpgx_dma_hook)(unsigned cycles, int fill_start);
+bool genrecomp_gpgx_fifo_port;
+void (*genrecomp_gpgx_fifo_observer)(unsigned cycles, unsigned code, unsigned target, unsigned data);
+
+/* One extra staging entry covers the write that stalled on a full queue.
+ * The bus catches up to its post-stall clock as soon as the port call returns. */
+#define FIFO_STAGING_CAPACITY 5u
+static struct
+{
+    unsigned due;
+    uint16 target, data;
+    uint8 command;
+} s_fifo_queue[FIFO_STAGING_CAPACITY];
+static unsigned s_fifo_head, s_fifo_count;
+
+static void fifo_commit_head(unsigned cycles, bool scheduled)
+{
+    int saved_cycles = m68k.cycles;
+    m68k.cycles = cycles;
+    unsigned i = s_fifo_head;
+    genrecomp_gpgx_vdp_commit_word(s_fifo_queue[i].data, s_fifo_queue[i].target, s_fifo_queue[i].command);
+    m68k.cycles = saved_cycles;
+    if (scheduled && genrecomp_gpgx_fifo_observer)
+        genrecomp_gpgx_fifo_observer(cycles, s_fifo_queue[i].command & 0x0F, s_fifo_queue[i].target,
+                                     s_fifo_queue[i].data);
+    s_fifo_head = (i + 1) % FIFO_STAGING_CAPACITY;
+    --s_fifo_count;
+}
+
+void genrecomp_gpgx_fifo_service(unsigned cycles)
+{
+    while (s_fifo_count && s_fifo_queue[s_fifo_head].due <= cycles)
+        fifo_commit_head(s_fifo_queue[s_fifo_head].due, true);
+}
+
+void genrecomp_gpgx_fifo_flush(void)
+{
+    while (s_fifo_count)
+        fifo_commit_head(m68k.cycles, false);
+}
+
+void genrecomp_gpgx_fifo_reset(void)
+{
+    s_fifo_head = s_fifo_count = 0;
+    genrecomp_gpgx_fifo_port = false;
+}
+
+void genrecomp_gpgx_fifo_rebase(unsigned cycles)
+{
+    for (unsigned n = 0; n < s_fifo_count; ++n)
+    {
+        unsigned i = (s_fifo_head + n) % FIFO_STAGING_CAPACITY;
+        s_fifo_queue[i].due -= cycles; /* deadlines up to the wrap were serviced already */
+    }
+    for (unsigned i = 0; i < 4; ++i)
+        fifo_cycles[i] = fifo_cycles[i] > cycles ? fifo_cycles[i] - cycles : 0;
+}
+
+bool genrecomp_gpgx_fifo_capture(unsigned data)
+{
+    /* The existing Mode 5 handler computes the slot and any CPU stall first.
+     * Fill triggers, DMA overlap and blanking keep the stock write path. */
+    unsigned due = fifo_cycles[fifo_idx];
+    if (!genrecomp_gpgx_fifo_port || (status & 8) || !(reg[1] & 0x40) || dmafill || dma_length ||
+        due <= (unsigned)m68k.cycles || s_fifo_count == FIFO_STAGING_CAPACITY)
+    {
+        genrecomp_gpgx_fifo_flush();
+        return false;
+    }
+    unsigned i = (s_fifo_head + s_fifo_count++) % FIFO_STAGING_CAPACITY;
+    s_fifo_queue[i].due = due;
+    s_fifo_queue[i].target = addr;
+    s_fifo_queue[i].command = code;
+    s_fifo_queue[i].data = data;
+    fifo[fifo_idx] = data;
+    fifo_idx = (fifo_idx + 1) & 3;
+    addr += reg[15];
+    return true;
+}
 
 bool genrecomp_gpgx_dma_vram_supported(bool fill)
 {

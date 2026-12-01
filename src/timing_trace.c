@@ -218,6 +218,15 @@ void timing_trace_wait(unsigned clocks, const char *src)
     trace_check_write(fprintf(s_file, ",\"mclk\":%u,\"src\":\"%s\"}\n", clocks, src));
 }
 
+void timing_trace_fifo_commit(int64_t slot_tick, unsigned code, unsigned addr, unsigned value)
+{
+    if (!trace_admit())
+        return;
+    trace_prefix("fifo_commit", 0);
+    trace_check_write(fprintf(s_file, ",\"slot_tick\":%" PRId64 ",\"code\":%u,\"addr\":%u,\"value\":%u}\n", slot_tick,
+                              code, addr, value));
+}
+
 void timing_trace_vblank(bool deliver)
 {
     if (!trace_admit())

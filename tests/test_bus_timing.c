@@ -465,6 +465,61 @@ static void check_fifo_stalls(bool timed)
     }
 }
 
+#ifdef GENRECOMP_GPGX_DMA_SLOTS
+static void check_fifo_visibility(void)
+{
+    scenario = "vdp-fifo-visibility";
+    reset_world();
+    system_hw = SYSTEM_MD;
+    vdp_pal = 0;
+    vdp_reset();
+    memset(fifo_cycles, 0, sizeof fifo_cycles);
+    zstate = 0;
+    m68k.memory_map[0xC0].write16 = vdp_write_word;
+    vdp_68k_ctrl_w(0x8004);
+    vdp_68k_ctrl_w(0x8144);
+    vdp_68k_ctrl_w(0x8C00);
+    vdp_68k_ctrl_w(0x8F03); /* second VRAM word has an odd address */
+    vdp_68k_ctrl_w(0x4000);
+    vdp_68k_ctrl_w(0x0000);
+    status &= ~8;
+    v_counter = 10;
+    m68k.cycles = 100;
+    CHECK(bus_set_fifo_visibility(true));
+    bus_write16(0xC00000, 0x1122);
+    bus_write16(0xC00000, 0x3344);
+    bus_write16(0xC00004, 0xC002); /* CRAM word 1 */
+    bus_write16(0xC00004, 0x0000);
+    bus_write16(0xC00000, 0x000E);
+    bus_write16(0xC00004, 0x4000); /* VSRAM word 0 */
+    bus_write16(0xC00004, 0x0010);
+    bus_write16(0xC00000, 0xABCD);
+    CHECK(*(uint16 *)&vram[0] == 0 && *(uint16 *)&vram[2] == 0);
+    CHECK(*(uint16 *)&cram[2] == 0 && *(uint16 *)&vsram[0] == 0);
+    m68k.cycles = 509;
+    bus_sync_reset_clock();
+    CHECK(*(uint16 *)&vram[0] == 0);
+    m68k.cycles = 510;
+    bus_sync_reset_clock();
+    CHECK(*(uint16 *)&vram[0] == 0x1122 && *(uint16 *)&vram[2] == 0);
+    m68k.cycles = 970;
+    bus_sync_reset_clock();
+    CHECK(*(uint16 *)&vram[2] == 0x4433 && *(uint16 *)&cram[2] == 0);
+    m68k.cycles = 1130;
+    bus_sync_reset_clock();
+    CHECK(*(uint16 *)&cram[2] == 7 && *(uint16 *)&vsram[0] == 0);
+    m68k.cycles = 1450;
+    bus_sync_reset_clock();
+    CHECK(*(uint16 *)&vsram[0] == 0xABCD);
+
+    /* At the sixth store the oldest slot belongs to the next scanline. The
+     * post-stall catch-up must commit both due entries, but no later ones. */
+    check_fifo_stalls(true);
+    CHECK(*(uint16 *)&vram[0] == 1 && *(uint16 *)&vram[2] == 2 && *(uint16 *)&vram[4] == 0);
+    CHECK(bus_set_fifo_visibility(false));
+}
+#endif
+
 int main(void)
 {
     install(0x00);
@@ -630,6 +685,9 @@ int main(void)
     check_hv_phase();
     check_fifo_stalls(false);
     check_fifo_stalls(true);
+#ifdef GENRECOMP_GPGX_DMA_SLOTS
+    check_fifo_visibility();
+#endif
     printf("test_bus_timing: all scenarios passed\n");
     return 0;
 }

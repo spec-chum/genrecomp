@@ -257,7 +257,22 @@ static bool s_dma_line_timing;
 static bool s_fifo_timing;
 #ifdef GENRECOMP_GPGX_DMA_SLOTS
 static bool s_dma_slot_timing;
+static bool s_fifo_visibility;
 #endif
+
+bool bus_set_fifo_visibility(bool enabled)
+{
+#ifdef GENRECOMP_GPGX_DMA_SLOTS
+    if (!enabled)
+        genrecomp_gpgx_fifo_flush();
+    s_fifo_visibility = enabled;
+    if (enabled)
+        s_fifo_timing = true;
+    return true;
+#else
+    return !enabled;
+#endif
+}
 
 bool bus_set_dma_slot_timing(bool enabled)
 {
@@ -416,6 +431,8 @@ static void bus_account_lines(void)
     while ((m68k.cycles - mcycles_vdp) >= MCYCLES_PER_LINE)
     {
 #ifdef GENRECOMP_GPGX_DMA_SLOTS
+        if (s_fifo_visibility)
+            genrecomp_gpgx_fifo_service(mcycles_vdp + MCYCLES_PER_LINE);
         if (s_dma_slot_timing)
         {
             vdp_dma_slots_service(MCYCLES_PER_LINE);
@@ -459,12 +476,17 @@ static void bus_account_lines(void)
              * and a stale one from last frame jumps hundreds of lines. */
             input_end_frame(mcycles_vdp);
             s_tick_base += mcycles_vdp;
+#ifdef GENRECOMP_GPGX_DMA_SLOTS
+            if (s_fifo_visibility)
+                genrecomp_gpgx_fifo_rebase(mcycles_vdp);
+            else
+#endif
+                fifo_cycles[0] = fifo_cycles[1] = fifo_cycles[2] = fifo_cycles[3] = 0;
             m68k.cycles -= mcycles_vdp;
             Z80.cycles -= mcycles_vdp;
             mcycles_vdp = 0;
             if (!(s_dma_line_timing && bus_dma_fill_armed()))
-                dma_endCycles = 0; /* opted in, an armed fill stays armed and busy across frames */
-            fifo_cycles[0] = fifo_cycles[1] = fifo_cycles[2] = fifo_cycles[3] = 0;
+                dma_endCycles = 0;        /* opted in, an armed fill stays armed and busy across frames */
             bus_apply_pending_viewport(); /* new frame: pending display change takes effect (see above) */
             vblank_line = bitmap.viewport.h > 0 ? bitmap.viewport.h : 224;
         }
@@ -473,6 +495,8 @@ static void bus_account_lines(void)
         bus_account_hint(v_counter, vblank_line);
     }
 #ifdef GENRECOMP_GPGX_DMA_SLOTS
+    if (s_fifo_visibility)
+        genrecomp_gpgx_fifo_service(m68k.cycles);
     if (s_dma_slot_timing)
         vdp_dma_slots_service((unsigned)m68k.cycles - mcycles_vdp);
 #endif
@@ -625,6 +649,7 @@ void bus_insn_reset(void)
     s_boundary_pc = 0;
 #ifdef GENRECOMP_GPGX_DMA_SLOTS
     vdp_dma_slots_reset();
+    genrecomp_gpgx_fifo_reset();
 #endif
 }
 
@@ -646,10 +671,27 @@ static void bus_trace_irq(m68k_irq_trace_t kind, uint8_t level)
         timing_trace_irq(TIMING_TRACE_IRQ_ASSERT, level, "request");
 }
 
+#ifdef GENRECOMP_GPGX_DMA_SLOTS
+static void bus_trace_fifo_commit(unsigned cycles, unsigned code, unsigned address, unsigned value)
+{
+    timing_trace_fifo_commit(s_tick_base + cycles, code, address, value);
+}
+#endif
+
 void bus_timing_trace_open(void)
 {
-    if (timing_trace_open("runtime", bus_trace_clock, "\"irq_clear\""))
+#ifdef GENRECOMP_GPGX_DMA_SLOTS
+    const char *unavailable = "\"irq_clear\"";
+#else
+    const char *unavailable = "\"irq_clear\",\"fifo_commit\"";
+#endif
+    if (timing_trace_open("runtime", bus_trace_clock, unavailable))
+    {
         g_m68k_irq_trace = bus_trace_irq;
+#ifdef GENRECOMP_GPGX_DMA_SLOTS
+        genrecomp_gpgx_fifo_observer = bus_trace_fifo_commit;
+#endif
+    }
 }
 
 /* ================================================================
@@ -711,7 +753,13 @@ static void bus_vdp_write(uint32_t addr, unsigned value, void (*write)(unsigned,
     }
     else
     {
+#ifdef GENRECOMP_GPGX_DMA_SLOTS
+        genrecomp_gpgx_fifo_port = s_fifo_visibility && port == 0xC00000;
+#endif
         write(addr, value);
+#ifdef GENRECOMP_GPGX_DMA_SLOTS
+        genrecomp_gpgx_fifo_port = false;
+#endif
     }
     bus_trace_hint(hint_was, "hint_ie1");
     bool fifo_wait = observe_fifo && m68k.cycles > before;
@@ -720,6 +768,10 @@ static void bus_vdp_write(uint32_t addr, unsigned value, void (*write)(unsigned,
     if (!s_in_tick && (timed || (s_fifo_timing && fifo_wait)) && m68k.cycles >= 0 &&
         (uint32_t)m68k.cycles >= mcycles_vdp && (uint32_t)m68k.cycles - mcycles_vdp >= MCYCLES_PER_LINE)
         bus_account_lines();
+#ifdef GENRECOMP_GPGX_DMA_SLOTS
+    else if (s_fifo_visibility && fifo_wait && m68k.cycles >= 0)
+        genrecomp_gpgx_fifo_service(m68k.cycles);
+#endif
     bus_finish_dma();
 }
 
