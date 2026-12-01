@@ -386,6 +386,42 @@ static void re_run(const char *name, uint32_t word)
     CHECK(g_m68k.a[7] == a7 && !bus_insn_active());
 }
 
+/* Compare at the same physical phase, not at the same polling iteration. The expected words
+ * cover the first reference and timed H/V reads and the former line-crossing samples. */
+static void check_hv_phase(void)
+{
+    static const struct
+    {
+        unsigned pal, width_reg, line, phase, value;
+    } cases[] = {{0, 0x8C00, 159, 3256, 0x9F7C}, {0, 0x8C00, 159, 3312, 0x9F7F}, {0, 0x8C00, 160, 4, 0xA085},
+                 {1, 0x8C81, 132, 3258, 0x849A}, {1, 0x8C81, 132, 3314, 0x849E}, {1, 0x8C81, 133, 6, 0x85A5}};
+    scenario = "hv-phase";
+    system_hw = SYSTEM_MD;
+    for (k_cur = 0; k_cur < sizeof cases / sizeof cases[0]; ++k_cur)
+    {
+        reset_world();
+        vdp_pal = cases[k_cur].pal;
+        vdp_reset();
+        m68k.memory_map[0xC0].read16 = vdp_read_word;
+        lines_per_frame = vdp_pal ? 313 : 262;
+        vdp_68k_ctrl_w(0x8004);
+        vdp_68k_ctrl_w(0x8104);
+        vdp_68k_ctrl_w(cases[k_cur].width_reg);
+        /* For the early reads, the operand beat itself enters the next line. */
+        v_counter = cases[k_cur].line - 1;
+        mcycles_vdp = 3420;
+        m68k.cycles = 3420 + 3420 + cases[k_cur].phase - 28;
+        if (cases[k_cur].phase >= 28)
+        {
+            ++v_counter;
+            mcycles_vdp += 3420;
+        }
+        CHECK(bus_read16(0xC00008) == cases[k_cur].value);
+        CHECK(v_counter == cases[k_cur].line);
+        CHECK(m68k.cycles - mcycles_vdp == cases[k_cur].phase);
+    }
+}
+
 int main(void)
 {
     install(0x00);
@@ -548,6 +584,7 @@ int main(void)
     CHECK(re_alias_hit == 1 && re_resume_lpc == 0x11001006u); /* frame then falls off to the caller */
     CHECK(re_cb_seq < re_dest_seq && re_dest_seq < re_alias_seq);
 
+    check_hv_phase();
     printf("test_bus_timing: all scenarios passed\n");
     return 0;
 }

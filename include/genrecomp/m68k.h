@@ -1319,6 +1319,7 @@ static inline uint32_t m68k_asl(uint32_t value, unsigned count, unsigned width)
 
 /* Reset CPU to power-on state */
 void recomp_m68k_reset(void);
+void recomp_m68k_reset_from_vectors(uint32_t ssp, uint32_t pc);
 
 /* Fail-closed fallback only. Generated privileged instructions now enter vector 8
  * through m68k_sync_exception(); this helper is no longer emitted. */

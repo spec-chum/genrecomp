@@ -17,19 +17,29 @@
 
 M68kContext g_m68k;
 
-void recomp_m68k_reset(void)
+static void recomp_m68k_reset_state(void)
 {
     memset(&g_m68k, 0, sizeof(g_m68k));
 
     /* Power-on defaults: supervisor mode, all interrupts masked */
     g_m68k.flag_S = true;
     g_m68k.int_mask = 7;
+}
 
+void recomp_m68k_reset_from_vectors(uint32_t ssp, uint32_t pc)
+{
+    recomp_m68k_reset_state();
+    g_m68k.ssp = g_m68k.a[7] = ssp;
+    g_m68k.pc = pc;
+}
+
+void recomp_m68k_reset(void)
+{
+    recomp_m68k_reset_state();
     /* Read initial SSP and PC from vector table (ROM addresses 0x000000-0x000007) */
     g_m68k.ssp = bus_read32(0x000000);
     g_m68k.pc = bus_read32(0x000004);
     g_m68k.a[7] = g_m68k.ssp;
-
     g_m68k.cycles = 0;
     g_m68k.target_cycles = 0;
 }

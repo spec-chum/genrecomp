@@ -64,6 +64,16 @@ def loop_ticks(trace, labels, *, nominal=False):
     raise ValueError(f'{trace}: missing loop anchors')
 
 
+def startup_phase(trace):
+    first = None
+    for _, event in read_trace(trace):
+        if event['event'] == 'insn' and first is None:
+            first = event
+        if event['event'] == 'r16' and event.get('addr') == 0xC00008 and first is not None:
+            return first, event
+    raise ValueError(f'{trace}: missing startup instruction or initial H/V read')
+
+
 def poll_ticks(trace, labels):
     start = data_tick = None
     for _, event in read_trace(trace):
@@ -96,6 +106,7 @@ def main():
         traces = {}
         loop = {}
         polls = {}
+        origins = {}
         for name in ('reference', 'legacy', 'timed'):
             directory = output / name
             executable = getattr(args, name)
@@ -106,12 +117,20 @@ def main():
             loop[name] = loop_ticks(trace, labels, nominal=True)
             values = ' '.join(f'{value:04X}' for value in samples(directory))
             polls[name] = poll_ticks(trace, labels)
+            origin, hv = startup_phase(trace)
+            origins[name] = origin['tick'], origin['line'], origin['hclk']
             print(f'{name:9}: {raw_ticks:4d} master clocks ({loop[name]:4d} nominal); '
-                  f'first H/V read +{polls[name][0]} mclk; H/V samples {values}')
+                  f'initial H/V ${hv["value"]:04X} at line {hv["line"]}, hclk {hv["hclk"]}; '
+                  f'first poll +{polls[name][0]} mclk; samples {values}')
             if args.verify_repeat:
                 repeat = launch(executable, rom, output / f'{name}-repeat', side)
                 if repeat.read_bytes() != trace.read_bytes():
                     raise ValueError(f'{name}: repeated trace was not identical')
+
+        if len(set(origins.values())) != 1:
+            print(f'FAIL: first instruction tick/line/hclk differs after reset: {origins}', file=sys.stderr)
+            return 1
+        print(f'PASS: same reset tick/line/hclk {origins["reference"]}')
 
         window = dict(events=('insn',), start_pc=labels['cycle_start'], stop_pc=labels['cycle_end'],
                       relative=True, ignore_refresh=True)

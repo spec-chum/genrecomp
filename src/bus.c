@@ -339,6 +339,11 @@ static void bus_tick_cycles(void)
     bus_clock(BUS_CYCLES_PER_ACCESS, true);
 }
 
+void bus_sync_reset_clock(void)
+{
+    bus_clock(0, false);
+}
+
 /* ================================================================
  * Opt-in instruction intervals (runtime pilot; nothing emits these yet)
  * ================================================================ */

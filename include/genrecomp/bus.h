@@ -40,6 +40,9 @@ void bus_write8(uint32_t addr, uint8_t val);
 void bus_write16(uint32_t addr, uint16_t val);
 void bus_write32(uint32_t addr, uint32_t val);
 
+/* Bring the line clock up to the backend's reset time without charging a guest access. */
+void bus_sync_reset_clock(void);
+
 /* Direct M68K RAM access (faster than bus routing for stack/local operations) */
 /* Offset is 0x0000-0xFFFF within the 64KB RAM */
 uint8_t bus_ram_read8(uint16_t offset);

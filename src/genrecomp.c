@@ -96,10 +96,11 @@ bool genrecomp_load_rom(const char *path)
     /* Re-point bitmap after reset */
     bitmap.data = (uint8 *)s_bitmap_data;
 
-    /* Initialize recomp CPU state from the vector table
-     * (now that ROM is loaded and memory map is set up) */
-    recomp_m68k_reset();
-    bus_timing_trace_open(); /* after the reset vector reads, so they are not traced */
+    /* The backend reset has already fetched and charged both vectors. Reuse them so
+     * the recomp and interpreter begin executing at the same reset clock. */
+    recomp_m68k_reset_from_vectors(m68k_get_reg(M68K_REG_SP), m68k_get_reg(M68K_REG_PC));
+    bus_sync_reset_clock();
+    bus_timing_trace_open();
 
     printf("genrecomp: ROM loaded — \"%s\"\n", rominfo.international);
     printf("genrecomp: System: %s | Region: %s\n", rominfo.consoletype, rominfo.country);
