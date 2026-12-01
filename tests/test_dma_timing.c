@@ -772,6 +772,63 @@ static void test_68k_slot_visibility(void)
     s_test_slots = false;
 }
 
+static unsigned s_bank_reads;
+static bool s_bank_parked[2];
+
+static unsigned read_z80_bank(unsigned address)
+{
+    CHECK(s_bank_reads < 2);
+    s_bank_parked[s_bank_reads++] = (zstate & 4) != 0;
+    return (address & 1) ? 0x5A : 0xA5;
+}
+
+static void test_slot_z80_contention(bool tracing)
+{
+    /* Two real Z80 bank reads straddle the command at hclk 320. Once the
+     * second read parks, the following mailbox write must wait for release. */
+    static const uint8_t program[] = {0x3A, 0, 0x80, 0x3A, 1, 0x80, 0x32, 0, 1, 0x76};
+    s_test_slots = true;
+    setup("slotted 68k and Z80 contention", true, 10, 0);
+    dma_prepare(SOURCE, 28);
+    bus_write16(CTRL, 0x4000);
+    z80_reset();
+    memcpy(zram, program, sizeof program);
+    zram[0x100] = 0;
+    zbank = SOURCE;
+    zbank_memory_map[SOURCE >> 16].read = read_z80_bank;
+    s_bank_reads = 0;
+    Z80.cycles = at(10, 0);
+    zstate = 1;
+    m68k.cycles = at(10, 320 - 28);
+    if (tracing)
+        bus_timing_trace_open();
+    bus_write16(CTRL, 0x0080);
+    CHECK(s_bank_reads == 2 && !s_bank_parked[0] && s_bank_parked[1]);
+    check_clock(13, 820);
+    CHECK(zram[0x100] == 0 && zstate == 1 && Z80.cycles == dma_endCycles);
+    reach(14, 0);
+    CHECK(zram[0x100] == 0x5A);
+
+    if (!tracing)
+    {
+        static const uint8_t local[] = {0x3E, 0x77, 0x32, 0, 1, 0x76};
+        setup("Z80 RAM-only code during slotted DMA", true, 10, 0);
+        dma_prepare(SOURCE, 28);
+        bus_write16(CTRL, 0x4000);
+        z80_reset();
+        memcpy(zram, local, sizeof local);
+        zram[0x100] = 0;
+        Z80.cycles = at(10, 0);
+        zstate = 1;
+        m68k.cycles = at(10, 320 - 28);
+        bus_write16(CTRL, 0x0080);
+        check_clock(13, 820);
+        CHECK(zram[0x100] == 0x77 && zstate == 1);
+    }
+    CHECK(bus_set_dma_slot_timing(false));
+    s_test_slots = false;
+}
+
 static void test_slot_visibility(void)
 {
     s_test_slots = true;
@@ -828,7 +885,7 @@ static void test_slot_visibility(void)
 }
 #endif
 
-int main(void)
+int main(int argc, char **argv)
 {
     genrecomp_init("DMA timing test", 1);
     system_hw = SYSTEM_MD;
@@ -841,6 +898,16 @@ int main(void)
     func_table_init();
     func_table_register(0x400, hint_handler);
 
+#ifdef GENRECOMP_GPGX_DMA_SLOTS
+    if (argc == 2 && !strcmp(argv[1], "--z80-contention-trace"))
+    {
+        test_slot_z80_contention(true);
+        return 0;
+    }
+#else
+    (void)argc;
+    (void)argv;
+#endif
     test_default_is_instant();
     test_active();
     test_blanking();
@@ -854,6 +921,7 @@ int main(void)
 #ifdef GENRECOMP_GPGX_DMA_SLOTS
     test_slot_visibility();
     test_68k_slot_visibility();
+    test_slot_z80_contention(false);
 #endif
     puts("DMA default, line batches, VBlank origin, deferred delivery, long writes, fill and copy passed");
     return 0;

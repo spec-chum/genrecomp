@@ -80,6 +80,37 @@ bool genrecomp_gpgx_fifo_capture(unsigned data)
     return true;
 }
 
+static bool s_z80_dma_known;
+static unsigned s_z80_dma_start;
+void (*genrecomp_gpgx_z80_dma_observer)(unsigned start, unsigned until);
+
+void genrecomp_gpgx_z80_dma_start(unsigned cycles)
+{
+    s_z80_dma_known = true;
+    s_z80_dma_start = cycles;
+}
+
+void genrecomp_gpgx_z80_dma_reset(void)
+{
+    s_z80_dma_known = false;
+}
+
+void genrecomp_gpgx_z80_dma_rebase(unsigned cycles)
+{
+    s_z80_dma_start = s_z80_dma_start > cycles ? s_z80_dma_start - cycles : 0;
+}
+
+bool genrecomp_gpgx_z80_dma_contains(unsigned cycles)
+{
+    return !s_z80_dma_known || cycles >= s_z80_dma_start;
+}
+
+void genrecomp_gpgx_z80_dma_wait(unsigned start, unsigned until)
+{
+    if (s_z80_dma_known && genrecomp_gpgx_z80_dma_observer)
+        genrecomp_gpgx_z80_dma_observer(start, until);
+}
+
 bool genrecomp_gpgx_dma_vram_supported(bool fill)
 {
     return fill ? dma_type == 2 && (code & 0x0F) == 1 : dma_type == 3 && (code & 0x10) != 0;

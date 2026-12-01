@@ -14,6 +14,7 @@ find_package(SDL2 REQUIRED)
 # --- Genesis Plus GX hardware backend (static lib) ---
 set(GPGX_DIR ${CMAKE_CURRENT_SOURCE_DIR}/ext/Genesis-Plus-GX/core)
 set(GPGX_VDP_SOURCE "${GPGX_DIR}/vdp_ctrl.c")
+set(GPGX_MEMZ80_SOURCE "${GPGX_DIR}/memz80.c")
 if(GENRECOMP_BUILD_DMA_SLOTS)
     include(cmake/GpgxVdpSlots.cmake)
 endif()
@@ -26,7 +27,7 @@ add_library(genplusgx_hw STATIC
     ${GPGX_DIR}/loadrom.c
     ${GPGX_DIR}/mem68k.c
     ${GPGX_DIR}/membnk.c
-    ${GPGX_DIR}/memz80.c
+    ${GPGX_MEMZ80_SOURCE}
     ${GPGX_DIR}/state.c
     ${GPGX_VDP_SOURCE}
     ${GPGX_DIR}/vdp_render.c

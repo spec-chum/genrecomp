@@ -84,6 +84,12 @@ Run the `--vdp-burst` ROM with `--verify-fifo --verify-repeat`. Runtime `fifo_co
 
 This does not implement VDP read-side FIFO waits, FIFO arbitration with DMA or the Z80, or new mid-line rendering. Ordinary blanking writes and fill seed writes keep the eager path. Where the modes meet, pending writes flush before DMA or another eager data write so writes are not reordered; those flushes are not slot-timed.
 
+## Z80 contention during slotted DMA
+
+For slotted 68000-source DMA, the backend now checks that a Z80 banked or VDP access actually falls after the DMA command before applying its DMA wait. A request inside the window retains the existing GPGX behavior: it parks the Z80 through successive scanlines and releases it when the last DMA word commits. Requests before the command still pay the ordinary Z80 shared-bus cost, but not the DMA wait.
+
+The native `dma_timing` test uses real Z80 instructions to issue two cartridge-bank reads on either side of the trigger, then checks that a mailbox write waits until release. For a trace, run `genrecomp_test_dma_timing --z80-contention-trace` with `GENRECOMP_TIMING_TRACE` set. In the H40 fixture, the DMA command lands at tick 34,520, the in-window request at 34,635 parks at the line deadline 37,620, and the final word releases the CPU at 45,280. `z80_dma_wait` distinguishes the request timestamp from that line deadline and the later observation tick. The backend still executes the stalled read handler immediately and advances the Z80 by scanline, so these results do not establish per-cycle arbitration, data ordering within the line, or measured hardware wait states.
+
 ## Overdrive checkpoint
 
 At `9faec02`, the PAL hardware build of *Overdrive* and PAL *Overdrive 2* both ran 600 reference frames and produced repeatable bounded traces. Neither produces a native build yet: the first ROM has ASCII-art TRAP entries and, after omitting them, a decode overlap at `$000242`; the second has a decode overlap at `$0003E6` and uses the SSF mapper. Static discovery also misses RTS-based transfers in the first ROM. These are translation blockers, not evidence of a timing regression or a pass.

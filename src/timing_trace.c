@@ -227,6 +227,15 @@ void timing_trace_fifo_commit(int64_t slot_tick, unsigned code, unsigned addr, u
                               code, addr, value));
 }
 
+void timing_trace_z80_dma_wait(int64_t start_tick, int64_t until_tick)
+{
+    if (!trace_admit())
+        return;
+    trace_prefix("z80_dma_wait", 0);
+    trace_check_write(
+        fprintf(s_file, ",\"start_tick\":%" PRId64 ",\"until_tick\":%" PRId64 "}\n", start_tick, until_tick));
+}
+
 void timing_trace_vblank(bool deliver)
 {
     if (!trace_admit())

@@ -25,4 +25,11 @@ void genrecomp_gpgx_fifo_service(unsigned cycles);
 void genrecomp_gpgx_fifo_reset(void);
 void genrecomp_gpgx_fifo_rebase(unsigned cycles);
 
+extern void (*genrecomp_gpgx_z80_dma_observer)(unsigned start, unsigned until);
+void genrecomp_gpgx_z80_dma_start(unsigned cycles);
+void genrecomp_gpgx_z80_dma_reset(void);
+void genrecomp_gpgx_z80_dma_rebase(unsigned cycles);
+bool genrecomp_gpgx_z80_dma_contains(unsigned cycles);
+void genrecomp_gpgx_z80_dma_wait(unsigned start, unsigned until);
+
 #endif

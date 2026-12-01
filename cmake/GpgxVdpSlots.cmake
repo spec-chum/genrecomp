@@ -20,9 +20,13 @@ _vdp_replace("${_vdp_entry}" "${_vdp_entry}
   if (dma_length && genrecomp_gpgx_dma_hook && genrecomp_gpgx_dma_hook(cycles, dmafill))
     return;
   if (dma_length)
-    genrecomp_gpgx_fifo_flush();")
+  {
+    if (dma_type < 2)
+      genrecomp_gpgx_z80_dma_reset();
+    genrecomp_gpgx_fifo_flush();
+  }")
 
-_vdp_replace("void vdp_reset(void)\n{\n  int i;" "void vdp_reset(void)\n{\n  int i;\n  genrecomp_gpgx_fifo_reset();")
+_vdp_replace("void vdp_reset(void)\n{\n  int i;" "void vdp_reset(void)\n{\n  int i;\n  genrecomp_gpgx_fifo_reset();\n  genrecomp_gpgx_z80_dma_reset();")
 
 # Split Mode 5 writes into queue/address side effects and the reusable mutation.
 set(_vdp_fifo_sink "  /* increment FIFO write pointer */\n  fifo_idx = (fifo_idx + 1) & 3;\n\n  /* Check destination code (CD0-CD3) */")
@@ -43,3 +47,14 @@ _vdp_replace("  /* Write data */\n  vdp_bus_w(data);\n\n  /* Check if DMA Fill i
 set(GPGX_VDP_SOURCE "${CMAKE_CURRENT_BINARY_DIR}/gpgx_vdp_ctrl.c")
 file(GENERATE OUTPUT "${GPGX_VDP_SOURCE}" CONTENT
     "#include \"gpgx_vdp_slots.h\"\nstatic void genrecomp_gpgx_vdp_commit_word(unsigned data, uint16_t addr, uint8_t code);\n${_vdp_source}\n#include \"gpgx_vdp_slots.inc\"\n")
+
+# Preserve the Z80's backend penalty and park/release behavior, but do not
+# charge a Z80 access that occurred before the runtime issued the DMA command.
+set(_z80_input "${GPGX_DIR}/memz80.c")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_z80_input}")
+file(READ "${_z80_input}" _vdp_source)
+string(REPLACE "\r\n" "\n" _vdp_source "${_vdp_source}")
+_vdp_replace("  if ((Z80.cycles < dma_endCycles) && (dma_type < 2))\n  {"
+    "  if ((Z80.cycles < dma_endCycles) && (dma_type < 2) && genrecomp_gpgx_z80_dma_contains(Z80.cycles))\n  {\n    genrecomp_gpgx_z80_dma_wait(Z80.cycles, dma_endCycles);")
+set(GPGX_MEMZ80_SOURCE "${CMAKE_CURRENT_BINARY_DIR}/gpgx_memz80.c")
+file(GENERATE OUTPUT "${GPGX_MEMZ80_SOURCE}" CONTENT "#include \"gpgx_vdp_slots.h\"\n${_vdp_source}")

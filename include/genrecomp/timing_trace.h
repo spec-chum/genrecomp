@@ -30,6 +30,7 @@
  *   irq_assert      level, src  an interrupt request becomes visible at this tick
  *   irq_clear       level, src  the request at level is withdrawn (ref only)
  *   irq_accept      level       the CPU takes the interrupt (before the vector fetch)
+ *   z80_dma_wait    start_tick, until_tick  Z80 banked request and DMA-window deadline (runtime)
  *   fifo_commit     slot_tick, code, addr, value  deferred FIFO word; tick is the observation time
  *   cpu_wait        mclk, src   derived GPGX "refresh" wait at fetch (ref), or "vdp_fifo"/"vdp_dma68k" at wait end
  * (runtime) vblank          VDP VBlank flag set at the VBlank line crossing (runtime only) vblank_deliver  the runtime
@@ -101,5 +102,6 @@ void timing_trace_irq(timing_trace_irq_t kind, uint8_t level, const char *src);
 void timing_trace_vblank(bool deliver);
 void timing_trace_wait(unsigned clocks, const char *src);
 void timing_trace_fifo_commit(int64_t slot_tick, unsigned code, unsigned addr, unsigned value);
+void timing_trace_z80_dma_wait(int64_t start_tick, int64_t until_tick);
 
 #endif /* GENRECOMP_TIMING_TRACE_H */

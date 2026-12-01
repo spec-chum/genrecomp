@@ -477,6 +477,7 @@ static void bus_account_lines(void)
             input_end_frame(mcycles_vdp);
             s_tick_base += mcycles_vdp;
 #ifdef GENRECOMP_GPGX_DMA_SLOTS
+            genrecomp_gpgx_z80_dma_rebase(mcycles_vdp);
             if (s_fifo_visibility)
                 genrecomp_gpgx_fifo_rebase(mcycles_vdp);
             else
@@ -654,6 +655,7 @@ void bus_insn_reset(void)
 #ifdef GENRECOMP_GPGX_DMA_SLOTS
     vdp_dma_slots_reset();
     genrecomp_gpgx_fifo_reset();
+    genrecomp_gpgx_z80_dma_reset();
 #endif
 }
 
@@ -680,6 +682,11 @@ static void bus_trace_fifo_commit(unsigned cycles, unsigned code, unsigned addre
 {
     timing_trace_fifo_commit(s_tick_base + cycles, code, address, value);
 }
+
+static void bus_trace_z80_dma_wait(unsigned start, unsigned until)
+{
+    timing_trace_z80_dma_wait(s_tick_base + start, s_tick_base + until);
+}
 #endif
 
 void bus_timing_trace_open(void)
@@ -687,13 +694,14 @@ void bus_timing_trace_open(void)
 #ifdef GENRECOMP_GPGX_DMA_SLOTS
     const char *unavailable = "\"irq_clear\"";
 #else
-    const char *unavailable = "\"irq_clear\",\"fifo_commit\"";
+    const char *unavailable = "\"irq_clear\",\"fifo_commit\",\"z80_dma_wait\"";
 #endif
     if (timing_trace_open("runtime", bus_trace_clock, unavailable))
     {
         g_m68k_irq_trace = bus_trace_irq;
 #ifdef GENRECOMP_GPGX_DMA_SLOTS
         genrecomp_gpgx_fifo_observer = bus_trace_fifo_commit;
+        genrecomp_gpgx_z80_dma_observer = bus_trace_z80_dma_wait;
 #endif
     }
 }
@@ -770,6 +778,7 @@ static void bus_vdp_write(uint32_t addr, unsigned value, void (*write)(unsigned,
     if (!s_in_tick && timed && s_dma_slot_timing && vdp_dma_slots_stalling())
     {
         int64_t start = s_tick_base + before;
+        genrecomp_gpgx_z80_dma_start(before);
         do
         {
             uint32_t next = mcycles_vdp + vdp_dma_slots_next_phase();
