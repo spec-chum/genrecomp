@@ -14,6 +14,7 @@
 #include "genrecomp/m68k.h"
 #include "genrecomp/address_error.h"
 #include "genrecomp/platform.h"
+#include "genrecomp/timing_trace.h"
 
 /* GenPlusGX headers */
 #include "shared.h"
@@ -94,11 +95,31 @@ static uint8_t bus_pending_irq(void)
     return level;
 }
 
+/* HInt became visible to the CPU (latch set while IE1 is on, or IE1 turned on over a set latch). */
+static void bus_trace_hint(bool was_asserted, const char *src)
+{
+    if (g_timing_trace_on && !was_asserted && bus_hint_asserted())
+        timing_trace_irq(TIMING_TRACE_IRQ_ASSERT, 4, src);
+}
+
 static void bus_take_irq(uint8_t level)
 {
     if (level == 4 && (reg[0] & 0x10))
         s_hint_pending = false;
-    recomp_m68k_interrupt(level);
+    uint32_t pc = g_timing_trace_on ? timing_trace_pc() : 0;
+    recomp_m68k_deliver_irq(level);
+    if (g_timing_trace_on)
+        timing_trace_restore_pc(pc);
+}
+
+static void bus_invoke_vblank(void)
+{
+    uint32_t pc = g_timing_trace_on ? timing_trace_pc() : 0;
+    if (g_timing_trace_on)
+        timing_trace_vblank(true);
+    s_vblank_cb();
+    if (g_timing_trace_on)
+        timing_trace_restore_pc(pc);
 }
 
 /* The unwind barrier keeps vector-3 unwinds from crossing the clock. */
@@ -110,7 +131,7 @@ static void bus_deliver_vblank(void)
     s_delivering = true;
     int unwind_floor = func_table_barrier_enter();
     M68kInsnMeta insn = g_m68k.insn; /* callback may run guest code mid-instruction */
-    s_vblank_cb();
+    bus_invoke_vblank();
     g_m68k.insn = insn;
     func_table_barrier_leave(unwind_floor);
     s_delivering = false;
@@ -179,6 +200,7 @@ void genrecomp_line_entered(int line); /* genrecomp.c: opt-in line mode */
  * a final underflow at VBlank entry, and reloads on the last blanking line. */
 static void bus_account_hint(int line, int vblank_line)
 {
+    bool was_asserted = g_timing_trace_on && bus_hint_asserted();
     if (line == lines_per_frame - 1)
     {
         h_counter = reg[10];
@@ -199,7 +221,11 @@ static void bus_account_hint(int line, int vblank_line)
     {
         s_hint_pending = true;
     }
+    bus_trace_hint(was_asserted, "hint_latch");
 }
+
+/* Master clocks of every frame rebased so far: tick = s_tick_base + m68k.cycles stays monotonic for the trace. */
+static int64_t s_tick_base;
 
 static void bus_account_lines(void)
 {
@@ -215,6 +241,8 @@ static void bus_account_lines(void)
         {
             status |= 0x08;
             Z80.irq_state = ASSERT_LINE;
+            if (g_timing_trace_on)
+                timing_trace_vblank(false);
         }
 
         if (zstate == 1)
@@ -240,6 +268,7 @@ static void bus_account_lines(void)
              * a full FIFO stalls the CPU by setting m68k.cycles to one,
              * and a stale one from last frame jumps hundreds of lines. */
             input_end_frame(mcycles_vdp);
+            s_tick_base += mcycles_vdp;
             m68k.cycles -= mcycles_vdp;
             Z80.cycles -= mcycles_vdp;
             mcycles_vdp = 0;
@@ -337,7 +366,7 @@ static void bus_insn_drain(void)
         if (s_vblank_cb)
         {
             g_m68k.irq_deferred = true;
-            s_vblank_cb();
+            bus_invoke_vblank();
             g_m68k.irq_deferred = false;
         }
     }
@@ -359,6 +388,14 @@ void bus_insn_begin(uint32_t logical_pc)
     bus_insn_drain();           /* an IRQ eligible at entry is taken here */
     s_boundary_pc = logical_pc; /* handlers/callbacks may have run timed code */
     g_m68k.insn_live = true;
+}
+
+void bus_insn_advance(unsigned cpu_cycles)
+{
+    if (!g_m68k.insn_live)
+        insn_fatal("bus_insn_advance without a live interval");
+    if (cpu_cycles)
+        bus_clock(cpu_cycles * BUS_MCYCLES_PER_CPU_CYCLE, false);
 }
 
 void bus_insn_end(uint32_t next_logical_pc, unsigned extra_cpu_cycles)
@@ -385,6 +422,30 @@ void bus_insn_reset(void)
     g_m68k.insn_live = g_m68k.irq_deferred = false;
     s_insn_draining = s_vblank_deferred = s_hint_pending = false;
     s_boundary_pc = 0;
+}
+
+/* ================================================================
+ * Opt-in timing trace (timing_trace.h): clock provider and IRQ observer
+ * ================================================================ */
+static void bus_trace_clock(timing_trace_clock_t *now)
+{
+    now->tick = s_tick_base + m68k.cycles;
+    now->line = v_counter;
+    now->hclk = (int32_t)(m68k.cycles - (int32_t)mcycles_vdp);
+}
+
+static void bus_trace_irq(m68k_irq_trace_t kind, uint8_t level)
+{
+    if (kind == M68K_IRQ_TRACE_ACCEPT)
+        timing_trace_irq(TIMING_TRACE_IRQ_ACCEPT, level, NULL);
+    else
+        timing_trace_irq(TIMING_TRACE_IRQ_ASSERT, level, "request");
+}
+
+void bus_timing_trace_open(void)
+{
+    if (timing_trace_open("runtime", bus_trace_clock, "\"irq_clear\",\"cpu_wait\""))
+        g_m68k_irq_trace = bus_trace_irq;
 }
 
 /* ================================================================
@@ -449,15 +510,14 @@ uint8_t bus_read8(uint32_t addr)
     unsigned int region = (addr >> 16) & 0xFF;
     cpu_memory_map *map = &m68k.memory_map[region];
 
+    uint8_t value = 0xFF;
     if (map->read8)
-    {
-        return (uint8_t)map->read8(addr);
-    }
-    if (map->base)
-    {
-        return READ_BYTE(map->base, addr & 0xFFFF);
-    }
-    return 0xFF;
+        value = (uint8_t)map->read8(addr);
+    else if (map->base)
+        value = READ_BYTE(map->base, addr & 0xFFFF);
+    if (g_timing_trace_on)
+        timing_trace_bus(TIMING_TRACE_R8, addr, value);
+    return value;
 }
 
 uint16_t bus_read16(uint32_t addr)
@@ -468,15 +528,14 @@ uint16_t bus_read16(uint32_t addr)
     unsigned int region = (addr >> 16) & 0xFF;
     cpu_memory_map *map = &m68k.memory_map[region];
 
+    uint16_t value = 0xFFFF;
     if (map->read16)
-    {
-        return (uint16_t)map->read16(addr);
-    }
-    if (map->base)
-    {
-        return *(uint16 *)(map->base + (addr & 0xFFFF));
-    }
-    return 0xFFFF;
+        value = (uint16_t)map->read16(addr);
+    else if (map->base)
+        value = *(uint16 *)(map->base + (addr & 0xFFFF));
+    if (g_timing_trace_on)
+        timing_trace_bus(TIMING_TRACE_R16, addr, value);
+    return value;
 }
 
 uint32_t bus_read32(uint32_t addr)
@@ -498,12 +557,18 @@ void bus_write8(uint32_t addr, uint8_t val)
     s_last_addr = addr;
     unsigned int region = (addr >> 16) & 0xFF;
     cpu_memory_map *map = &m68k.memory_map[region];
+    if (g_timing_trace_on)
+        timing_trace_bus(TIMING_TRACE_W8, addr, val);
 
     if (map->write8)
     {
+        bool hint_was = g_timing_trace_on && bus_hint_asserted();
         map->write8(addr, val);
         if (region >= 0xC0 && region <= 0xDF)
+        {
             bus_finish_dma();
+            bus_trace_hint(hint_was, "hint_ie1");
+        }
         return;
     }
     if (map->base)
@@ -520,12 +585,18 @@ void bus_write16(uint32_t addr, uint16_t val)
     s_last_addr = addr;
     unsigned int region = (addr >> 16) & 0xFF;
     cpu_memory_map *map = &m68k.memory_map[region];
+    if (g_timing_trace_on)
+        timing_trace_bus(TIMING_TRACE_W16, addr, val);
 
     if (map->write16)
     {
+        bool hint_was = g_timing_trace_on && bus_hint_asserted();
         map->write16(addr, val);
         if (region >= 0xC0 && region <= 0xDF)
+        {
             bus_finish_dma();
+            bus_trace_hint(hint_was, "hint_ie1");
+        }
         return;
     }
     if (map->base)

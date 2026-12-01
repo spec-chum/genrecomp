@@ -1,0 +1,51 @@
+# Timing validation
+
+The timed recompiler is still opt-in. It models **nominal instruction totals** for supported forms, not a full physical 68000 bus schedule. A few absolute-long MOVE forms charge the leading fetch time before the operand; most leftover cycles are charged at the end. Neither this nor GPGX's interpreter puts every fetch or operand beat at its hardware time. In particular, do not treat a trace match against GPGX as console conformance.
+
+## Capture a trace
+
+- Generate a native title with `--trace-timing` to include instruction markers. Separately, use `--instrument-timing` to enable nominal timing, or `--require-timing` to reject translations with missing nominal rules (and enable call/return timing). Neither timing flag is needed to trace legacy timing.
+- Set `GENRECOMP_TIMING_TRACE` to an output filename and run either the native title or `genrecomp_ref` as usual. Tracing is off when unset. The file is overwritten, so use a fresh path per capture. For example:
+
+  ```bash
+  GENRECOMP_TIMING_TRACE=reference.jsonl GENRECOMP_TIMING_TRACE_LIMIT=12000 \
+    build/genrecomp_ref --headless --frames 1 rom.bin
+  ```
+
+`GENRECOMP_TIMING_TRACE_LIMIT` defaults to 1,000,000 records. A limit footer means the capture is a bounded prefix; the emulator continues normally. The [schema](../include/genrecomp/timing_trace.h) lists which observations each side can produce. IRQ line/acknowledge observations in the reference require a linker with `--wrap`. Raw timestamps are master-clock counts and are rebased across frames. `line`/`hclk` describe the backend's current line and time relative to it; they are not hardware H/V port reads. The latter are recorded as bus events at `$C00008`.
+
+`tools/validation/compare_timing.py REF.jsonl NATIVE.jsonl` reports the source lines and records for the first difference. Filter to shared `--events` if either capture says some events are unavailable. Useful options:
+
+- `--start-pc 0x... --stop-pc 0x... --relative` compares a bounded guest execution window against a common initial event without assuming both schedulers start in the same raster phase.
+- `--events insn --ignore-refresh` compares nominal CPU timing, subtracting only separately recorded reference `cpu_wait` refresh events. Do **not** subtract refresh when checking elapsed console time.
+- `--phase` compares `line` and `hclk`; `--ignore-ticks` compares event identity/order only. The reference normally charges an instruction as a whole, so multiple operand beats can share a tick.
+
+Trace exit codes are 0 for selected agreement, 1 for a divergence and 2 for an invalid input/window. Agreement under a filter is not proof of agreement on other events. Clock-driven callbacks and interrupts restore caller PC attribution on the native side. Exception and adapter paths, and native titles not built with instruction markers, do not establish a precise faulting PC for every bus event.
+
+## Standalone H/V ROM
+
+The builder emits an original ROM, not a redistributed game or emulator ROM. It unlocks TMSS where required, selects blanked H32 Mode 5, runs the 152-cycle register-only loop, and records eight V-counter changes with the sampled H bytes in work RAM. Pass `--pal --h40` to the builder for the PAL/H40 variant, in a separate directory. The ROM can also be loaded on a console. It's a probe, not a pass/fail specification for a particular VDP revision.
+
+From the repository root, using the normal patched Capstone environment:
+
+```bash
+p=build/timing-probe
+python tools/validation/make_timing_rom.py "$p"
+python tools/recompiler/generate.py "$p/timing-hv.bin" -c "$p/recomp.json" -o "$p/legacy" --trace-timing
+python tools/recompiler/generate.py "$p/timing-hv.bin" -c "$p/recomp.json" -o "$p/timed" --trace-timing --require-timing
+cmake -S . -B build -DGENRECOMP_TIMING_PROBE_DIR="$p"
+cmake --build build --config Release
+python tools/validation/run_timing_probe.py "$p" --reference build/genrecomp_ref \
+  --legacy build/genrecomp_timing_legacy --timed build/genrecomp_timing_timed --verify-repeat
+```
+
+Use the appropriate executable paths for the build configuration (e.g. `.exe` on Windows and `build/Release/` for a Visual Studio Release build). Each run leaves traces, console logs and RAM dumps in a fresh `run-*` subdirectory. It requires the expected loop output and all eight H/V samples, checks each of the 23 loop instruction markers against the interpreter, and requires the timing-off negative control to diverge. It also checks the timed absolute-long H/V read completes 84 master clocks into the instruction, which runs for 112 in total. It reports H/V values separately without demanding a match. In the UCRT64 baseline the reference charged **1,078 master clocks**, of which **14** were a bus-refresh wait; the recompiled loop charged **1,064** with timing on and **0** with timing off. That accounts for the nominal loop, not the hardware wait or the H/V differences.
+
+For a separate nominal timing-table check, run `python tools/validation/check_cpu_timing.py --tests PATH` with the pinned [SingleStepTests data](cpu-validation.md#external-instruction-vectors) for `MOVE.b`, `MOVE.w`, `MOVE.l`, `LEA` and `EOR.w`. This compares the tables to **non-faulting** instruction durations and, for the timed absolute-long MOVE subset, the start offsets of the operand beats. It reports unmodelled and address-error vectors separately.
+
+## Next hardware milestones
+
+1. Expand timing to more opcodes, starting with data-dependent shifts and multiply/divide. Then validate placement of fetch, operand, dummy and stack beats, with bus-refresh waits kept distinct from nominal CPU cycles.
+2. Measure the H/V transitions and split IRQ assertion from acceptance on a common device timeline. Model real IRQ entry and stack-frame return, plus shared Z80 bus waits. The existing IRQ adapter and scanline scheduling do not implement these timings.
+3. Replace instant DMA with measured elapsed time and stalls, then validate FIFO and DMA transfer slots and mid-line visibility. The ignored `test_roms/` directory may contain `VDPFIFOTesting`, `Direct-Color-DMA`, `vctest` and `cram flicker`; they are not required for CI. Do not feed the current GPGX DMA helper arbitrary absolute timestamps: its VBlank calculation assumes the interpreter's frame origin, not the recomp's line-0 origin.
+4. Qualify the original hardware build of *Overdrive*, then *Overdrive 2* in PAL/50 Hz. Compare GPGX for integration; use BlastEm as a second emulator and a named hardware revision for claims about the console. Capture actual mid-line effects and audio, not just boot or framebuffer output at the end of a frame. See [Kabuto's hardware notes](https://plutiedev.com/mirror/kabuto-hardware-notes) for DMA/FIFO contention and board-specific effects.

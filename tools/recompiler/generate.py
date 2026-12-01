@@ -23,6 +23,7 @@ from capstone.m68k import *
 # Import the analyzer
 sys.path.insert(0, os.path.dirname(__file__))
 from analyze import GenesisROM, M68KAnalyzer, decode_control_operand, decode_control_target
+from timing import fixed_timing, pre_operand_cycles
 
 
 # ============================================================
@@ -60,7 +61,8 @@ class M68KTranslator:
     BSR_CYCLES = 18      # BSR.B and BSR.W (taken)
     RTS_CYCLES = 16
 
-    def __init__(self, rom, labels, instrument_timing=False, instrument_call_timing=False):
+    def __init__(self, rom, labels, instrument_timing=False, instrument_call_timing=False,
+                 trace_timing=False, require_timing=False):
         self.rom = rom
         self.labels = labels  # addr -> label name
         self.func_start = 0
@@ -70,14 +72,21 @@ class M68KTranslator:
         # Emit checked word/long accessors (address_error.h) for the supported forms below.
         # False reproduces the unchecked bus_* emission for those forms.
         self.checked_access = True
-        # Opt-in timing pilot: bracket the narrow instruction forms in _timing_form /
-        # _gen_dbcc with bus_insn_begin/end (see docs/recomp-runtime.md). Everything else
+        # Opt-in timing pilot: bracket the instruction forms in _timing_form, _gen_bra, _gen_bcc
+        # and _gen_dbcc with bus_insn_begin/end (see docs/recomp-runtime.md). Everything else
         # keeps the legacy bus-driven clock and delivery behaviour.
-        self.instrument_timing = instrument_timing
+        self.instrument_timing = instrument_timing or require_timing
         # Separate opt-in (--instrument-call-timing): timed JSR (xxx).L, BSR.B/.W and RTS using the
         # func_table_*_timed helpers, which close each interval at the stack-operation boundary.
         # Independent of instrument_timing so the pilot fixture can still measure its pre-RTS loop.
-        self.instrument_call_timing = instrument_call_timing
+        self.instrument_call_timing = instrument_call_timing or require_timing
+        # --require-timing: both flags above, and an instruction emitted without any timed interval
+        # fails translation.
+        self.require_timing = require_timing
+        # Opt-in (--trace-timing): call genrecomp_timing_trace_instruction (<genrecomp/timing_trace.h>)
+        # for every translated instruction, after its inline bus_insn_begin if it has one and before
+        # its code. Independent of both timing flags above.
+        self.trace_timing = trace_timing
 
     # ----------------------------------------------------------------
     # Address-error (vector 3) support matrix.
@@ -186,25 +195,58 @@ class M68KTranslator:
         # DBRA is bracketed inside _gen_dbcc (its two end boundaries differ);
         # every other timed form gets a single straight-line bracket here.
         if not base_mnem.startswith('db'):
-            form = self._timing_form(mnemonic, op_str, size) if self.instrument_timing else None
+            form = self._timing_form(mnemonic, op_str, raw_bytes) if self.instrument_timing else None
             if form is not None:
                 total, beats = form
                 next_pc = (addr + len(raw_bytes)) & 0xFFFFFFFF
-                c_code = (f'bus_insn_begin({self._logical_pc(addr)}); {c_code} '
-                          f'bus_insn_end({self._logical_pc(next_pc)}, {total - 4 * beats}u);')
+                # Time known to precede the first operand beat is charged there, not at the end.
+                leading = pre_operand_cycles(int.from_bytes(raw_bytes[:2], 'big'))
+                advance = f'bus_insn_advance({leading}u); ' if leading else ''
+                c_code = (f'{self._insn_begin(addr)}{advance}{c_code} '
+                          f'bus_insn_end({self._logical_pc(next_pc)}, {total - 4 * beats - leading}u);')
+        if (self.require_timing and not re.search(r'\bbus_insn_begin\(|\bfunc_table_(?:jsr|rts)_timed', c_code)
+                and not self._is_abort_only_timed_op(addr, raw_bytes)):
+            raise TranslationError(addr, mnemonic, op_str, raw_bytes, 'no nominal timing rule (--require-timing)')
+        # A separate statement after the label, so gotos pass through it. Forms with an inline
+        # interval already carry the call (_insn_begin). The func_table_*_timed helpers open their
+        # interval at run time, so for those the call necessarily precedes bus_insn_begin.
+        if self.trace_timing and 'bus_insn_begin(' not in c_code:
+            lines.append(f'    {self._trace_call(addr)}')
         lines.append(f"    {c_code}")
 
         return lines
 
-    def _timing_form(self, mnemonic, op_str, size):
-        """Pilot timing table: (total_cpu_cycles, bus_data_beats) for the narrow set of
-        instruction forms the acceptance fixture exercises, else None (unbracketed).
-        ``beats`` is the number of 16-bit bus accesses the emitted code already performs,
-        each of which the production bus charges at 4 CPU cycles; bus_insn_end then
-        charges only the remainder, so nothing is double-counted.
+    def _is_abort_only_timed_op(self, addr, raw_bytes):
+        """BRA.B/.W, BSR.B/.W, DBRA or JSR (xxx).L with a static odd target: the whole emission
+        is the address-error abort of an otherwise timed instruction, so it needs no rule."""
+        opcode = int.from_bytes(raw_bytes[:2], 'big')
+        timed_op = ((opcode >> 8 in (0x60, 0x61) and self._short_branch_width(raw_bytes) is not None)
+                    or opcode & 0xFFF8 == 0x51C8
+                    or (opcode == 0x4EB9 and len(raw_bytes) == 6))
+        target = decode_control_target(raw_bytes, addr) if timed_op else None
+        return target is not None and bool(target & 1)
+
+    def _trace_call(self, addr):
+        pc = self._logical_pc(f'0x{addr:06X}u')
+        return f'genrecomp_timing_trace_instruction({pc});'
+
+    def _insn_begin(self, addr):
+        """Open an inline timed interval. The trace call follows it: interrupts delivered on entry
+        belong to the previous boundary, and no bus beat of this instruction has happened yet."""
+        begin = f'bus_insn_begin({self._logical_pc(addr)}); '
+        return f'{begin}{self._trace_call(addr)} ' if self.trace_timing else begin
+
+    def _timing_form(self, mnemonic, op_str, raw_bytes):
+        """Pilot timing table: (total_cpu_cycles, bus_data_beats) for the straight-line
+        forms below, else None (unbracketed).
+        ``beats`` is the number of bus accesses (byte or 16-bit) the emitted code already
+        performs, each of which the production bus charges at 4 CPU cycles; bus_insn_advance
+        (timing.pre_operand_cycles, before the first beat) and bus_insn_end then charge only
+        the remainder, so nothing is double-counted.
+          MOVE (not MOVEA / SR / CCR / USP), LEA,
+          ANDI.B/.W #imm,Dn, EOR.W Dn,Dn          timing.fixed_timing(first opcode word)
           MOVEQ #i8,Dn            4 cycles, 0 beats
           ADDQ.W #i8,Dn          4 cycles, 0 beats
-          MOVE.L (An),(An)      20 cycles, 4 beats (two 32-bit accesses)
           CLR.W (An)+           12 cycles, 1 beat (the emitted write; see the note below)
           CMPA.L #imm,An        14 cycles, 0 beats (operand comes from the instruction stream)
           ADD.W (An)+,Dn         8 cycles, 1 beat (the word read; the (An)+ increment is unchanged)
@@ -213,10 +255,12 @@ class M68KTranslator:
         charged as extra time, not as a bus access: totals are right, the access ORDER is not (a read
         of a side-effecting region would be missed). That is a separate fidelity gap, deliberately
         not hidden or fixed here.
-        DBRA is handled in _gen_dbcc. ADDQ other than word-to-data-register, every
-        other DBcc variant, the setup MOVEA.L #imm instructions and RTS are
-        deliberately left uninstrumented in this pilot (see
-        Scratch/genrecomp-archive/genrecomp-timing/timing_acceptance.c)."""
+        BRA.B/.W, Bcc.B/.W and DBRA have path-dependent boundaries and are bracketed in
+        their generators. ADDQ other than word-to-data-register, every other DBcc variant,
+        MOVEA and RTS are deliberately left uninstrumented here."""
+        fixed = fixed_timing(int.from_bytes(raw_bytes[:2], 'big'))
+        if fixed is not None:
+            return fixed
         ops = self._split_operands(op_str) if op_str else []
         base = mnemonic.split('.')[0]
         if base == 'moveq' and len(ops) == 2 and self._reg(ops[1]):
@@ -225,10 +269,6 @@ class M68KTranslator:
         if mnemonic == 'addq.w' and len(ops) == 2 \
                 and re.fullmatch(r'd[0-7]', ops[1].strip().lower()):
             return 4, 0
-        if base == 'move' and size == 32 and len(ops) == 2 \
-                and re.fullmatch(r'\(a[0-7]\)', ops[0].strip().lower()) \
-                and re.fullmatch(r'\(a[0-7]\)', ops[1].strip().lower()):
-            return 20, 4
         if mnemonic == 'clr.w' and len(ops) == 1 and re.fullmatch(r'\(a[0-7]\)\+', ops[0].strip().lower()):
             return 12, 1
         if mnemonic == 'cmpa.l' and len(ops) == 2 and ops[0].strip().startswith('#') \
@@ -1772,8 +1812,25 @@ class M68KTranslator:
             fault = self._fetch_error(expression, self._logical_pc(addr + 2), raw_bytes)
             return f'{{ {fault} }}'
         if local:
-            return f'goto {self.labels.get(target, f"loc_{target:06X}")};'
-        return f'{{ func_table_call({expression}); return; }}'
+            action = f'goto {self.labels.get(target, f"loc_{target:06X}")};'
+        else:
+            action = f'{{ func_table_call({expression}); return; }}'
+        if self.instrument_timing and self._short_branch_width(raw_bytes):
+            # No operand bus beats. The interval closes before the transfer, so queued work
+            # drains with the destination as its resume PC.
+            return f'{self._insn_begin(addr)}bus_insn_end({expression}, {self.BRA_CYCLES}u); {action}'
+        return action
+
+    @staticmethod
+    def _short_branch_width(raw_bytes):
+        """16 or 8 for the 68000 word / byte displacement forms of BRA and Bcc, else None. A byte
+        displacement of $FF is an ordinary (always odd) 68000 byte displacement; the 68020 long
+        form that shares it is longer than one word."""
+        if len(raw_bytes) == 4 and raw_bytes[1] == 0:
+            return 16
+        if len(raw_bytes) == 2 and raw_bytes[1] != 0:
+            return 8
+        return None
 
     def _gen_bsr(self, ops, addr, raw_bytes):
         control = self._control(raw_bytes, addr)
@@ -1861,47 +1918,45 @@ class M68KTranslator:
         if target & 1:
             fault = self._fetch_error(expression, self._logical_pc(addr + 2), raw_bytes)
             action = f'{{ {fault} }}'
-            timing = self._bne_timing(cc_macro, raw_bytes)
+            # Only the untaken path closes the interval; a taken fetch fault abandons it
+            # (m68k_address_error clears the live interval and does not return).
+            timing = self._bcc_timing(raw_bytes)
             if timing is None:
                 return f'if ({cc_macro}) {action}'
             next_pc = self._logical_pc((addr + len(raw_bytes)) & 0xFFFFFFFF)
-            return (f'bus_insn_begin({self._logical_pc(addr)}); if ({cc_macro}) {action} '
+            return (f'{self._insn_begin(addr)}if ({cc_macro}) {action} '
                     f'bus_insn_end({next_pc}, {timing[1]}u);')
         if local:
             action = f'goto {self.labels.get(target, f"loc_{target:06X}")};'
         else:
             action = f'{{ func_table_call({expression}); return; }}'
-        timed = self._bne_timing(cc_macro, raw_bytes)
+        timed = self._bcc_timing(raw_bytes)
         if timed is not None:
-            # BNE.B / BNE.W under --instrument-timing. No operand bus beats, so the whole total is
+            # Bcc.B / Bcc.W under --instrument-timing. No operand bus beats, so the whole total is
             # charged at the closing boundary. The interval opens BEFORE the condition is evaluated and
             # closes exactly once on each path, before the goto / tail dispatch, with the full logical
             # PC of wherever execution continues (taken: the target; otherwise the fallthrough).
             taken_cycles, not_taken_cycles = timed
             next_pc = (addr + len(raw_bytes)) & 0xFFFFFFFF
-            return (f'bus_insn_begin({self._logical_pc(addr)}); '
+            return (f'{self._insn_begin(addr)}'
                     f'if ({cc_macro}) {{ bus_insn_end({expression}, {taken_cycles}u); {action} }} '
                     f'bus_insn_end({self._logical_pc(next_pc)}, {not_taken_cycles}u);')
         return f'if ({cc_macro}) {action}'
 
-    BNE_TAKEN_CYCLES = 10
-    BNE_B_NOT_TAKEN_CYCLES = 8
-    BNE_W_NOT_TAKEN_CYCLES = 12
+    BRA_CYCLES = 10
+    BCC_TAKEN_CYCLES = 10
+    BCC_B_NOT_TAKEN_CYCLES = 8
+    BCC_W_NOT_TAKEN_CYCLES = 12
 
-    def _bne_timing(self, cc_macro, raw_bytes):
-        """(taken, not_taken) CPU cycles for BNE.B / BNE.W and BCS.B when --instrument-timing is on,
-        else None. Every other Bcc condition, BCS.W, and the 68020 .L form (displacement byte $FF)
-        stay untimed. Bcc timing is condition-independent: 10 taken, 8 (.B) / 12 (.W) not taken."""
-        if not self.instrument_timing or cc_macro not in ('M68K_CC_NE', 'M68K_CC_CS'):
+    def _bcc_timing(self, raw_bytes):
+        """(taken, not_taken) CPU cycles for Bcc.B / Bcc.W when --instrument-timing is on, else
+        None (including the 68020 .L form). Bcc timing is condition-independent: 10 taken,
+        8 (.B) / 12 (.W) not taken."""
+        width = self._short_branch_width(raw_bytes) if self.instrument_timing else None
+        if width is None:
             return None
-        displacement = raw_bytes[1] if len(raw_bytes) > 1 else None
-        if cc_macro == 'M68K_CC_CS' and not (displacement not in (None, 0, 0xFF) and len(raw_bytes) == 2):
-            return None
-        if displacement == 0 and len(raw_bytes) == 4:      # BNE.W
-            return self.BNE_TAKEN_CYCLES, self.BNE_W_NOT_TAKEN_CYCLES
-        if displacement not in (None, 0, 0xFF) and len(raw_bytes) == 2:   # BNE.B
-            return self.BNE_TAKEN_CYCLES, self.BNE_B_NOT_TAKEN_CYCLES
-        return None
+        not_taken = self.BCC_B_NOT_TAKEN_CYCLES if width == 8 else self.BCC_W_NOT_TAKEN_CYCLES
+        return self.BCC_TAKEN_CYCLES, not_taken
 
     def _gen_scc(self, cc_macro, ops):
         r = self._reg(ops[0])
@@ -1934,7 +1989,7 @@ class M68KTranslator:
                 taken_pc = self._logical_pc(target) if local else expression
                 taken = f'{{ bus_insn_end({taken_pc}, 10u); {action} }}'
                 fallthrough = f'bus_insn_end({self._logical_pc(next_pc)}, 14u);'
-                begin = f'bus_insn_begin({self._logical_pc(addr)}); '
+                begin = self._insn_begin(addr)
                 return f'{begin}{{ {decrement}if (_cnt != -1) {taken} {fallthrough} }}'
             if cc_macro == '0':
                 return f'{{ {decrement}if (_cnt != -1) {action} }}'
@@ -2152,7 +2207,9 @@ class CodeGenerator:
             return []
         import ramcode
         options = dict(instrument_timing=self.translator.instrument_timing,
-                       instrument_call_timing=self.translator.instrument_call_timing)
+                       instrument_call_timing=self.translator.instrument_call_timing,
+                       trace_timing=self.translator.trace_timing,
+                       require_timing=self.translator.require_timing)
         starts = {f['start'] for f in functions}
         names = {f['name'] for f in functions} | set(self.analyzer.labels.values())
         entries = []
@@ -2341,6 +2398,9 @@ class CodeGenerator:
         lines.append('#define RECOMP_FUNCS_H')
         lines.append('')
         lines.append('#include <genrecomp/genrecomp.h>')
+        # Every generated .c file (ROM chunks and RAM code) includes this header.
+        if getattr(self.translator, 'trace_timing', False):  # translator is optional here
+            lines.append('#include <genrecomp/timing_trace.h>')
         lines.append('')
         # MSVC-compatible helpers for post-increment/pre-decrement addressing modes
         lines.append('/* Post-increment read: read from (An) then An += size */')
@@ -2386,9 +2446,17 @@ def main():
                              'closing each interval at the stack-operation boundary; independent of '
                              '--instrument-timing, all other forms keep legacy behaviour')
     parser.add_argument('--instrument-timing', action='store_true',
-                        help='emit opt-in bus_insn_begin/end brackets for the narrow pilot '
-                             'instruction forms (MOVEQ, ADDQ.W #i8,Dn, ADD.W (An)+,Dn, DBRA, BNE.B/.W, MOVE.L (An),(An)); '
-                             'all other instructions keep the legacy bus-driven behaviour')
+                        help='emit opt-in bus_insn_begin/end brackets for the pilot instruction forms '
+                             '(MOVE, LEA, MOVEQ, ANDI.B/.W #i,Dn, EOR.W Dn,Dn, ADDQ.W #i8,Dn, '
+                             'ADD.W (An)+,Dn, CLR.W (An)+, CMPA.L #imm,An, even-target BRA.B/.W, Bcc.B/.W, '
+                             'DBRA); all other instructions keep the legacy bus-driven behaviour')
+    parser.add_argument('--require-timing', action='store_true',
+                        help='enable --instrument-timing and --instrument-call-timing, and fail generation '
+                             'on any instruction that has no nominal timing rule (static odd-target '
+                             'abort paths of otherwise timed branches and calls are accepted)')
+    parser.add_argument('--trace-timing', action='store_true',
+                        help='emit opt-in genrecomp_timing_trace_instruction(logical_pc) at the start of '
+                             'every translated instruction; independent of the timing instrumentation flags')
     args = parser.parse_args()
 
     import json
@@ -2439,7 +2507,8 @@ def main():
 
     print("\n--- Phase 2: Code Generation ---")
     translator = M68KTranslator(rom, analyzer.labels, instrument_timing=args.instrument_timing,
-                                  instrument_call_timing=args.instrument_call_timing)
+                                  instrument_call_timing=args.instrument_call_timing,
+                                  trace_timing=args.trace_timing, require_timing=args.require_timing)
     translator.pc_switches = analyzer.pc_switches
     generator = CodeGenerator(rom, analyzer, translator, args.output_dir)
     generator.title = cfg.get('title', rom.title_overseas or 'a Genesis ROM')

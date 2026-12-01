@@ -88,11 +88,12 @@ void bus_set_vblank_callback(bus_vblank_callback_t cb);
  *   bus_insn_begin(pc);      boundary: queued work (VBlank callback, then a pending unmasked IRQ)
  *                            is delivered HERE, so an IRQ eligible at entry is taken before the
  *                            instruction; then the interval is live.
+ *   bus_insn_advance(n);     charge n CPU cycles while the interval is live (e.g. before a data beat).
  *   ... data beats ...       still 28 master clocks each and full scanline/VDP/Z80/audio
  *                            accounting, but the VBlank callback, pending-IRQ delivery and
  *                            recomp_m68k_interrupt() requests are queued, not run.
  *   bus_insn_end(next, n);   charges n EXTRA CPU cycles (x7 master clocks; the caller subtracts
- *                            the beats already charged, e.g. MOVE.L (An),(An): 20 - 4*4 = 4),
+ *                            earlier advance calls and beats, e.g. MOVE.L (An),(An): 20 - 4*4 = 4),
  *                            closes the interval and delivers queued work at this boundary.
  *
  * pc values are full logical PCs. bus_insn_boundary_pc() is the PC of the boundary being
@@ -106,9 +107,14 @@ void bus_set_vblank_callback(bus_vblank_callback_t cb);
  * Not modelled: instruction fetch/prefetch beats or replay of lower generic IRQ requests. The VDP HInt
  * has its own latch and survives higher levels. */
 void bus_insn_begin(uint32_t logical_pc);
+void bus_insn_advance(unsigned cpu_cycles);
 void bus_insn_end(uint32_t next_logical_pc, unsigned extra_cpu_cycles);
 bool bus_insn_active(void);
 uint32_t bus_insn_boundary_pc(void);
 void bus_insn_reset(void); /* clear instruction intervals and latched bus events at reset */
+
+/* Open the opt-in timing trace for the runtime side (environment, see timing_trace.h) and attach the bus
+ * clock and IRQ observer. genrecomp_load_rom() calls it after reset; off and free unless configured. */
+void bus_timing_trace_open(void);
 
 #endif /* GENRECOMP_BUS_H */

@@ -1,0 +1,136 @@
+"""Run the H/V ROM in three builds and check the known register-loop timing."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import struct
+import subprocess
+import sys
+import tempfile
+
+from compare_timing import compare, read_trace, without_refresh
+
+
+TRACE_LIMIT = 12000
+CPU_LOOP_TICKS = 152 * 7
+
+
+def launch(executable, rom, directory, side):
+    directory.mkdir()
+    trace = directory / 'trace.jsonl'
+    env = dict(os.environ, GENRECOMP_TIMING_TRACE=str(trace), GENRECOMP_TIMING_TRACE_LIMIT=str(TRACE_LIMIT))
+    with (directory / 'run.log').open('wb') as log:
+        result = subprocess.run([str(executable.resolve()), '--headless', '--frames', '1',
+                                 '--ram-dump', f'{directory}:1', str(rom)], env=env, timeout=45,
+                                stdout=log, stderr=subprocess.STDOUT)
+    if result.returncode:
+        raise ValueError(f'{executable}: exit {result.returncode}; see {directory / "run.log"}')
+    records = read_trace(trace)
+    _, begin = next(records, (0, {}))
+    if (begin.get('event'), begin.get('schema'), begin.get('side')) != ('trace_begin', 1, side):
+        raise ValueError(f'{trace}: missing or wrong trace header')
+    count = 0
+    end = {}
+    for _, end in records:
+        count += 1
+    if end.get('event') != 'trace_end' or end.get('events') != count - 1:
+        raise ValueError(f'{trace}: missing or invalid trace footer')
+    return trace
+
+
+def samples(directory):
+    data = (directory / 'ram_000000.bin').read_bytes()
+    # The CMake backend builds GPGX with LSB_FIRST on Windows/Linux x86-64.
+    loop_count, marker = struct.unpack_from('<HH', data)
+    if (loop_count, marker) != (10, 0x600D):
+        raise ValueError(f'{directory}: fixture incomplete: count={loop_count}, marker={marker:#06x}')
+    result = struct.unpack_from('<8H', data, 0x10)
+    if any(a >> 8 == b >> 8 for a, b in zip(result, result[1:])):
+        raise ValueError(f'{directory}: duplicate adjacent V-counter samples')
+    return result
+
+
+def loop_ticks(trace, labels, *, nominal=False):
+    start = None
+    events = read_trace(trace)
+    for _, event in without_refresh(events) if nominal else events:
+        if event['event'] != 'insn':
+            continue
+        if start is None and event['pc'] == labels['cycle_start']:
+            start = event['tick']
+        elif start is not None and event['pc'] == labels['cycle_end']:
+            return event['tick'] - start
+    raise ValueError(f'{trace}: missing loop anchors')
+
+
+def poll_ticks(trace, labels):
+    start = data_tick = None
+    for _, event in read_trace(trace):
+        if start is None:
+            if event['event'] == 'insn' and event.get('pc') == labels['hv_poll']:
+                start = event['tick']
+        elif event['event'] == 'r16' and event.get('addr') == 0xC00008 and data_tick is None:
+            data_tick = event['tick']
+        elif event['event'] == 'insn':
+            if data_tick is not None:
+                return data_tick - start, event['tick'] - start
+            break
+    raise ValueError(f'{trace}: missing first poll instruction or H/V read')
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('fixture', type=Path, help='output directory of make_timing_rom.py')
+    parser.add_argument('--reference', type=Path, required=True, help='trace-capable genrecomp_ref')
+    parser.add_argument('--legacy', type=Path, required=True, help='emitted probe, trace on, instruction timing off')
+    parser.add_argument('--timed', type=Path, required=True, help='emitted probe with trace and timing on')
+    parser.add_argument('--verify-repeat', action='store_true', help='also check byte-for-byte trace determinism')
+    args = parser.parse_args()
+    try:
+        fixture = args.fixture.resolve()
+        labels = json.loads((fixture / 'labels.json').read_text(encoding='utf-8'))
+        rom = fixture / 'timing-hv.bin'
+        output = Path(tempfile.mkdtemp(prefix='run-', dir=fixture))
+        print(f'artifacts: {output}', flush=True)
+        traces = {}
+        loop = {}
+        polls = {}
+        for name in ('reference', 'legacy', 'timed'):
+            directory = output / name
+            executable = getattr(args, name)
+            side = 'ref' if name == 'reference' else 'runtime'
+            trace = launch(executable, rom, directory, side)
+            traces[name] = trace
+            raw_ticks = loop_ticks(trace, labels)
+            loop[name] = loop_ticks(trace, labels, nominal=True)
+            values = ' '.join(f'{value:04X}' for value in samples(directory))
+            polls[name] = poll_ticks(trace, labels)
+            print(f'{name:9}: {raw_ticks:4d} master clocks ({loop[name]:4d} nominal); '
+                  f'first H/V read +{polls[name][0]} mclk; H/V samples {values}')
+            if args.verify_repeat:
+                repeat = launch(executable, rom, output / f'{name}-repeat', side)
+                if repeat.read_bytes() != trace.read_bytes():
+                    raise ValueError(f'{name}: repeated trace was not identical')
+
+        window = dict(events=('insn',), start_pc=labels['cycle_start'], stop_pc=labels['cycle_end'],
+                      relative=True, ignore_refresh=True)
+        count, mismatch = compare(read_trace(traces['reference']), read_trace(traces['timed']), **window)
+        _, negative = compare(read_trace(traces['reference']), read_trace(traces['legacy']), **window)
+        if loop != {'reference': CPU_LOOP_TICKS, 'legacy': 0, 'timed': CPU_LOOP_TICKS} or mismatch or not negative:
+            print(f'FAIL: nominal loop comparison: {mismatch}; negative control: {negative}', file=sys.stderr)
+            return 1
+        print(f'PASS: {count} register-loop instruction times match; timing-off negative control diverges')
+        # MOVE.W abs.L,Dn: 8 cycles of leading fetch time, 4 for the operand, 4 trailing.
+        if polls['legacy'] != (28, 28) or polls['timed'] != (84, 112):
+            print(f'FAIL: unexpected H/V read / instruction-end placement: {polls}', file=sys.stderr)
+            return 1
+        print('PASS: timed H/V read completes at +84 mclk, instruction ends at +112 mclk')
+    except (OSError, ValueError, KeyError, struct.error, subprocess.TimeoutExpired) as exc:
+        print(f'timing probe: {exc}', file=sys.stderr)
+        return 2
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

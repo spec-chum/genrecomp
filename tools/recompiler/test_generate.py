@@ -15,7 +15,9 @@ from unittest import mock
 import warnings
 
 from generate import CodeGenerator, GenerationError, M68KTranslator, TranslationError, main as generate_main
-from analyze import GenesisROM, M68KAnalyzer, decode_control_operand, decode_control_target
+from analyze import (GenesisROM, M68KAnalyzer, decode_control_operand, decode_control_target,
+                     decode_instruction, new_disassembler)
+from timing import fixed_timing, pre_operand_cycles
 
 
 C_SOURCE = r'''#include <genrecomp/genrecomp.h>
@@ -3371,7 +3373,7 @@ int main(void) {
     def test_bne_timing_brackets_both_sizes_and_paths_under_the_pilot_flag(self):
         """BNE.B/.W (--instrument-timing only): 10 cycles taken, 8 (B) / 12 (W) not taken, no operand
         beats to subtract. The interval opens before the condition and closes once per path, before the
-        goto / tail dispatch, with full logical PCs. Other Bcc forms and the call flag are untouched."""
+        goto / tail dispatch, with full logical PCs. The long form and the call flag are untouched."""
         def translated(mnemonic, operands, raw, labels, **flags):
             translator = M68KTranslator(None, labels, **flags)
             return chr(10).join(translator.translate_instruction(
@@ -3403,16 +3405,467 @@ int main(void) {
                 legacy = translated(mnemonic, '$206', raw, local)
                 self.assertEqual(legacy.strip(), 'if (M68K_CC_NE) goto loc_000206;')
                 self.assertEqual(translated(mnemonic, '$206', raw, local, instrument_call_timing=True), legacy)
-        # Other conditions and the 68020 long form are not timed.
-        for mnemonic, raw in (('beq.b', '6704'), ('bcc.b', '6404'), ('blt.w', '6D000004'), ('bne.l', '66FF00000004')):
+        # The 68020 long form is not timed.
+        self.assertNotIn('bus_insn', translated('bne.l', '$206', bytes.fromhex('66FF00000004'), local,
+                                                instrument_timing=True))
+
+    def test_every_ordinary_bcc_and_even_bra_is_timed_under_the_pilot_flag(self):
+        """All 14 Bcc conditions: 10 taken, 8 (.B) / 12 (.W) not taken. Even-target BRA.B/.W: 10.
+        A byte displacement of $FF is an odd 68000 target: untaken is timed, taken faults inside the
+        interval. Odd BRA, the long forms, calls, JMP, conditional DBcc and MOVEA stay as they were."""
+        local = {0x206: 'loc_000206'}
+
+        def translated(mnemonic, operands, raw, labels=local, **flags):
+            translator = M68KTranslator(None, labels, **flags)
+            return '\n'.join(translator.translate_instruction(
+                0x200, mnemonic, operands, bytes.fromhex(raw), 0x200, 0x210)).strip()
+
+        def pc(value):
+            return f'func_table_logical_pc({value})'
+
+        begin = f'bus_insn_begin({pc(512)}); '
+        target = pc('0x00000206u')
+        for code, (suffix, macro) in zip(range(2, 16), M68KTranslator.CC_MAP.items()):
+            for size, raw, fall, cycles in (('b', f'{0x60 + code:02x}04', 0x202, 8),
+                                            ('w', f'{0x60 + code:02x}000004', 0x204, 12)):
+                with self.subTest(condition=suffix, size=size):
+                    mnemonic = f'b{suffix}.{size}'
+                    self.assertEqual(translated(mnemonic, '$206', raw, instrument_timing=True),
+                                     f'{begin}if ({macro}) {{ bus_insn_end({target}, 10u); goto loc_000206; }} '
+                                     f'bus_insn_end({pc(fall)}, {cycles}u);')
+                    for flags in ({}, {'instrument_call_timing': True}):
+                        self.assertEqual(translated(mnemonic, '$206', raw, **flags),
+                                         f'if ({macro}) goto loc_000206;')
+            with self.subTest(condition=suffix, size='$ff'):
+                raw = f'{0x60 + code:02x}ff'
+                legacy = translated(f'b{suffix}.b', '$201', raw)
+                self.assertIn('m68k_address_error(', legacy)
+                action = legacy[len(f'if ({macro}) '):]
+                self.assertEqual(translated(f'b{suffix}.b', '$201', raw, instrument_timing=True),
+                                 f'{begin}if ({macro}) {action} bus_insn_end({pc(514)}, 8u);')
+
+        for mnemonic, raw in (('bra.b', '6004'), ('bra.w', '60000004')):
             with self.subTest(mnemonic=mnemonic):
-                self.assertNotIn('bus_insn', translated(mnemonic, '$206', bytes.fromhex(raw), local,
-                                                        instrument_timing=True))
+                self.assertEqual(translated(mnemonic, '$206', raw, instrument_timing=True),
+                                 f'{begin}bus_insn_end({target}, 10u); goto loc_000206;')
+                self.assertEqual(translated(mnemonic, '$206', raw), 'goto loc_000206;')
+                self.assertEqual(translated(mnemonic, '$206', raw, instrument_call_timing=True),
+                                 'goto loc_000206;')
+                traced = translated(mnemonic, '$206', raw, instrument_timing=True, trace_timing=True)
+                self.assertTrue(traced.startswith(
+                    f'{begin}genrecomp_timing_trace_instruction({pc("0x000200u")}); bus_insn_end('), traced)
+        for mnemonic, raw in (('bra.b', '601e'), ('bra.w', '6000001e')):     # leaves the function
+            with self.subTest(mnemonic=mnemonic, form='non-local'):
+                far = pc('0x00000220u')
+                self.assertEqual(translated(mnemonic, '$220', raw, {}, instrument_timing=True),
+                                 f'{begin}bus_insn_end({far}, 10u); {{ func_table_call({far}); return; }}')
+
+        for mnemonic, operands, raw in (
+            ('bra.b', '$201', '60ff'), ('bra.b', '$207', '6005'), ('bra.w', '$207', '60000005'),
+            ('bra.l', '$206', '60ff00000004'), ('beq.l', '$206', '67ff00000004'),
+            ('bsr.b', '$206', '6104'), ('bsr.w', '$206', '61000004'), ('jsr', '$206.l', '4eb900000206'),
+            ('jmp', '$206.l', '4ef900000206'), ('rts', '', '4e75'), ('dbeq', 'd1, $206', '57c90004'),
+            ('movea.w', 'd0, a0', '3040'), ('movea.l', '(a0)+, a1', '2258'),
+            ('move.w', 'd0, sr', '46c0'), ('move.w', 'sr, d0', '40c0'), ('move.l', 'a0, usp', '4e60'),
+            ('andi.l', '#$1, d0', '028000000001'), ('andi.w', '#$1, (a0)', '02500001'),
+            ('andi.b', '#$1, ccr', '023c0001'), ('eor.l', 'd0, d1', 'b181'), ('eor.b', 'd0, d1', 'b101'),
+            ('eor.w', 'd0, (a1)', 'b151'),
+        ):
+            with self.subTest(mnemonic=mnemonic, operands=operands, form='untimed'):
+                legacy = translated(mnemonic, operands, raw)
+                self.assertEqual(translated(mnemonic, operands, raw, instrument_timing=True), legacy)
+                self.assertNotIn('bus_insn', legacy)
+
+    def test_fixed_timing_forms_execute_with_the_modelled_bus_beats_and_unchanged_results(self):
+        """Every MOVE size/EA pair, LEA, ANDI.B/.W to Dn and EOR.W Dn,Dn: run the default and the timed,
+        traced translation from one state. Same CPU state, memory and access sequence; one interval,
+        trace call first, every access inside it, and exactly the beats timing.fixed_timing claims."""
+        compiler = shutil.which('gcc') or shutil.which('clang')
+        if compiler is None:
+            self.skipTest('Fixed-timing execution regression requires GCC or Clang')
+        address = 0x1000
+
+        def extension(mode, register, size):
+            if mode in (5,) or (mode, register) == (7, 2):
+                return [0x0010]
+            if mode == 6 or (mode, register) == (7, 3):
+                return [0x2804]                                  # d2.l index, displacement 4
+            if mode != 7:
+                return []
+            return {0: [0x2000], 1: [0x00FF, 0x2000], 4: [0, 0x0012] if size == 2 else [0x0012]}[register]
+
+        encodings = []
+        for r, s in ((0, 1), (7, 7)):
+            sources = [(m, r) for m in range(7)] + [(7, n) for n in range(5)]
+            targets = [(m, s) for m in (0, 2, 3, 4, 5, 6)] + [(7, 0), (7, 1)]
+            for size in (1, 2, 3):                               # byte, long, word
+                for sm, sr in sources:
+                    for dm, dr in targets:
+                        if size == 1 and sm == 1:
+                            continue
+                        opcode = size << 12 | dr << 9 | dm << 6 | sm << 3 | sr
+                        encodings.append([opcode, *extension(sm, sr, size), *extension(dm, dr, size)])
+            for sm, sr in [(2, r), (5, r), (6, r)] + [(7, n) for n in range(4)]:
+                encodings.append([0x41C0 | s << 9 | sm << 3 | sr, *extension(sm, sr, 3)])
+            encodings += [[0x0200 | r, 0x000F], [0x0240 | r, 0x0F0F], [0xB140 | r << 9 | s]]
+
+        generator = CodeGenerator(None, None, None, str(self.root))
+        generator._generate_registration([])
+        (self.root / 'recomp_funcs.h').write_text(generator.sources['recomp_funcs.h'])
+        disassembler = new_disassembler()
+        functions, rows, leads = [], [], 0
+        for index, words in enumerate(encodings):
+            raw = struct.pack(f'>{len(words)}H', *words)
+            decoded = decode_instruction(disassembler, raw, address)
+            self.assertIsNotNone(decoded, raw.hex())
+            mnemonic, operands, size, decoded_raw = decoded
+            self.assertEqual((size, bytes(decoded_raw)), (len(raw), raw), raw.hex())
+            model = fixed_timing(words[0])
+            self.assertIsNotNone(model, raw.hex())
+            total, beats = model
+            self.assertGreaterEqual(total - 4 * beats, 0, raw.hex())
+            for name, flags in (('plain', {}), ('timed', dict(instrument_timing=True, trace_timing=True))):
+                body = M68KTranslator(None, {}, **flags).translate_instruction(
+                    address, mnemonic, operands, raw, address, address + size)
+                functions.append(f'static void {name}_{index}(void) {{\n' + '\n'.join(body) + '\n}')
+            leading = pre_operand_cycles(words[0])
+            self.assertGreaterEqual(total - 4 * beats - leading, 0, raw.hex())
+            leads += bool(leading)
+            rows.append(f'{{ plain_{index}, timed_{index}, {address + size}u, {beats}u, '
+                        f'{total - 4 * beats - leading}u, {leading}u, "{raw.hex()} {mnemonic} {operands}" }},')
+
+        harness = r'''#include <genrecomp/genrecomp.h>
+#include <stdio.h>
+#include <string.h>
+#include "recomp_funcs.h"
+static uint8_t memory[0x10000];
+static struct { uint32_t address, value, kind; } trail[2][32];
+static unsigned run, accesses[2], begins, ends, marks, outside, extra_seen, live, advances, lead_seen, misplaced;
+static uint32_t next_seen, begin_pc, mark_pc;
+static void note(uint32_t address, uint32_t value, uint32_t kind) {
+    unsigned n = accesses[run]++;
+    if (n < 32) { trail[run][n].address = address; trail[run][n].value = value; trail[run][n].kind = kind; }
+    if (run && (!live || !marks)) outside++;
+}
+uint8_t bus_read8(uint32_t a) { uint8_t v = memory[a & 0xFFFF]; note(a, v, 1); return v; }
+uint16_t bus_read16(uint32_t a) {
+    uint16_t v = (uint16_t)(memory[a & 0xFFFF] << 8 | memory[(a + 1) & 0xFFFF]);
+    note(a, v, 2); return v;
+}
+uint32_t bus_read32(uint32_t a) { uint32_t hi = bus_read16(a); return hi << 16 | bus_read16(a + 2); }
+void bus_write8(uint32_t a, uint8_t v) { note(a, v, 3); memory[a & 0xFFFF] = v; }
+void bus_write16(uint32_t a, uint16_t v) {
+    note(a, v, 4); memory[a & 0xFFFF] = (uint8_t)(v >> 8); memory[(a + 1) & 0xFFFF] = (uint8_t)v;
+}
+void bus_write32(uint32_t a, uint32_t v) { bus_write16(a, (uint16_t)(v >> 16)); bus_write16(a + 2, (uint16_t)v); }
+void bus_insn_begin(uint32_t pc) { begins++; live = 1; begin_pc = pc; }
+void bus_insn_advance(unsigned cycles) {
+    advances++; lead_seen = cycles;
+    if (!live || !marks || accesses[run]) misplaced++;
+}
+void bus_insn_end(uint32_t pc, unsigned extra) { ends++; live = 0; next_seen = pc; extra_seen = extra; }
+void genrecomp_timing_trace_instruction(uint32_t pc) { if (live && !accesses[run]) marks++; mark_pc = pc; }
+@FUNCTIONS@
+static const struct { void (*plain)(void); void (*timed)(void); uint32_t next; unsigned beats, extra, lead;
+                      const char *name; } cases[] = {
+@ROWS@
+};
+static void reset(void) {
+    for (unsigned i = 0; i < sizeof memory; i++) memory[i] = (uint8_t)(i * 7 + 3);
+    memset(&g_m68k, 0, sizeof g_m68k);
+    func_table_init(); m68k_set_sr(0x2715);
+    for (unsigned i = 0; i < 8; i++) { g_m68k.d[i] = 0x89AB0000u + i * 0x112u; g_m68k.a[i] = 0x3000u + i * 0x200u; }
+    g_m68k.d[2] = 4;
+}
+int main(void) {
+    static uint8_t plain_memory[0x10000];
+    int failures = 0;
+    for (unsigned i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        M68kContext plain_state;
+        accesses[0] = accesses[1] = begins = ends = marks = outside = live = 0;
+        advances = lead_seen = misplaced = 0;
+        memset(trail, 0, sizeof trail);
+        run = 0; reset(); cases[i].plain();
+        memcpy(&plain_state, &g_m68k, sizeof g_m68k); memcpy(plain_memory, memory, sizeof memory);
+        if (begins || marks || advances) failures++;
+        run = 1; reset(); cases[i].timed();
+        int same = !memcmp(&plain_state, &g_m68k, sizeof g_m68k) && !memcmp(plain_memory, memory, sizeof memory)
+                   && accesses[0] == accesses[1] && !memcmp(trail[0], trail[1], sizeof trail[0]);
+        if (!same || begins != 1 || ends != 1 || marks != 1 || outside || accesses[1] != cases[i].beats
+            || extra_seen != cases[i].extra || next_seen != cases[i].next || begin_pc != 0x1000u || mark_pc != 0x1000u
+            || advances != (cases[i].lead != 0) || lead_seen != cases[i].lead || misplaced) {
+            printf("%s: same=%d begins=%u ends=%u marks=%u outside=%u beats=%u/%u extra=%u/%u\n", cases[i].name,
+                   same, begins, ends, marks, outside, accesses[1], cases[i].beats, extra_seen, cases[i].extra);
+            failures++;
+        }
+    }
+    printf("cases=%u failures=%d\n", (unsigned)(sizeof cases / sizeof cases[0]), failures);
+    return failures != 0;
+}
+'''
+        source = self.root / 'fixed.c'
+        source.write_text(harness.replace('@FUNCTIONS@', '\n'.join(functions)).replace('@ROWS@', '\n'.join(rows)))
+        repo = Path(__file__).resolve().parents[2]
+        exe = self.root / ('fixed.exe' if sys.platform == 'win32' else 'fixed')
+        build = subprocess.run([compiler, '-std=c17', '-O1', '-I', str(repo / 'include'), str(source),
+                                str(repo / 'src/m68k.c'), str(repo / 'src/func_table.c'),
+                                str(repo / 'src/address_error.c'), '-o', str(exe)],
+                               capture_output=True, text=True, timeout=180)
+        self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
+        run = subprocess.run([str(exe)], capture_output=True, text=True, timeout=30)
+        self.assertEqual(run.returncode, 0, run.stdout[-4000:] + run.stderr)
+        self.assertIn(f'cases={len(encodings)} failures=0', run.stdout)
+        self.assertGreater(leads, 0)
+
+    # Records every interval, trace call and bus beat. The interval stubs enforce what bus.c enforces,
+    # through g_m68k.insn_live, which m68k_address_error() clears when it abandons an interval.
+    INTERVAL_C_SOURCE = r'''#include <genrecomp/genrecomp.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include "recomp_funcs.h"
+static uint8_t rom[0x10000], ram[0x10000];
+static unsigned hv_reads;
+void genrecomp_timing_trace_instruction(uint32_t pc) { printf("T %06X\n", (unsigned)pc); }
+void bus_insn_begin(uint32_t pc) {
+    if (g_m68k.insn_live) { puts("FATAL begin inside a live interval"); exit(4); }
+    g_m68k.insn_live = true; printf("B %06X\n", (unsigned)pc);
+}
+void bus_insn_end(uint32_t pc, unsigned extra) {
+    if (!g_m68k.insn_live) { puts("FATAL end without a live interval"); exit(4); }
+    g_m68k.insn_live = false; printf("E %06X %u\n", (unsigned)pc, extra);
+}
+void bus_insn_advance(unsigned cycles) {
+    if (!g_m68k.insn_live) { puts("FATAL advance without a live interval"); exit(4); }
+    printf("V %u\n", cycles);
+}
+static uint8_t peek(uint32_t a) { a &= 0xFFFFFF; return a >= 0xFF0000 ? ram[a & 0xFFFF] : (a < 0x10000 ? rom[a] : 0); }
+static void beat(void) { printf("%s\n", g_m68k.insn_live ? "A" : "OUTSIDE"); }
+uint8_t bus_read8(uint32_t a) { beat(); return peek(a); }
+uint16_t bus_read16(uint32_t a) {
+    beat();
+    if ((a & 0xFFFFFF) == 0xC00008) return (uint16_t)(++hv_reads / 3 << 8);   /* V changes every third read */
+    return (uint16_t)(peek(a) << 8 | peek(a + 1));
+}
+uint32_t bus_read32(uint32_t a) { uint32_t hi = bus_read16(a); return hi << 16 | bus_read16(a + 2); }
+void bus_write8(uint32_t a, uint8_t v) { beat(); a &= 0xFFFFFF; if (a >= 0xFF0000) ram[a & 0xFFFF] = v; }
+void bus_write16(uint32_t a, uint16_t v) {
+    beat(); a &= 0xFFFFFF;
+    if (a == 0xFFFFFE || (a == 0xFF0002 && v == 0x600D)) {
+        printf("DONE %u %u\n", (unsigned)(ram[0] << 8 | ram[1]), hv_reads); exit(0);
+    }
+    if (a >= 0xFF0000) { ram[a & 0xFFFF] = (uint8_t)(v >> 8); ram[(a + 1) & 0xFFFF] = (uint8_t)v; }
+}
+void bus_write32(uint32_t a, uint32_t v) { bus_write16(a, (uint16_t)(v >> 16)); bus_write16(a + 2, (uint16_t)v); }
+int main(int argc, char **argv) {
+    if (argc != 3) return 2;
+    FILE *file = fopen(argv[1], "rb");
+    if (!file || !fread(rom, 1, sizeof rom, file)) return 2;
+    fclose(file);
+    func_table_init(); m68k_address_error_reset(); recomp_register_all();
+    m68k_set_sr(0x2700); g_m68k.a[7] = g_m68k.ssp = 0xFF8000;
+    func_table_call((uint32_t)strtoul(argv[2], NULL, 16));
+    return 3;
+}
+'''
+
+    def build_interval_program(self, compiler, rom, config, timing=('--instrument-timing', '--instrument-call-timing')):
+        """CLI generation with tracing and timing, compiled against the recording harness."""
+        path = self.root / 'interval.json'
+        path.write_text(json.dumps(config))
+        output = self.root / 'interval'
+        run = subprocess.run([sys.executable, str(Path(__file__).with_name('generate.py')), str(rom), '-o',
+                              str(output), '-c', str(path), *timing, '--trace-timing'],
+                             capture_output=True, text=True)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        source = output / 'harness.c'
+        source.write_text(self.INTERVAL_C_SOURCE)
+        repo = Path(__file__).resolve().parents[2]
+        exe = output / ('interval.exe' if sys.platform == 'win32' else 'interval')
+        build = subprocess.run([compiler, '-std=c17', '-O1', '-I', str(repo / 'include'),
+                                *map(str, sorted(output.glob('*.c'))), str(repo / 'src/m68k.c'),
+                                str(repo / 'src/func_table.c'), str(repo / 'src/address_error.c'), '-o', str(exe)],
+                               capture_output=True, text=True, timeout=120)
+        self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
+        return output, exe
+
+    def test_timed_fetch_and_data_faults_abandon_the_interval(self):
+        """Untaken Bcc.B $FF completes; taken, it raises vector 3 with the interval abandoned, as does an
+        odd read inside a timed MOVE. The handler's own intervals then open normally."""
+        compiler = shutil.which('gcc') or shutil.which('clang')
+        if compiler is None:
+            self.skipTest('Timed fault execution regression requires GCC or Clang')
+        done = '33fc000100fffffe' '60fe'
+        rom = self.image({0x200: '7000' '66ff' '67ff' '4e75',
+                          0x220: '41f900ff0001' '3010' '4e75',
+                          0x240: done}, {3: 0x240})
+        _, exe = self.build_interval_program(compiler, rom, {'seeds': {'0x220': 'odd_read'}})
+
+        def events(entry):
+            run = subprocess.run([str(exe), str(rom), entry], capture_output=True, text=True, timeout=15)
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+            return run.stdout.splitlines()
+
+        # Frame writes (7 beats) and the vector read (2) are exception processing, outside any interval.
+        handler = ['OUTSIDE'] * 9 + ['B 000240', 'T 000240', 'V 12', 'A']      # MOVE.W #imm,abs.L
+        self.assertEqual(events('200')[:-1], [
+            'B 000200', 'T 000200', 'E 000202 4',
+            'B 000202', 'T 000202', 'E 000204 8',
+            'B 000204', 'T 000204', *handler])
+        self.assertEqual(events('220')[:-1], [
+            'B 000220', 'T 000220', 'E 000226 12',
+            'B 000226', 'T 000226', *handler])
+
+    def test_standalone_timing_probe_is_fully_timed_on_its_nominal_paths(self):
+        """tools/validation/make_timing_rom.py: every instruction has an inline interval with the trace
+        call straight after begin, no beat falls outside one, and the marked loop costs 152 cycles."""
+        validation = Path(__file__).resolve().parents[1] / 'validation'
+        if not (validation / 'make_timing_rom.py').is_file():
+            self.skipTest('tools/validation/make_timing_rom.py is not present in this tree')
+        compiler = shutil.which('gcc') or shutil.which('clang')
+        if compiler is None:
+            self.skipTest('Timing-probe execution regression requires GCC or Clang')
+        with mock.patch.object(sys, 'path', [str(validation), *sys.path]):
+            import make_timing_rom
+        data, config, labels = make_timing_rom.build_rom()
+        rom = self.root / 'probe.bin'
+        rom.write_bytes(data)
+        output, exe = self.build_interval_program(compiler, rom, config, timing=('--require-timing',))
+
+        statements = [line for path in sorted(output.glob('recomp_*.c')) for line in path.read_text().splitlines()
+                      if 'genrecomp_timing_trace_instruction(' in line]
+        self.assertTrue(statements)
+        for line in statements:
+            self.assertRegex(line, r'^    bus_insn_begin\([^;]*\); genrecomp_timing_trace_instruction\(')
+
+        # Entry $200 reads the version byte (memory: ROM data, so zero low nibble and no TMSS write).
+        run = subprocess.run([str(exe), str(rom), '200'], capture_output=True, text=True, timeout=30)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        lines = run.stdout.splitlines()
+        self.assertRegex(lines[-1], r'^DONE 10 \d+$')
+        live = None
+        cycles = 0
+        marks = []
+        for index, line in enumerate(lines[:-1]):
+            kind, *fields = line.split()
+            if kind == 'B':
+                self.assertIsNone(live)
+                live = fields[0]
+                self.assertEqual(lines[index + 1], f'T {live}')
+                marks.append((int(live, 16), cycles))
+            elif kind == 'A':
+                self.assertIsNotNone(live)
+                cycles += 4
+            elif kind == 'V':
+                self.assertEqual(lines[index - 1], f'T {live}')    # before the first beat
+                cycles += int(fields[0])
+            elif kind == 'E':
+                self.assertIsNotNone(live)
+                cycles += int(fields[1])
+                live = None
+            else:
+                self.assertEqual((kind, fields), ('T', [live]))
+        first = {}
+        for pc, at in marks:
+            first.setdefault(pc, at)
+        self.assertEqual(first[labels['cycle_end']] - first[labels['cycle_start']], 152)
+        self.assertIn(labels['hv_changed'], first)
+        # MOVE.W $C00008.l,D0: 8 cycles, the read beat, then the remaining 4 of 16.
+        poll = lines.index(f'B {labels["hv_poll"]:06X}')
+        self.assertEqual([l.split()[0] for l in lines[poll:poll + 5]], ['B', 'T', 'V', 'A', 'E'])
+        self.assertEqual((lines[poll + 2], lines[poll + 4].split()[2]), ('V 8', '4'))
+
+    def test_leading_move_cycles_are_advanced_before_the_first_beat(self):
+        """timing.pre_operand_cycles becomes bus_insn_advance inside the interval and leaves the
+        end boundary charging only the remainder; other forms and default output have none."""
+        for mnemonic, operands, raw, leading, extra in (
+            ('move.w', '$c00008.l, d0', '303900c00008', 8, 4),
+            ('move.l', '$ff0000.l, d0', '203900ff0000', 8, 4),
+            ('move.w', 'd0, $ff0000.l', '33c000ff0000', 8, 4),
+            ('move.w', '#$1, $ff0000.l', '33fc000100ff0000', 12, 4),
+            ('move.l', '#$1, $ff0000.l', '23fc0000000100ff0000', 16, 4),
+            ('move.w', '(a0), d0', '3010', 0, 4),
+        ):
+            with self.subTest(mnemonic=mnemonic, operands=operands):
+                def translated(**flags):
+                    return '\n'.join(M68KTranslator(None, {}, **flags).translate_instruction(
+                        0x200, mnemonic, operands, bytes.fromhex(raw), 0x200, 0x210))
+                code = translated(instrument_timing=True, trace_timing=True)
+                self.assertEqual(code.count('bus_insn_advance'), 1 if leading else 0)
+                if leading:
+                    self.assertIn(f'0x000200u)); bus_insn_advance({leading}u); ', code)
+                self.assertTrue(code.endswith(f', {extra}u);'), code)
+                self.assertNotIn('bus_insn', translated())
+
+    def test_require_timing_enables_both_timing_flags_and_rejects_untimed_instructions(self):
+        def translated(mnemonic, operands, raw, **flags):
+            return M68KTranslator(None, {}, **flags).translate_instruction(
+                0x200, mnemonic, operands, bytes.fromhex(raw), 0x200, 0x210)
+
+        both = dict(instrument_timing=True, instrument_call_timing=True)
+        for mnemonic, operands, raw in (
+            ('moveq', '#$1, d0', '7001'), ('move.w', 'd0, d1', '3200'), ('beq.b', '$206', '6704'),
+            ('beq.b', '$201', '67ff'), ('bra.b', '$206', '6004'), ('dbra', 'd0, $200', '51c8fffe'),
+            ('jsr', '$1000.l', '4eb900001000'), ('bsr.b', '$206', '6104'), ('rts', '', '4e75'),
+        ):
+            with self.subTest(mnemonic=mnemonic, operands=operands, form='timed'):
+                self.assertEqual(translated(mnemonic, operands, raw, require_timing=True),
+                                 translated(mnemonic, operands, raw, **both))
+        # A static odd target leaves only the abort path: accepted, emitted as without the requirement.
+        for mnemonic, operands, raw in (
+            ('bra.b', '$201', '60ff'), ('bra.w', '$207', '60000005'), ('bsr.b', '$201', '61ff'),
+            ('bsr.w', '$207', '61000005'), ('dbra', 'd0, $201', '51c8ffff'), ('jsr', '$201.l', '4eb900000201'),
+        ):
+            with self.subTest(mnemonic=mnemonic, operands=operands, form='abort only'):
+                code = translated(mnemonic, operands, raw, require_timing=True)
+                self.assertEqual(code, translated(mnemonic, operands, raw, **both))
+                self.assertIn('m68k_address_error(', code[-1])
+                self.assertNotIn('bus_insn', code[-1])
+        for mnemonic, operands, raw in (
+            ('nop', '', '4e71'), ('movea.w', 'd0, a0', '3040'), ('add.w', 'd1, d0', 'd041'),
+            ('dbeq', 'd0, $200', '57c8fffe'), ('dbeq', 'd0, $201', '57c8ffff'),
+            ('jsr', '(a0)', '4e90'), ('jsr', '$201.w', '4eb80201'), ('jsr', '$207(pc)', '4eba0005'),
+            ('jmp', '(a0)', '4ed0'), ('jmp', '$201.l', '4ef900000201'), ('rte', '', '4e73'),
+        ):
+            with self.subTest(mnemonic=mnemonic, operands=operands, form='untimed'):
+                translated(mnemonic, operands, raw, **both)       # translatable without the requirement
+                with self.assertRaisesRegex(TranslationError, r'\$000200: .*no nominal timing rule'):
+                    translated(mnemonic, operands, raw, require_timing=True)
+
+    def test_require_timing_cli_covers_rom_and_ram_code_and_fails_without_output(self):
+        def generate(code, name, *flags):
+            config = self.root / f'{name}.json'
+            config.write_text(json.dumps(self.TRACE_CONFIG))
+            output = self.root / name
+            run = subprocess.run([sys.executable, str(Path(__file__).with_name('generate.py')),
+                                  str(self.image(code)), '-o', str(output), '-c', str(config), *flags],
+                                 capture_output=True, text=True)
+            return run, output
+
+        timed = {0x200: '4eb900fff200' '60fe', 0x300: '7605' '4e75'}     # JSR RAM; BRA * / MOVEQ; RTS
+        required, first = generate(timed, 'required', '--require-timing')
+        flagged, second = generate(timed, 'flagged', '--instrument-timing', '--instrument-call-timing')
+        self.assertEqual((required.returncode, flagged.returncode), (0, 0), required.stderr + flagged.stderr)
+        self.assertEqual({p.name: p.read_text() for p in first.iterdir()},
+                         {p.name: p.read_text() for p in second.iterdir()})
+        for name, code, site in (('rom', {**timed, 0x200: '4eb900fff200' '4e71' '60fe'}, '$000206: nop'),
+                                 ('ram', {**timed, 0x300: '4e71' '4e75'}, '$FFF200: nop')):
+            with self.subTest(name):
+                run, output = generate(code, name, '--require-timing')
+                self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
+                self.assertIn(site, run.stderr)
+                self.assertIn('no nominal timing rule', run.stderr)
+                self.assertNotIn('Traceback', run.stderr)
+                self.assertFalse(output.exists())
+        # Transactional: a failure leaves earlier output exactly as it was.
+        before = {p.name: p.read_text() for p in first.iterdir()}
+        run, _ = generate({**timed, 0x200: '4eb900fff200' '4e71' '60fe'}, 'required', '--require-timing')
+        self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
+        self.assertEqual({p.name: p.read_text() for p in first.iterdir()}, before)
 
     def test_ram_clear_loop_forms_are_timed_only_under_the_pilot_flag(self):
         """Fire Shark $944 loop (raw words 4258 / B1FC00FF2CCA / 65F6): CLR.W (An)+ 12 cycles with its one
         write beat inside, CMPA.L #imm,An 14, BCS.B 10 taken / 8 not taken. Default emission is untouched
-        and neighbouring forms (CLR.L, CLR.W (An), CMPA.W, BCS.W, BCC.B) stay unbracketed."""
+        and neighbouring forms (CLR.L, CLR.W (An), CMPA.W) stay unbracketed."""
         def translated(mnemonic, operands, raw, labels=None, at=0x944, **flags):
             translator = M68KTranslator(None, labels or {}, **flags)
             return chr(10).join(translator.translate_instruction(
@@ -3445,10 +3898,192 @@ int main(void) {
         for mnemonic, operands, raw in (('clr.l', '(a0)+', bytes.fromhex('4298')), ('clr.w', '(a0)', bytes.fromhex('4250')),
                                         ('clr.w', '-(a0)', bytes.fromhex('4260')),
                                         ('cmpa.w', '#$2cca, a0', bytes.fromhex('b0fc2cca')),
-                                        ('cmpa.l', 'd1, a0', bytes.fromhex('b1c1')),
-                                        ('bcs.w', '$944', bytes.fromhex('6500fff8')), ('bcc.b', '$944', bytes.fromhex('64f6'))):
+                                        ('cmpa.l', 'd1, a0', bytes.fromhex('b1c1'))):
             with self.subTest(mnemonic=mnemonic, operands=operands, form='untimed neighbour'):
                 self.assertNotIn('bus_insn', translated(mnemonic, operands, raw, local, instrument_timing=True))
+
+    def test_trace_timing_adds_one_marker_before_each_instruction_under_every_timing_flag(self):
+        """--trace-timing inserts exactly one call after any label and before the instruction's code
+        (guards, faults and early exits included), or straight after an inline bus_insn_begin; the
+        code itself is unchanged."""
+        at = 0x200
+        labels = {at: 'loc_000200', 0x206: 'loc_000206'}
+        forms = (
+            ('nop', '', '4e71'), ('moveq', '#$1, d0', '7001'), ('move.l', '(a0), (a1)', '2290'),
+            ('move.w', '(a0), d0', '3010'), ('add.w', '(a0)+, d0', 'd058'), ('clr.w', '(a0)+', '4258'),
+            ('bne.b', '$206', '6604'), ('bne.w', '$300', '660000fe'), ('beq.b', '$201', '67ff'),
+            ('bne.b', '$201', '66ff'), ('bra.b', '$206', '6004'), ('bra.w', '$300', '600000fe'),
+            ('dbra', 'd0, $200', '51c8fffe'), ('dbeq', 'd0, $200', '57c8fffe'),
+            ('bsr.w', '$300', '610000fe'), ('jsr', '$1000.l', '4eb900001000'), ('jsr', '(a0)', '4e90'),
+            ('jmp', '(a0)', '4ed0'), ('rts', '', '4e75'), ('rte', '', '4e73'), ('rtr', '', '4e77'),
+            ('trap', '#$0', '4e40'), ('illegal', '', '4afc'), ('move.w', 'd0, sr', '46c0'),
+        )
+        call = 'genrecomp_timing_trace_instruction(func_table_logical_pc(0x000200u));'
+        begin = 'bus_insn_begin(func_table_logical_pc(512)); '
+        for instrument_timing, instrument_call_timing in ((False, False), (True, False), (False, True), (True, True)):
+            for mnemonic, operands, raw in forms:
+                for known in (labels, {}):
+                    with self.subTest(mnemonic=mnemonic, operands=operands, labelled=bool(known),
+                                      timing=instrument_timing, call=instrument_call_timing):
+                        flags = dict(instrument_timing=instrument_timing,
+                                     instrument_call_timing=instrument_call_timing)
+                        plain, traced = (
+                            M68KTranslator(None, known, **flags, **extra).translate_instruction(
+                                at, mnemonic, operands, bytes.fromhex(raw), at, 0x210)
+                            for extra in ({}, {'trace_timing': True}))
+                        self.assertNotIn('timing_trace', '\n'.join(plain))
+                        code = plain[-1]
+                        if 'bus_insn_begin(' in code:
+                            self.assertIn(begin, code)
+                            expected = plain[:-1] + [code.replace(begin, f'{begin}{call} ', 1)]
+                        else:
+                            expected = plain[:-1] + [f'    {call}', code]
+                        self.assertEqual(traced, expected)
+
+    # Reset code at $200 (run plain and through an $AB alias): a DBRA loop, BSR to a routine that
+    # leaves by a cross-function BRA, a JSR into declared RAM code, both sides of the final BNE
+    # layout (not taken here), and a TRAP whose handler RTEs. The last write ends the program.
+    TRACE_CODE = {
+        0x200: '7002' '5241' '51c8fffc' '61000026' '4eb900fff200' '7400' '6602' '4e71' '4e40'
+               '33fc000100fffffe' '60fe',
+        0x230: '4e71' '6000000c',
+        0x240: '4e75',
+        0x260: '5244' '4e73',
+        0x300: '7605' '4e75',   # RAM code source
+    }
+    TRACE_CONFIG = {'ram_code': [{'source': ['300', '304'], 'ram': 'FFF200', 'entries': {'FFF200': 'ram_entry'}}]}
+    TRACE_TIMING_FLAGS = ((), ('--instrument-timing',), ('--instrument-call-timing',),
+                          ('--instrument-timing', '--instrument-call-timing'))
+
+    def trace_generate(self, rom, name, flags):
+        config = self.root / 'trace.json'
+        config.write_text(json.dumps(self.TRACE_CONFIG))
+        output = self.root / name
+        run = subprocess.run([sys.executable, str(Path(__file__).with_name('generate.py')), str(rom),
+                              '-o', str(output), '-c', str(config), *flags], capture_output=True, text=True)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        return output
+
+    def test_trace_timing_cli_covers_rom_and_ram_code_and_changes_nothing_else(self):
+        rom = self.image(self.TRACE_CODE, {32: 0x260})
+        call = r'genrecomp_timing_trace_instruction\(func_table_logical_pc\(0x(\w{6})u\)\);'
+        marker = re.compile(call)
+        added = re.compile(rf'^    {call}\n|{call} ', re.M)     # own line, or inline after bus_insn_begin
+        include = '#include <genrecomp/timing_trace.h>\n'
+        for index, flags in enumerate(self.TRACE_TIMING_FLAGS):
+            with self.subTest(flags=flags):
+                plain = self.trace_generate(rom, f'plain{index}', flags)
+                traced = self.trace_generate(rom, f'traced{index}', (*flags, '--trace-timing'))
+                names = sorted(p.name for p in plain.iterdir())
+                self.assertEqual(sorted(p.name for p in traced.iterdir()), names)
+                self.assertTrue(any(name.startswith('recomp_ramcode_') for name in names))
+                marked = set()
+                for name in names:
+                    before, after = (plain / name).read_text(), (traced / name).read_text()
+                    self.assertNotIn('timing_trace', before)
+                    self.assertEqual(after.count(include), 1 if name == 'recomp_funcs.h' else 0, name)
+                    # Removing the opt-in text restores the default output exactly.
+                    self.assertEqual(added.sub('', after).replace(include, ''), before, name)
+                    # Each emitted body holds one marker per instruction it translates.
+                    for body in re.split(r'^(?:static )?void \w+\(void\) \{$', after, flags=re.M)[1:]:
+                        found = marker.findall(body.split('\n}', 1)[0])
+                        self.assertEqual(len(found), len(set(found)), name)
+                        marked.update(int(a, 16) for a in found)
+                self.assertEqual(marked, {
+                    0x200, 0x202, 0x204, 0x208, 0x20C, 0x212, 0x214, 0x216, 0x218, 0x21A, 0x222,
+                    0x230, 0x232, 0x240, 0x260, 0x262, 0xFFF200, 0xFFF202})
+
+    def test_trace_timing_executes_in_guest_order_without_changing_results(self):
+        """Runtime marker sequence (logical PCs) and final state, for every timing flag combination."""
+        compiler = shutil.which('gcc') or shutil.which('clang')
+        if compiler is None:
+            self.skipTest('Timing-trace execution regression requires GCC or Clang')
+        rom = self.image(self.TRACE_CODE, {32: 0x260})
+        repo = Path(__file__).resolve().parents[2]
+        harness = r'''#include <genrecomp/genrecomp.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include "recomp_funcs.h"
+static uint8_t ram[0x10000];
+/* Recorder in place of src/timing_trace.c; the signature comes from the real header. */
+void genrecomp_timing_trace_instruction(uint32_t pc) { printf("T %08X\n", (unsigned)pc); }
+uint8_t bus_read8(uint32_t a) { a &= 0xFFFFFF; return a >= 0xFF0000 ? ram[a & 0xFFFF] : 0; }
+uint16_t bus_read16(uint32_t a) {
+    if ((a & 0xFFFFFF) == 0x80) return 0;
+    if ((a & 0xFFFFFF) == 0x82) return 0x260;           /* TRAP #0 vector */
+    return (uint16_t)(bus_read8(a) << 8 | bus_read8(a + 1));
+}
+uint32_t bus_read32(uint32_t a) { return (uint32_t)bus_read16(a) << 16 | bus_read16(a + 2); }
+void bus_write8(uint32_t a, uint8_t v) { a &= 0xFFFFFF; if (a >= 0xFF0000) ram[a & 0xFFFF] = v; }
+void bus_write16(uint32_t a, uint16_t v) {
+    if ((a & 0xFFFFFF) == 0xFFFFFE) {
+        printf("DONE %u %u %u %u %u SR=%04X SP=%08X\n", (unsigned)g_m68k.d[0], (unsigned)g_m68k.d[1],
+               (unsigned)g_m68k.d[2], (unsigned)g_m68k.d[3], (unsigned)g_m68k.d[4],
+               (unsigned)m68k_get_sr(), (unsigned)g_m68k.a[7]);
+        exit(0);
+    }
+    bus_write8(a, (uint8_t)(v >> 8)); bus_write8(a + 1, (uint8_t)v);
+}
+void bus_write32(uint32_t a, uint32_t v) { bus_write16(a, (uint16_t)(v >> 16)); bus_write16(a + 2, (uint16_t)v); }
+void bus_insn_begin(uint32_t pc) { printf("B %08X\n", (unsigned)pc); }
+void bus_insn_advance(unsigned cycles) { (void)cycles; }
+void bus_insn_end(uint32_t pc, unsigned extra) { (void)pc; (void)extra; }
+void bus_verify_ram_code(const char *name, uint32_t ram_addr, uint32_t rom_source, const uint8_t *expected,
+                         uint32_t length) {
+    (void)name; (void)ram_addr; (void)rom_source; (void)expected; (void)length;
+}
+int main(int argc, char **argv) {
+    if (argc != 2) return 2;
+    func_table_init(); m68k_address_error_reset(); recomp_register_all();
+    m68k_set_sr(0x2700); g_m68k.a[7] = g_m68k.ssp = 0xFF8000;
+    func_table_call((uint32_t)strtoul(argv[1], NULL, 16) + 0x200);
+    return 3;
+}
+'''
+        loop = [0x202, 0x204] * 3
+        for index, flags in enumerate(self.TRACE_TIMING_FLAGS):
+            executables = []
+            # Instructions whose interval is opened by a func_table_*_timed helper.
+            helpers = {0x208, 0x20C, 0x240, 0xFFF202} if '--instrument-call-timing' in flags else set()
+            for traced in (False, True):
+                output = self.trace_generate(rom, f'exec{index}_{int(traced)}',
+                                             (*flags, *(('--trace-timing',) if traced else ())))
+                source = output / 'harness.c'
+                source.write_text(harness)
+                exe = output / ('trace.exe' if sys.platform == 'win32' else 'trace')
+                build = subprocess.run(
+                    [compiler, '-std=c17', '-O1', '-I', str(repo / 'include'),
+                     *map(str, sorted(output.glob('*.c'))),
+                     str(repo / 'src/m68k.c'), str(repo / 'src/func_table.c'),
+                     str(repo / 'src/address_error.c'), '-o', str(exe)],
+                    capture_output=True, text=True, timeout=120)
+                self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
+                executables.append(exe)
+            for base in (0, 0xAB000000):
+                with self.subTest(flags=flags, base=hex(base)):
+                    plain, traced = (subprocess.run([str(exe), f'{base:X}'], capture_output=True,
+                                                    text=True, timeout=15) for exe in executables)
+                    self.assertEqual(plain.returncode, 0, plain.stdout + plain.stderr)
+                    self.assertEqual(traced.returncode, 0, traced.stdout + traced.stderr)
+                    lines = traced.stdout.splitlines()
+                    self.assertEqual([l for l in lines if not l.startswith('T ')], plain.stdout.splitlines())
+                    self.assertRegex(lines[-1], r'^DONE 65535 3 0 5 1 ')
+                    # Absolute JSR and the vector fetch replace the logical alias; returns restore it.
+                    expected = ([base + a for a in [0x200, *loop, 0x208, 0x230, 0x232, 0x240, 0x20C]]
+                                + [0xFFF200, 0xFFF202]
+                                + [base + a for a in (0x212, 0x214, 0x216, 0x218)]
+                                + [0x260, 0x262, base + 0x21A])
+                    self.assertEqual([int(l[2:], 16) for l in lines if l.startswith('T ')], expected)
+                    # Inline intervals open just before their marker; helper intervals just after.
+                    begins = [i for i, line in enumerate(lines) if line.startswith('B ')]
+                    self.assertEqual(bool(begins), bool(flags))
+                    seen = set()
+                    for i in begins:
+                        physical = int(lines[i][2:], 16) & 0xFFFFFF
+                        seen.add(physical)
+                        self.assertEqual(lines[i - 1 if physical in helpers else i + 1], 'T ' + lines[i][2:])
+                    self.assertLessEqual(helpers, seen)
+                    self.assertEqual(bool(seen - helpers), '--instrument-timing' in flags)
 
     def test_conditional_fall_through_requires_the_next_guest_instruction(self):
         for flags in ({}, {'instrument_timing': True}):

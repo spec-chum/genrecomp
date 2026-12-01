@@ -2,6 +2,7 @@
 
 ## Next
 
+- **Improve CPU/device timing.** The [timing trace and standalone H/V probe](docs/timing.md) now separate nominal instruction cycles from reference bus-refresh waits. Expand instruction coverage and validate observed bus/IRQ phases before replacing instant DMA and working through the Titan demos.
 - **Hear the audio.** The Z80 and sound chips run and mix every frame, but
   nobody has listened to a windowed run yet, and `--record` writes video only.
   Add the audio track to `--record`.

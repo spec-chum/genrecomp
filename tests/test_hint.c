@@ -5,6 +5,7 @@
 #include "genrecomp/func_table.h"
 #include "genrecomp/genrecomp.h"
 #include "genrecomp/platform.h"
+#include "genrecomp/timing_trace.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -123,6 +124,7 @@ static void record_irq(unsigned level)
 
 static void hint_handler(void)
 {
+    genrecomp_timing_trace_instruction(func_table_logical_pc(0x400));
     record_irq(4);
     if (irq_count == 1 && write_df)
         bus_write16(CTRL, 0x8ADF);
@@ -338,7 +340,47 @@ static void test_palette_split(void)
     }
 }
 
-int main(void)
+static void test_irq_trace(void)
+{
+    setup(5, true, false);
+    until_line(4);
+    m68k.cycles = mcycles_vdp + MCYCLES_PER_LINE - 28;
+    bus_timing_trace_open();
+    CHECK(g_timing_trace_on);
+    bus_insn_begin(0x200);
+    genrecomp_timing_trace_instruction(0x200);
+    bus_insn_advance(8);
+    CHECK(v_counter == 5 && irq_count == 0);
+    advance();
+    CHECK(irq_count == 0);
+    bus_insn_end(0x202, 0);
+    CHECK(irq_count == 1 && timing_trace_pc() == 0x200);
+    timing_trace_close();
+
+    const char *path = getenv("GENRECOMP_TIMING_TRACE");
+    FILE *file = fopen(path, "r");
+    CHECK(file);
+    char line[512];
+    unsigned asserts = 0;
+    unsigned accepts = 0;
+    while (fgets(line, sizeof line, file))
+    {
+        if (strstr(line, "\"event\":\"irq_assert\""))
+        {
+            CHECK(accepts == 0 && strstr(line, "\"src\":\"hint_latch\""));
+            asserts++;
+        }
+        if (strstr(line, "\"event\":\"irq_accept\""))
+        {
+            CHECK(asserts == 1 && strstr(line, "\"level\":4"));
+            accepts++;
+        }
+    }
+    fclose(file);
+    CHECK(asserts == 1 && accepts == 1);
+}
+
+int main(int argc, char **argv)
 {
     genrecomp_init("HInt test", 1);
     system_hw = SYSTEM_MD;
@@ -354,6 +396,11 @@ int main(void)
     func_table_register(0x400, hint_handler);
     func_table_register(0x600, vint_handler);
     func_table_register(0x700, nmi_handler);
+    if (argc == 2 && !strcmp(argv[1], "trace"))
+    {
+        test_irq_trace();
+        return 0;
+    }
     test_cadence();
     test_gating();
     test_deferral_and_priority();

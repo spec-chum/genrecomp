@@ -107,6 +107,15 @@ target_compile_definitions(genplusgx_hw PRIVATE
     HAVE_NO_SPRITE_LIMIT
 )
 
+# Reference timing trace (tools/ref_runner): GPGX's own opt-in execute/read/write hook (debug/cpuhook.h), compiled
+# into the 68K core only. cpu_hook stays NULL unless the reference runner installs it. cpuhook.h declares the pointer
+# without extern, so the including units need common-symbol linkage under GCC 10+/Clang's -fno-common default.
+set_source_files_properties(${GPGX_DIR}/m68k/m68kcpu.c PROPERTIES COMPILE_DEFINITIONS HOOK_CPU)
+if(NOT MSVC)
+    set_source_files_properties(${GPGX_DIR}/m68k/m68kcpu.c PROPERTIES COMPILE_OPTIONS -fcommon)
+endif()
+target_include_directories(genplusgx_hw PRIVATE ${GPGX_DIR}/debug)
+
 # GPGX uses libm (sin, pow, ...); MSVC's CRT has it built in
 if(NOT WIN32)
     target_link_libraries(genplusgx_hw PUBLIC m)
@@ -131,6 +140,7 @@ add_library(genrecomp STATIC
     src/io.c
     src/platform_sdl.c
     src/input.c
+    src/timing_trace.c
 )
 target_include_directories(genrecomp
     PUBLIC  ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -389,11 +399,56 @@ target_include_directories(genrecomp_test_hint PRIVATE ${GPGX_DIR} ${GPGX_DIR}/m
 target_compile_definitions(genrecomp_test_hint PRIVATE USE_32BPP_RENDERING LSB_FIRST HAVE_NO_SPRITE_LIMIT)
 add_test(NAME hint COMMAND genrecomp_test_hint)
 set_tests_properties(hint PROPERTIES TIMEOUT 60)
+add_test(NAME hint_trace COMMAND genrecomp_test_hint trace)
+set_tests_properties(hint_trace PROPERTIES TIMEOUT 60
+    ENVIRONMENT "GENRECOMP_TIMING_TRACE=hint_trace.jsonl;GENRECOMP_TIMING_TRACE_LIMIT=100")
+
+# Opt-in timing trace: JSONL schema, limit/termination records and fatal configuration (standalone, fake clock).
+add_executable(genrecomp_test_timing_trace tests/test_timing_trace.c src/timing_trace.c)
+target_include_directories(genrecomp_test_timing_trace PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+add_test(NAME timing_trace COMMAND genrecomp_test_timing_trace)
+add_test(NAME timing_trace_env_exit COMMAND genrecomp_test_timing_trace env_exit)
+add_test(NAME timing_trace_off COMMAND genrecomp_test_timing_trace off)
+function(add_timing_trace_failure name expected)
+    add_test(NAME timing_trace_${name} COMMAND genrecomp_test_timing_trace ${name})
+    set_tests_properties(timing_trace_${name} PROPERTIES WILL_FAIL TRUE)
+    add_test(NAME timing_trace_${name}_message COMMAND genrecomp_test_timing_trace ${name})
+    set_tests_properties(timing_trace_${name}_message PROPERTIES
+        PASS_REGULAR_EXPRESSION "genrecomp: timing trace: ${expected}")
+endfunction()
+add_timing_trace_failure(bad_limit "invalid GENRECOMP_TIMING_TRACE_LIMIT")
+add_timing_trace_failure(zero_limit "invalid GENRECOMP_TIMING_TRACE_LIMIT")
+add_timing_trace_failure(bad_path "cannot open")
 
 # --- Reference runner (GPGX interpreter, ground truth for diffing) ---
 add_executable(genrecomp_ref tools/ref_runner/main.c)
 target_link_libraries(genrecomp_ref PRIVATE genrecomp)
 target_include_directories(genrecomp_ref PRIVATE ${GPGX_DIR} ${GPGX_DIR}/m68k ${GPGX_DIR}/z80
     ${GPGX_DIR}/sound ${GPGX_DIR}/cart_hw ${GPGX_DIR}/cart_hw/svp ${GPGX_DIR}/cd_hw
-    ${GPGX_DIR}/input_hw ${GPGX_DIR}/ntsc ${CMAKE_CURRENT_SOURCE_DIR}/src)
-target_compile_definitions(genrecomp_ref PRIVATE USE_32BPP_RENDERING LSB_FIRST HAVE_NO_SPRITE_LIMIT)
+    ${GPGX_DIR}/input_hw ${GPGX_DIR}/ntsc ${GPGX_DIR}/debug ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_compile_definitions(genrecomp_ref PRIVATE USE_32BPP_RENDERING LSB_FIRST HAVE_NO_SPRITE_LIMIT HOOK_CPU)
+if(NOT MSVC)
+    target_compile_options(genrecomp_ref PRIVATE -fcommon)
+endif()
+# Timing-trace IRQ observation wraps GPGX's cross-object IRQ calls at link time. GNU ld and lld only; elsewhere the
+# trace header lists irq_assert/irq_clear/irq_accept as unavailable.
+if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang" AND NOT APPLE AND NOT MSVC)
+    target_compile_definitions(genrecomp_ref PRIVATE GENRECOMP_REF_IRQ_WRAP)
+    target_link_options(genrecomp_ref PRIVATE -Wl,--wrap=m68k_set_irq -Wl,--wrap=m68k_update_irq
+        -Wl,--wrap=m68k_set_irq_delay -Wl,--wrap=vdp_68k_irq_ack)
+endif()
+
+# Optional end-to-end fixture, pre-generated with the trace flag and timing on/off.
+set(GENRECOMP_TIMING_PROBE_DIR "" CACHE PATH "Directory with generated legacy/ and timed/ timing probe code")
+if(GENRECOMP_TIMING_PROBE_DIR)
+    foreach(mode legacy timed)
+        set(probe_dir "${GENRECOMP_TIMING_PROBE_DIR}/${mode}")
+        file(GLOB probe_sources CONFIGURE_DEPENDS "${probe_dir}/recomp_*.c")
+        if(NOT probe_sources OR NOT EXISTS "${probe_dir}/recomp_funcs.h")
+            message(FATAL_ERROR "Missing generated timing probe sources in ${probe_dir}; see docs/timing.md")
+        endif()
+        add_executable(genrecomp_timing_${mode} tools/validation/timing_probe_main.c ${probe_sources})
+        target_include_directories(genrecomp_timing_${mode} PRIVATE "${probe_dir}")
+        target_link_libraries(genrecomp_timing_${mode} PRIVATE genrecomp)
+    endforeach()
+endif()

@@ -91,6 +91,7 @@ void recomp_m68k_exception(uint8_t vector)
 }
 
 uint8_t g_m68k_irq_pending; /* highest requested level not yet taken */
+m68k_irq_trace_fn_t g_m68k_irq_trace;
 
 /* Shared by every delivery path: levels 1-6 need level > SR mask, level 7 is non-maskable (taken even at
  * mask 7). Level 0 is no request. A request level is not the physical IPL; the mask comparison is the only gate. */
@@ -99,7 +100,7 @@ bool recomp_m68k_irq_eligible(uint8_t level)
     return level != 0 && (level == 7 || level > g_m68k.int_mask);
 }
 
-void recomp_m68k_interrupt(uint8_t level)
+void recomp_m68k_deliver_irq(uint8_t level)
 {
     /* Queue requests during an instruction, while the boundary callback runs, or inside an
      * exception-frame critical section (half-built or half-popped frame). The highest level is kept;
@@ -120,6 +121,8 @@ void recomp_m68k_interrupt(uint8_t level)
     }
     if (g_m68k_irq_pending <= level)
         g_m68k_irq_pending = 0;
+    if (g_m68k_irq_trace)
+        g_m68k_irq_trace(M68K_IRQ_TRACE_ACCEPT, level);
 
     /* The hardware stacks PC and SR and RTE restores them; the handler
      * saves any registers it uses. Recompiled code is interrupted in the
@@ -131,4 +134,11 @@ void recomp_m68k_interrupt(uint8_t level)
     g_m68k.int_mask = level;
     func_table_call_interrupt(bus_read32((uint32_t)(24 + level) * 4));
     g_m68k = saved;
+}
+
+void recomp_m68k_interrupt(uint8_t level)
+{
+    if (g_m68k_irq_trace && level > g_m68k_irq_pending)
+        g_m68k_irq_trace(M68K_IRQ_TRACE_REQUEST, level);
+    recomp_m68k_deliver_irq(level);
 }

@@ -99,6 +99,7 @@ bool genrecomp_load_rom(const char *path)
     /* Initialize recomp CPU state from the vector table
      * (now that ROM is loaded and memory map is set up) */
     recomp_m68k_reset();
+    bus_timing_trace_open(); /* after the reset vector reads, so they are not traced */
 
     printf("genrecomp: ROM loaded — \"%s\"\n", rominfo.international);
     printf("genrecomp: System: %s | Region: %s\n", rominfo.consoletype, rominfo.country);

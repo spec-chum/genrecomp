@@ -1339,7 +1339,20 @@ bool m68k_sync_exception(uint8_t vector, uint32_t stacked_pc, uint32_t inline_pc
  * (g_m68k_bus_critical, see address_error.h) is likewise queued, keeping the highest
  * level, instead of running the handler against a half-built frame. */
 void recomp_m68k_interrupt(uint8_t level);
+/* Bus-only path for an already asserted request, not a new IRQ assertion. */
+void recomp_m68k_deliver_irq(uint8_t level);
 extern uint8_t g_m68k_irq_pending;
+
+/* Observation seam for the opt-in timing trace (timing_trace.h). NULL by default; when set it is told of every
+ * recomp_m68k_interrupt() request and of the point where a request is actually taken. It must not touch CPU or
+ * bus state. A function pointer keeps m68k.c free of a link dependency for standalone harnesses. */
+typedef enum
+{
+    M68K_IRQ_TRACE_REQUEST,
+    M68K_IRQ_TRACE_ACCEPT
+} m68k_irq_trace_t;
+typedef void (*m68k_irq_trace_fn_t)(m68k_irq_trace_t kind, uint8_t level);
+extern m68k_irq_trace_fn_t g_m68k_irq_trace;
 bool recomp_m68k_irq_eligible(uint8_t level); /* 1-6: level > SR mask; 7: always; 0: never */
 
 #endif /* GENRECOMP_M68K_H */
