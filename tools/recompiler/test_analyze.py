@@ -523,6 +523,17 @@ def test_unreferenced_pointer_runs():
     print('test_analyze unreferenced pointer runs: ok')
 
 
+def test_link_prologue_displacements():
+    code = {0x200: '4e75', 0x240: '4e56 4e55 5053', 0x260: '4e55 ffff 4e75',
+            0x280: '4e56 fffc 4e75', 0x290: '4e55 0000 4e75',
+            0x2A0: '4e55 0002 4e75'}
+    a, error = analyse_image(code, seeds={'2a0': 'explicit_link'})
+    assert error is None, error
+    assert set(a.functions) == {0x200, 0x280, 0x290, 0x2A0}, a.functions
+    assert {0x240, 0x242, 0x260}.isdisjoint(a.instructions), a.instructions
+    print('test_analyze LINK prologue displacements: ok')
+
+
 def check_titan_rom(path, overdrive2):
     rom = analyze.GenesisROM(path)
     expected = ('f722fc342bbd7008a743b9970e9ccaa7f2891c4b841126cb98d5dad93da45611' if overdrive2 else
@@ -540,6 +551,10 @@ def check_titan_rom(path, overdrive2):
     if overdrive2:
         # The false root is gone without losing the actual polling loop.
         assert a.instructions[0x3E2][:3] == ('tst.b', '$ff0416.l', 6)
+    else:
+        assert {0x14D7C0, 0x14D7C2}.isdisjoint(a.instructions)
+        starts = sorted(a.instructions)
+        assert all(p + a.instructions[p][2] <= q for p, q in zip(starts, starts[1:]))
     print(f'test_analyze Titan ROM regression: {path}: ok')
 
 
@@ -561,6 +576,7 @@ if __name__ == '__main__':
     test_referenced_longword_tables()
     test_jump_tables_respect_known_code()
     test_unreferenced_pointer_runs()
+    test_link_prologue_displacements()
     if args.overdrive:
         check_titan_rom(args.overdrive, overdrive2=False)
     if args.overdrive2:

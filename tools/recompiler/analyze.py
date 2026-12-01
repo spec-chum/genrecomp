@@ -661,30 +661,30 @@ class M68KAnalyzer:
     def _scan_prologues(self):
         """Scan unvisited ROM for common function prologue patterns.
 
-        Looks for LINK A5/A6 ($4E55/$4E56) and MOVEM.L regs,-(SP) ($48E7)
-        at even addresses in the code area that haven't been visited yet.
-        Borrowed from CPS1 recomp's approach.
+        Guess LINK A5/A6 only when it allocates an even-sized local frame
+        (zero is allowed). A positive or odd displacement is legal code but
+        not credible prologue evidence on its own. Also look for MOVEM.L
+        regs,-(SP). Authoritative discovery is not restricted by these rules.
         """
         targets = set()
         rom = self.rom
-        cov = self._covered()
-        i = 0x200
-        while i < rom.size - 4:
-            if (i not in self.visited and i not in cov and (i & 1) == 0 and self._in_code_range(i)
-                    and not self._hits_excluded(i)):
-                word = rom.read16(i)
-                if word in (0x4E55, 0x4E56):
-                    # LINK A5/A6 — classic function prologue
-                    targets.add(i)
-                    if i not in self.labels:
-                        self.labels[i] = f"sub_{i:06X}"
-                elif word == 0x48E7:
-                    # MOVEM.L regs,-(SP) — register save prologue
-                    targets.add(i)
-                    if i not in self.labels:
-                        self.labels[i] = f"sub_{i:06X}"
-            i += 2
-        return targets - self.visited
+        code = self._covered() | self.instructions.keys()
+        for i in range(0x200, rom.size - 3, 2):
+            if i in self.visited or i in code or not self._in_code_range(i):
+                continue
+            word = rom.read16(i)
+            if word not in (0x4E55, 0x4E56, 0x48E7):
+                continue
+            if (i + 2 in code or self._hits_excluded(i, 4)
+                    or i in self._jump_table_words or i + 2 in self._jump_table_words):
+                continue
+            if word in (0x4E55, 0x4E56):
+                displacement = rom.read16(i + 2)
+                if displacement & 1 or 0 < displacement < 0x8000:
+                    continue
+            targets.add(i)
+            self.labels.setdefault(i, f"sub_{i:06X}")
+        return targets
 
     def _parse_absolute_addr(self, op_str):
         """Address in an absolute or PC-relative source operand, else None.

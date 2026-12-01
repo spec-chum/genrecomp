@@ -88,6 +88,11 @@ data in both Titan *Overdrive* demos produced such runs with pointers into instr
 `offset_tables` for tables whose base is computed or otherwise not visible to this scan. PC-relative word
 switches recognized during recursive descent are unchanged.
 
+The prologue scan guesses `LINK A5/A6` only with a zero or negative even displacement, and checks
+that the whole four-byte prologue does not overlap known code, table storage or excluded ROM. This
+is a discovery heuristic, not an instruction restriction. The PAL *Overdrive* V1.1 ROM has adjacent
+`LINK` opcode patterns in sample data at `$14D7C0` and `$14D7C2`; neither is evidence of a stack frame.
+
 To rerun the analyzer regressions on the exact PAL demo ROM revisions, pass `--overdrive ROM` and/or
 `--overdrive2 ROM` to `python tools/recompiler/test_analyze.py`. The default tests use synthetic ROMs.
 
