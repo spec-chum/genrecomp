@@ -447,6 +447,17 @@ class M68KAnalyzer:
         self._require_decoded_roots(entry_points)
 
         sources = [entry_points]
+        # Resolve chained pushes before the broader guesses, so the code they
+        # uncover can supply references for the table scan.
+        pushed = set()
+        while True:
+            guesses = self._pushed_rts_targets() - pushed
+            if not guesses:
+                break
+            pushed.update(guesses)
+            all_func_entries.update(guesses)
+            self._descend(guesses, all_func_entries)
+        sources.append(pushed)
         for scan in (self._scan_jump_tables, self._scan_address_loads, self._scan_prologues):
             guesses = {t for t in scan() if self._plausible(t)}
             print(f"  {scan.__name__}: {len(guesses)} plausible targets")
@@ -581,6 +592,53 @@ class M68KAnalyzer:
                             all_func_entries.add(target)
             work = new_work
 
+    def _pushed_rts_targets(self):
+        """Guess continuations from MOVE.L #imm,-(A7) and a reachable RTS.
+
+        Require at least one RTS and rule out calls, explicit stack accesses
+        and unmodelled exits on all decoded paths. A new root must be in
+        code_ranges. This is evidence, not a proof against writes through
+        aliases. Runtime RTS still pops and validates the live target.
+        """
+        targets = set()
+        for addr, (_, _, size, raw) in self.instructions.items():
+            if size != 6 or raw[:2] != b'\x2f\x3c':
+                continue
+            target = int.from_bytes(raw[2:], 'big')
+            if self._plausible(target) and self._has_stack_preserving_rts(addr + size):
+                self.labels.setdefault(target, f"sub_{target:06X}")
+                targets.add(target)
+        return targets
+
+    def _has_stack_preserving_rts(self, start):
+        pending, seen = [start], set()
+        found_rts = False
+        while pending:
+            addr = pending.pop()
+            if addr in seen:
+                continue
+            if len(seen) >= 1024 or addr not in self.instructions:
+                return False
+            seen.add(addr)
+            mnemonic, operands, size, raw = self.instructions[addr]
+            base = mnemonic.split('.')[0]
+            if base == 'rts':
+                found_rts = True
+                continue
+            if (base in ('bsr', 'jsr', 'pea', 'link', 'unlk', 'rte', 'rtr', 'trap', 'trapv',
+                         'illegal', 'stop', 'reset')
+                    or re.search(r'\b(?:a7|sp|sr)\b', operands)):
+                return False
+            opcode = int.from_bytes(raw[:2], 'big')
+            if base == 'jmp' or opcode >> 12 == 6 or (opcode & 0xF0F8) == 0x50C8:
+                branch = decode_control_target(raw, addr)
+                if branch is None:
+                    return False
+                pending.append(branch)
+            if base not in ('bra', 'jmp'):
+                pending.append(addr + size)
+        return found_rts
+
     def _jump_table_bases(self):
         """Find table bases referenced by code discovered before the heuristic scans."""
         for mnemonic, operands, _, _ in self.instructions.values():
@@ -647,6 +705,10 @@ class M68KAnalyzer:
                 if target and 0x200 <= target < self.rom.size and not (target & 1):
                     targets.add(target)
             elif mnemonic == 'move.l' and '#$' in op_str:
+                if raw[:2] == b'\x2f\x3c':
+                    # A stack argument looks like a pointer as well. Only the
+                    # stack-pushed continuation pass interprets these pushes.
+                    continue
                 # move.l #$XXXXXX, ...
                 try:
                     imm_str = op_str.split('#$')[1].split(',')[0].strip()

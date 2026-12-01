@@ -289,6 +289,11 @@ OWNERSHIP_CASES = {
         code={0x200: _code('2F3C 0000 0220', '4EF9 0000 0230'), 0x220: _mark(0, 0x1234) + _DONE,
               0x230: _mark(2, 0x5678) + _code('4E75')},
         seeds={'0x220': 'stage2'}, expect=('2700', '00FF8000', '12345678000000000000000000000000')),
+    'chained inferred RTS continuations and a normal JSR to the shared RTS': dict(
+        code={0x200: _code('2F3C 0000 0220', '4E75'),
+              0x220: _code('2F3C 0000 0240') + _mark(0, 0x1234) + _code('4E75'),
+              0x240: _code('4EB9 0000 0206') + _mark(2, 0x5678) + _DONE},
+        expect=('2700', '00FF8000', '12345678000000000000000000000000')),
     'T1r boot push + RTR': dict(
         code={0x200: _code('2F3C 0000 0220', '3F3C A515', '4E77'),
               0x220: _code('40F9 00FF 0002') + _mark(0, 0x1234) + _DONE},  # Capture SR before MOVE changes CCR.

@@ -92,7 +92,20 @@ The native `dma_timing` test uses real Z80 instructions to issue two cartridge-b
 
 ## Overdrive checkpoint
 
-At `9faec02`, the PAL hardware build of *Overdrive* and PAL *Overdrive 2* both ran 600 reference frames and produced repeatable bounded traces. Neither produces a native build yet: the first ROM has ASCII-art TRAP entries and, after omitting them, a decode overlap at `$000242`; the second has a decode overlap at `$0003E6` and uses the SSF mapper. Static discovery also misses RTS-based transfers in the first ROM. These are translation blockers, not evidence of a timing regression or a pass.
+At `9faec02`, the PAL hardware build of *Overdrive* and PAL *Overdrive 2* both ran 600 reference frames and produced repeatable bounded traces. Neither produced a native build. The initial decode overlaps were `$000242` and `$0003E6`, respectively. *Overdrive 2* also uses the SSF mapper; its bank-switching support is deferred.
+
+On the original hardware V1.1 ROM (3,946,282 bytes, SHA-256
+`8c093b911a154d0fc8767724ca2bca16ed4c3383c2115b3fe366c471b6015f70`), referenced-table and
+`LINK` prologue filtering remove the false roots at `$000242` and `$14D7C2`.
+With the exact ASCII-art TRAP vectors omitted and heuristic roots scoped to the two boot entries,
+the analyzer discovers `$303230` → `RTS` at `$303274` → `$303276`, then `$303276` → `RTS` at
+`$303334` → `$30370A`, without seeding either target. Its 16,144 instructions include all 650
+unique PCs in the bounded reference trace. This is static coverage of that trace, not native execution.
+With unrestricted guesses the expanded discovery still overlaps data at `$0500EA`. Scoped generation
+fails closed instead at `$FFFC00`, called from `$3A3284` and `$3A3470`. The demo constructs the
+RAM routine from ROM code, variable NOP padding and a patched displacement (`$3A31EA`–`$3A323E`);
+it is not a byte-identical copy that the current `ram_code` guard can declare. There is still no
+native/reference timing comparison.
 
 ## Next hardware milestones
 

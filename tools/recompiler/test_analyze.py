@@ -388,7 +388,7 @@ def test_truncated_instructions_are_rejected():
     print('test_analyze truncated instructions: ok')
 
 
-def analyse_image(code, vectors=None, reset=0x200, seeds=None, omit=None, tables=None):
+def analyse_image(code, vectors=None, reset=0x200, seeds=None, omit=None, tables=None, code_ranges=None):
     """Analyse a $400-byte ROM; `code` maps addresses to hex. Returns (analyzer, error or None)."""
     rom = bytearray(0x400)
     struct.pack_into('>II', rom, 0, 0x00FFFE00, reset)
@@ -410,6 +410,8 @@ def analyse_image(code, vectors=None, reset=0x200, seeds=None, omit=None, tables
             cfg['omit_vectors'] = omit
         if tables:
             cfg['offset_tables'] = tables
+        if code_ranges is not None:
+            cfg['code_ranges'] = code_ranges
         a.load_config(cfg)
         try:
             a.analyze()
@@ -534,6 +536,24 @@ def test_link_prologue_displacements():
     print('test_analyze LINK prologue displacements: ok')
 
 
+def test_chained_pushed_rts_targets():
+    # First push enters a loop, then RTS enters the second push's block.
+    code = {0x200: '2f3c00000280 7001 51c8fffe 4e75',
+            0x280: '2f3c000002a0 4e75', 0x2A0: '4e75'}
+    a, error = analyse_image(code)
+    assert error is None and set(a.functions) == {0x200, 0x280, 0x2A0}, (error, a.functions)
+    a, error = analyse_image(code, code_ranges=[['280', '282']])
+    assert error is None and set(a.functions) == {0x200, 0x280}, (error, a.functions)
+    for middle in ('588f', '2e80', '4eb9000002c0', '4ed0', '6704 4e75 4e71 588f'):
+        code = {0x200: f'2f3c00000280 {middle} 4e75', 0x280: '4e75', 0x2C0: '4e75'}
+        a, error = analyse_image(code)
+        assert error is None and 0x280 not in a.instructions, (middle, error, a.instructions)
+    for target in (0x207, 0x202, 0x100, 0x1000000):
+        a, error = analyse_image({0x200: f'2f3c{target:08x} 4e75'})
+        assert error is None and set(a.instructions) == {0x200, 0x206}, (target, error, a.instructions)
+    print('test_analyze chained RTS continuations: ok')
+
+
 def check_titan_rom(path, overdrive2):
     rom = analyze.GenesisROM(path)
     expected = ('f722fc342bbd7008a743b9970e9ccaa7f2891c4b841126cb98d5dad93da45611' if overdrive2 else
@@ -542,8 +562,9 @@ def check_titan_rom(path, overdrive2):
     a = analyze.M68KAnalyzer(rom)
     if not overdrive2:
         # This exact ROM stores ASCII art in its TRAP vectors.
-        a.load_config({'omit_vectors': [{'vector': n, 'target': f'{rom.vector_raw[n]:08x}'}
-                                        for n in range(32, 48) if rom.VECTOR_NAMES[n] in rom.vectors]})
+        cfg = {'omit_vectors': [{'vector': n, 'target': f'{rom.vector_raw[n]:08x}'}
+                                for n in range(32, 48) if rom.VECTOR_NAMES[n] in rom.vectors]}
+        a.load_config(cfg)
     a.analyze()
     bad = {0x3E6} if overdrive2 else {0x240, 0x242}
     assert bad.isdisjoint(t for entries in a.jump_tables.values() for t in entries), a.jump_tables
@@ -553,6 +574,12 @@ def check_titan_rom(path, overdrive2):
         assert a.instructions[0x3E2][:3] == ('tst.b', '$ff0416.l', 6)
     else:
         assert {0x14D7C0, 0x14D7C2}.isdisjoint(a.instructions)
+        a = analyze.M68KAnalyzer(rom)
+        # Scope heuristic discovery to the observed boot and sequencer entries
+        # so unrelated data guesses do not obscure the stack-target regression.
+        a.load_config(dict(cfg, code_ranges=[['303276', '303278'], ['30370a', '30370c']]))
+        a.analyze()
+        assert {0x303276, 0x30370A} <= a.functions.keys(), a.functions.keys()
         starts = sorted(a.instructions)
         assert all(p + a.instructions[p][2] <= q for p, q in zip(starts, starts[1:]))
     print(f'test_analyze Titan ROM regression: {path}: ok')
@@ -577,6 +604,7 @@ if __name__ == '__main__':
     test_jump_tables_respect_known_code()
     test_unreferenced_pointer_runs()
     test_link_prologue_displacements()
+    test_chained_pushed_rts_targets()
     if args.overdrive:
         check_titan_rom(args.overdrive, overdrive2=False)
     if args.overdrive2:

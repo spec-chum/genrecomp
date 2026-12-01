@@ -79,6 +79,14 @@ skip the spans. Without a `ram_code` key the output is byte-for-byte unchanged. 
    multiply into garbage, and a loop count overran a stack buffer (General
    Chaos, `$001870`).
 
+Before the broad scans, the analyzer looks for `MOVE.L #addr,-(A7)` in decoded code. It follows
+its decoded non-call paths, requiring an `RTS` and rejecting explicit stack/SR accesses and unknown
+exits. An eligible ROM target becomes a function entry; the scan repeats to discover chained pushes.
+New targets are limited by `code_ranges`. This is stronger evidence than an ordinary immediate load,
+but does not prove the stack slot cannot be overwritten through an alias. Runtime `RTS` still pops
+and validates the actual address. Computed pushes and more complex stack manipulation still need
+configured entries when discovery cannot resolve them.
+
 The longword table scan starts at bases referenced by already decoded code, such as `lea table,a0`
 followed by an indexed load, or a PC-relative indexed `movea.l`. A run of three or more even, untagged
 ROM pointers in `code_ranges` is a candidate. The run stops at known code, a declared RAM-code source
