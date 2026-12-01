@@ -136,13 +136,14 @@ Use `m68k_set_sr()` or `m68k_set_supervisor()` for transitions, not a direct S
 assignment. The SR setter is an internal state operation, not a privilege check.
 
 Generated SR writes, USP transfers and RTE check supervisor mode before operand
-access. A user-mode attempt terminates with the exact instruction address and SR,
-not a fabricated privilege exception. MOVE from SR is legal in user mode on the
-68000, whereas MOVE from CCR requires a later CPU and fails generation. MOVE to
-CCR consumes a word operand but changes only the low five bits; USP moves are
-full-width address-register transfers and do not change CCR. Regenerate and
-rebuild title code to pick up these translations and privilege guards; rebuilding
-the runtime library alone is insufficient.
+access. A user-mode attempt enters vector 8 with the faulting logical PC and old SR
+on the supervisor stack. RTE may retry the faulting instruction inline, skip it,
+or redirect to a registered entry. An unchanged user-mode frame faults again.
+MOVE from SR is legal in user mode on the 68000, whereas MOVE from CCR requires a
+later CPU and fails generation. MOVE to CCR consumes a word operand but changes
+only the low five bits; USP moves are full-width address-register transfers and
+do not change CCR. Regenerate and rebuild title code to pick up inline retry;
+rebuilding the runtime library alone is insufficient.
 
 The synchronous exception adapter saves SR before clearing T/selecting SSP. It
 pops the entire supervisor frame before restoring SR, so a return to user mode

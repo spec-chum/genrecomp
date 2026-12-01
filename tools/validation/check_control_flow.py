@@ -17,8 +17,24 @@ initial state; reference final values are used only as expectations and to selec
 cohort. An odd static target has no local-goto variant. Returns run in a frameless
 top-level activation, so the dispatcher's activation/anchor rules are not exercised.
 
-Operand address errors, privilege violations and trace entry are out of scope and
-counted as skips. Not compared: prefetch state, the instruction fetches (including the
+Operand address errors and trace entry are out of scope and counted as skips. A
+user-mode RTE is a skipped privilege violation unless --suite privilege is given.
+
+--suite privilege (opt-in; the default families are unchanged) validates the user-mode
+privilege violation, vector 8, of every privileged form the generator guards: RTE,
+MOVE to SR, MOVE USP,An, MOVE An,USP and ANDI/ORI/EORI to SR. Each family file is a
+SingleStepTests vector file of that name (RTE, MOVEtoSR, MOVEtoUSP, MOVEfromUSP,
+ANDItoSR, ORItoSR, EORItoSR); naming one of the six non-RTE families in --families runs
+the same user-mode check. Only vectors which start in user mode run; supervisor-mode
+vectors are counted as skips (supervisor RTE is covered by the default suite). The
+reference must show exactly the vector 8 operand accesses: three stack writes (the
+frame holds the pre-fault SR and the instruction's address) and two vector reads, with
+no operand access. The runner requires the exception route once with
+vector 8, the stacked PC to be the instruction address and, separately, the inline PC
+(the next instruction) the generator passes for an RTE resuming inline, plus SSP/USP
+banks, the supervisor-mode SR (T cleared) and the frame bytes.
+
+Not compared: prefetch state, the instruction fetches (including the
 failed odd-target bus beat, which the recompiled code never issues), access order and
 cycles. Timed emission and analyzer-discovered jump tables are not exercised.
 
@@ -51,6 +67,16 @@ FAMILIES = {
     'Bcc': {f'b{cc}' for cc in CONDITIONS} | {'bra'},
     'DBcc': {f'db{cc}' for cc in CONDITIONS + ('t', 'f', 'ra')},
 } | {name: {name.lower()} for name in ('BSR', 'JMP', 'JSR', 'RTS', 'RTR', 'RTE', 'CHK', 'TRAP')}
+# Privileged forms (vector 8 in user mode), validated only by --suite privilege or by naming
+# them. The first six have no meaningful default run, so they are not default families.
+PRIVILEGE_ONLY = {'MOVEtoSR': 'move', 'MOVEtoUSP': 'move', 'MOVEfromUSP': 'move',
+                  'ANDItoSR': 'andi', 'ORItoSR': 'ori', 'EORItoSR': 'eori'}
+PRIVILEGE_OPERANDS = {'MOVEtoSR': r'.*, sr', 'MOVEtoUSP': r'a[0-7], usp', 'MOVEfromUSP': r'usp, a[0-7]',
+                      'ANDItoSR': r'#.*, sr', 'ORItoSR': r'#.*, sr', 'EORItoSR': r'#.*, sr'}
+PRIVILEGE_SUITE = ['RTE', *PRIVILEGE_ONLY]
+DEFAULT_FAMILIES = list(FAMILIES)
+FAMILIES |= {name: {mnemonic} for name, mnemonic in PRIVILEGE_ONLY.items()}
+PRIVILEGE_VECTOR = 8
 # Families which may also be emitted as a goto inside one function.
 LOCAL_FAMILIES = {'Bcc', 'DBcc', 'JMP'}
 
@@ -70,11 +96,12 @@ VARIANTS = ('dispatch', 'local')
 RUNTIME = {
     'func_table.c': ('func_table_logical_pc', 'func_table_tail', 'func_table_call',
                      'func_table_jsr', 'func_table_rts', 'func_table_rts_checked'),
-    'address_error.c': ('func_table_logical_pc', 'm68k_sync_exception', 'm68k_rte',
+    'address_error.c': ('func_table_logical_pc', 'm68k_sync_exception', 'm68k_sync_privilege', 'm68k_rte',
                         'm68k_rte_checked', 'm68k_address_error'),
 }
 
-args = arguments(__doc__, 'control-flow', families=list(FAMILIES), jobs=True)
+args = arguments(__doc__, 'control-flow', families=list(FAMILIES), default_families=DEFAULT_FAMILIES,
+                 suites={'privilege': (PRIVILEGE_SUITE, 'control-flow-privilege')}, jobs=True)
 from capstone import Cs, CS_ARCH_M68K, CS_MODE_M68K_000
 from generate import CodeGenerator, GenerationError, M68KTranslator
 from analyze import decode_control_operand, decode_instruction
@@ -119,9 +146,40 @@ def odd_target_fault(test):
     return any(tx[0] == 're' and tx[2] in (2, 6) for tx in test['transactions'])
 
 
+def checks_privilege(family):
+    """True if this family's user-mode vector 8 entry is validated rather than skipped."""
+    return family in PRIVILEGE_ONLY or (family == 'RTE' and args.suite == 'privilege')
+
+
+def privilege_reference(test, address):
+    """Verify the reference took exactly a vector 8 entry and nothing else.
+
+    Returns (reads, writes) of the six stacked bytes and four vector bytes it must show. The
+    stacked PC is the instruction's own address (restart PC) and the stacked SR the SR in
+    force, with T still set; the handler is the vector 8 longword."""
+    initial, final = test['initial'], test['final']
+    ssp = initial['ssp']
+    frame = stacked_long(final, 0)
+    if frame >> 16 != initial['sr'] or frame & 0xFFFF != address >> 16:
+        raise ValueError(f'vector 8 frame {frame:08X} is not SR {initial["sr"]:04X} and the PC high word')
+    if stacked_long(final, 2) != address:
+        raise ValueError('vector 8 frame PC is not the instruction address')
+    ram = dict(initial['ram'])
+    handler = int.from_bytes(bytes(ram[32 + n] for n in range(4)), 'big')
+    if (final['pc'] - 4 - handler) & 0xFFFFFF or final['ssp'] != ssp - 6 or final['usp'] != initial['usp']:
+        raise ValueError('vector 8 handler or stack banks do not match the reference')
+    if final['sr'] != (initial['sr'] | 0x2000) & 0x7FFF:
+        raise ValueError('vector 8 SR is not the supervisor SR with T cleared')
+    reads = Counter(range(32, 36))
+    writes = Counter((ssp - 6 + n) & 0xFFFFFF for n in range(6))
+    return reads, writes
+
+
 def skip_reason(family, test):
     """Name of the out-of-scope case the reference took, or None. Raises if unverifiable."""
     initial = test['initial']
+    if checks_privilege(family) and initial['sr'] & 0x2000:
+        return 'supervisor_mode'  # Not this suite. Supervisor RTE is in the default one.
     faults = [tx for tx in test['transactions'] if tx[0] in ('re', 'we')]
     if faults:
         # Verify against the reference's own vector-3 frame: SSW at +0, access address at +2.
@@ -147,10 +205,10 @@ def skip_reason(family, test):
         if stacked_long(test['final'], 0) >> 16 & 0x13 != 0x12:
             raise ValueError('odd-target status word is not a program-space read')
         return None
-    if family == 'RTE' and not initial['sr'] & 0x2000:
-        if not entered(test, 8):
-            raise ValueError('user-mode RTE without privilege violation')
-        return 'privilege_violation'
+    if not initial['sr'] & 0x2000 and (family == 'RTE' or family in PRIVILEGE_ONLY):
+        if not entered(test, PRIVILEGE_VECTOR):
+            raise ValueError('user-mode privileged instruction without privilege violation')
+        return None if checks_privilege(family) else 'privilege_violation'
     if initial['sr'] & 0x8000 and entered(test, 9):
         return 'trace_exception'
     return None
@@ -225,6 +283,9 @@ def operand_accesses(family, test, size, opcode, address, odd_target):
 
 
 def form_name(family, mnemonic, opcode):
+    if family == 'MOVEtoSR':
+        mode, register = (opcode >> 3) & 7, opcode & 7
+        return f'move_to_sr_ea_{mode}_{register if mode == 7 else "n"}'
     if family in ('Bcc', 'DBcc', 'BSR'):
         size = '' if family == 'DBcc' else ('.w' if not opcode & 0xFF else '.b')
         return mnemonic.split('.')[0] + size
@@ -250,6 +311,8 @@ def outcome(family, test, opcode, vector):
         return 'trap_negative' if final['sr'] & 8 else 'trap_above'
     if family == 'TRAP':
         return f'vector_{vector}'
+    if vector == PRIVILEGE_VECTOR:
+        return 'privilege_violation'
     return 'executed'
 
 
@@ -342,6 +405,9 @@ def build_cases(family):
         if mnemonic.split('.')[0] not in FAMILIES[family]:
             error(f'unexpected mnemonic: {mnemonic} {operands}')
             continue
+        if family in PRIVILEGE_ONLY and not re.fullmatch(PRIVILEGE_OPERANDS[family], operands.lower()):
+            error(f'unexpected operands: {mnemonic} {operands}')
+            continue
         try:
             vector = 0
             odd_target = odd_target_fault(test)
@@ -351,13 +417,24 @@ def build_cases(family):
                 vector = 32 + (opcode & 15)
                 if not entered(test, vector):
                     raise ValueError(f'reference did not enter TRAP vector {vector}')
+            elif checks_privilege(family):
+                vector = PRIVILEGE_VECTOR
+                if not entered(test, vector):
+                    raise ValueError('reference did not enter the privilege violation vector')
             elif family == 'CHK' and any(tx[0] == 'w' for tx in test['transactions']):
                 vector = 6
                 if not entered(test, vector):
                     raise ValueError('reference CHK wrote memory without entering vector 6')
             if vector:
                 stacked_long(test['final'], 2)  # the reference frame must be present
-            reads, writes = operand_accesses(family, test, size, opcode, address, odd_target)
+            if vector == PRIVILEGE_VECTOR:
+                # Exactly the vector 8 entry: no operand read or write, no extra bus access.
+                reads, writes = privilege_reference(test, address)
+                seen_reads, seen_writes = operand_accesses(family, test, size, opcode, address, False)
+                if (seen_reads, seen_writes) != (reads, writes):
+                    raise ValueError('privilege violation reference shows operand or extra accesses')
+            else:
+                reads, writes = operand_accesses(family, test, size, opcode, address, odd_target)
             bodies = {}
             for variant in VARIANTS if family in LOCAL_FAMILIES else VARIANTS[:1]:
                 body = emit(phys, decoded, variant)
@@ -387,7 +464,7 @@ def build_cases(family):
                     routes = LOCAL if family == 'JMP' or branched else FALL
                 operation = built.operations.setdefault(body, len(built.operations))
                 add_case(built, index, scenario, variant, operation, routes, mask,
-                         scenario_reads, scenario_writes, vector, synthetic)
+                         scenario_reads, scenario_writes, vector, synthetic, size)
                 if not synthetic:
                     built.variants[variant] += 1
         built.selected += 1
@@ -414,7 +491,7 @@ def expiry_test(test, register):
 
 
 def add_case(built, index, test, variant, operation, routes, mask, reads, writes, vector,
-             synthetic):
+             synthetic, size):
     """Append one runner case and its sparse memory cells."""
     initial, final = test['initial'], test['final']
     ram, after = dict(initial['ram']), dict(final['ram'])
@@ -425,6 +502,9 @@ def add_case(built, index, test, variant, operation, routes, mask, reads, writes
     fault_address = stacked_long(final, 2) if vector == ADDRESS_ERROR_VECTOR else 0
     pc_offset = 10 if vector == ADDRESS_ERROR_VECTOR else 2
     stacked_pc = stacked_long(final, pc_offset) if vector else 0
+    # TRAP and CHK pass one PC for both arguments. A privilege violation stacks the instruction
+    # itself and reports the next instruction as the PC at which an RTE continues inline.
+    inline_pc = (address + size) & 0xFFFFFFFF if vector == PRIVILEGE_VECTOR else stacked_pc
     # A CHK trap's undefined flags also appear in the low byte of the SR it stacks.
     masks = {(final['ssp'] + 1) & 0xFFFFFF: 0xE0 | mask} if vector == 6 else {}
     addresses = sorted(set(ram) | set(after) | set(reads) | set(writes))
@@ -438,7 +518,7 @@ def add_case(built, index, test, variant, operation, routes, mask, reads, writes
         + f',{initial["sr"]},{final["sr"]},{mask},{initial["prefetch"][0]},{index},{number},'
         f'{operation},{offset},{len(addresses)},{initial["usp"]}u,{initial["ssp"]}u,'
         f'{final["usp"]}u,{final["ssp"]}u,{address}u,{next_pc}u,{vector},{stacked_pc}u,'
-        f'{fault_address}u,{routes}'
+        f'{fault_address}u,{routes},{inline_pc}u'
         + '}')
 
 

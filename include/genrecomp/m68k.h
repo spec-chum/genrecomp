@@ -1322,7 +1322,7 @@ void recomp_m68k_reset(void);
 void recomp_m68k_reset_from_vectors(uint32_t ssp, uint32_t pc);
 
 /* Fail-closed fallback only. Generated privileged instructions now enter vector 8
- * through m68k_sync_exception(); this helper is no longer emitted. */
+ * through m68k_sync_privilege(); this helper is no longer emitted. */
 void recomp_m68k_privilege_violation(uint32_t address);
 
 /* Handle exceptions (interrupts, traps, etc.) */
@@ -1330,6 +1330,9 @@ void recomp_m68k_exception(uint8_t vector);
 /* Enter a six-byte synchronous exception. True means the caller must return
  * to dispatch the guest-edited continuation; false allows inline resumption. */
 bool m68k_sync_exception(uint8_t vector, uint32_t stacked_pc, uint32_t inline_pc);
+/* Vector 8 also allows an inline retry at stacked_pc. On false, inspect g_m68k.pc
+ * to distinguish retry from advancing to inline_pc. */
+bool m68k_sync_privilege(uint32_t stacked_pc, uint32_t inline_pc);
 
 /* Run an interrupt handler (e.g. the level-6 VBlank vector) from inside
  * the main thread's execution, the way the hardware does: the interrupted

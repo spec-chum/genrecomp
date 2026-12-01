@@ -8,6 +8,7 @@
  *   func_table_tail / func_table_call   record the target only (no state effect).
  *   func_table_jsr / func_table_rts[_checked] /
  *   m68k_rte[_checked] / m68k_sync_exception /
+ *   m68k_sync_privilege (vector 8) /
  *   m68k_address_error                  record, register a probe at the destination,
  *                                       then run the PRODUCTION implementation, so
  *                                       pushes, pops, SR/bank changes and exception
@@ -47,11 +48,13 @@ bool rt_func_table_jsr(uint32_t m68k_addr, uint32_t ret);
 void rt_func_table_rts(void);
 void rt_m68k_rte(void);
 bool rt_m68k_sync_exception(uint8_t vector, uint32_t stacked_pc, uint32_t inline_pc);
+bool rt_m68k_sync_privilege(uint32_t stacked_pc, uint32_t inline_pc);
 _Noreturn void rt_m68k_address_error(uint32_t address, bool read, bool program_space);
 void rt_func_table_rts_checked(uint32_t stacked_pc, uint16_t opcode);
 void rt_m68k_rte_checked(uint32_t stacked_pc);
 
 #define ADDRESS_ERROR_VECTOR 3u
+#define PRIVILEGE_VECTOR 8u
 
 enum
 {
@@ -85,6 +88,7 @@ typedef struct
     uint32_t stacked_pc;    /* Expected PC in that exception's frame. */
     uint32_t fault_address; /* Expected raw access address of vector 3. */
     unsigned routes;        /* Allowed ROUTE_* bits. */
+    uint32_t inline_pc;     /* Expected inline-continuation PC the emitted code passed. */
 } Case;
 
 /* What the emitted code did. */
@@ -225,7 +229,7 @@ void m68k_rte_checked(uint32_t stacked_pc)
     expect_checked_return(g_m68k.a[7] + 2u);
     rt_m68k_rte_checked(stacked_pc);
 }
-bool m68k_sync_exception(uint8_t vector, uint32_t stacked_pc, uint32_t inline_pc)
+static void expect_sync_exception(uint8_t vector, uint32_t stacked_pc, uint32_t inline_pc)
 {
     note(ROUTE_EXCEPTION);
     seen.vector = vector;
@@ -238,7 +242,16 @@ bool m68k_sync_exception(uint8_t vector, uint32_t stacked_pc, uint32_t inline_pc
     if (handler & 1u)
         fault("odd exception handler", handler);
     expect_dispatch(handler);
+}
+bool m68k_sync_exception(uint8_t vector, uint32_t stacked_pc, uint32_t inline_pc)
+{
+    expect_sync_exception(vector, stacked_pc, inline_pc);
     return rt_m68k_sync_exception(vector, stacked_pc, inline_pc);
+}
+bool m68k_sync_privilege(uint32_t stacked_pc, uint32_t inline_pc)
+{
+    expect_sync_exception(PRIVILEGE_VECTOR, stacked_pc, inline_pc);
+    return rt_m68k_sync_privilege(stacked_pc, inline_pc);
 }
 /* Arguments and instruction metadata are recorded as the emitted code left them. An
  * address error the case does not expect fails on its route and vector. */
@@ -487,9 +500,9 @@ static void record(FILE *out, const Case *test, const int *set, uint32_t usp, ui
         fprintf(out, "\"next_pc\":null,");
     fprintf(out,
             "\"expected_next_pc\":%u,\"vector\":%u,\"expected_vector\":%u,\"stacked_pc\":%u,"
-            "\"inline_pc\":%u,\"expected_stacked_pc\":%u,",
+            "\"inline_pc\":%u,\"expected_stacked_pc\":%u,\"expected_inline_pc\":%u,",
             (unsigned)test->next_pc, seen.vector, test->vector, (unsigned)seen.stacked_pc, (unsigned)seen.inline_pc,
-            (unsigned)test->stacked_pc);
+            (unsigned)test->stacked_pc, (unsigned)test->inline_pc);
     fprintf(out,
             "\"fault_arguments_observed\":%u,\"fault_address\":%u,\"expected_fault_address\":%u,"
             "\"fault_read\":%u,\"fault_program\":%u,\"fault_opcode\":%u},\"actual\":{",
@@ -585,7 +598,7 @@ int main(int argc, char **argv)
         else
         {
             v.route = seen.transfers != 1 || (seen.routes & ~test->routes) != 0 || seen.vector != test->vector ||
-                      (test->vector && (seen.stacked_pc != test->stacked_pc || seen.inline_pc != test->stacked_pc));
+                      (test->vector && (seen.stacked_pc != test->stacked_pc || seen.inline_pc != test->inline_pc));
         }
         v.registers = memcmp(g_m68k.d, test->after, sizeof(g_m68k.d)) != 0 ||
                       memcmp(g_m68k.a, test->after + 8, sizeof(g_m68k.a)) != 0;

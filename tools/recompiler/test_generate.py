@@ -26,11 +26,14 @@ C_SOURCE = r'''#include <genrecomp/genrecomp.h>
 #include <string.h>
 #include "recomp_funcs.h"
 #define CHECK(c) do { if (!(c)) { fprintf(stderr, "alias=%u case=%u line=%d: %s\n", alias, current, __LINE__, #c); exit(2); } } while (0)
-static unsigned current, alias;
+static unsigned current, alias, source_reads;
 static uint8_t memory[0x10000];
 static uint32_t map(uint32_t a) { a &= 0xFFFFFF; if (a >= 0xFF0000) a &= 0xFFFF; CHECK(a < sizeof memory); return a; }
 uint8_t bus_read8(uint32_t a) { return memory[map(a)]; }
-uint16_t bus_read16(uint32_t a) { return (uint16_t)(bus_read8(a) << 8 | bus_read8(a + 1)); }
+uint16_t bus_read16(uint32_t a) {
+    if (a == 0x3000) source_reads++;
+    return (uint16_t)(bus_read8(a) << 8 | bus_read8(a + 1));
+}
 uint32_t bus_read32(uint32_t a) { return (uint32_t)bus_read16(a) << 16 | bus_read16(a + 2); }
 void bus_write8(uint32_t a, uint8_t v) { memory[map(a)] = v; }
 void bus_write16(uint32_t a, uint16_t v) { bus_write8(a, (uint8_t)(v >> 8)); bus_write8(a + 1, (uint8_t)v); }
@@ -38,7 +41,7 @@ void bus_write32(uint32_t a, uint32_t v) { bus_write16(a, (uint16_t)(v >> 16)); 
 void bus_insn_begin(uint32_t pc) { (void)pc; }
 void bus_insn_end(uint32_t pc, unsigned extra) { (void)pc; (void)extra; }
 @FUNCTIONS@
-static const struct { uint32_t entry; int user; uint32_t stacked, redirect, d0, a0, d1; unsigned sr, a7; } cases[] = {
+static const struct { uint32_t entry; int user; uint32_t stacked, redirect, d0, a0, d1; unsigned sr, a7, retry; } cases[] = {
 @ROWS@
 };
 static unsigned handler_runs, redirect_runs;
@@ -50,7 +53,10 @@ static void handler(void) {
     seen_s = g_m68k.flag_S; seen_t = g_m68k.flag_T; seen_a7 = g_m68k.a[7];
     seen_usp = g_m68k.usp; seen_ssp = g_m68k.ssp;
     seen_sr = bus_read16(g_m68k.a[7]); seen_pc = bus_read32(g_m68k.a[7] + 2);
-    if (redirect_to) bus_write32(g_m68k.a[7] + 2, redirect_to);
+    unsigned retry = cases[current].retry;
+    if (retry) CHECK(source_reads == 0 && g_m68k.a[0] == 0x3000);
+    if (retry == 1) bus_write16(g_m68k.a[7], seen_sr | 0x2000);
+    if (redirect_to && (retry != 2 || handler_runs == 2)) bus_write32(g_m68k.a[7] + 2, redirect_to);
     m68k_rte();
 }
 static void redirect_target(void) {
@@ -67,17 +73,20 @@ int main(void) {
 @REGISTER@
         func_table_register(0x1100, redirect_target); func_table_register(0x0800, handler);
         bus_write32(4 * 4, 0x800); bus_write32(5 * 4, 0x800); bus_write32(8 * 4, 0x800); bus_write32(32 * 4, 0x800);
-        m68k_set_sr(user ? 0x0015 : 0x2015);
+        unsigned retry = cases[current].retry;
+        m68k_set_sr(retry ? 0x8515 : user ? 0x0015 : 0x2015);
+        if (retry) bus_write16(0x3000, 0x2519);
         g_m68k.usp = 0x3000; g_m68k.ssp = 0x7000; g_m68k.a[7] = user ? 0x3000 : 0x7000;
         g_m68k.a[0] = 0x3000; g_m68k.d[0] = cases[current].d0;
         g_m68k.d[1] = 0x12345678u; g_m68k.d[2] = g_m68k.d[3] = 0;
-        handler_runs = redirect_runs = 0;
+        handler_runs = redirect_runs = source_reads = 0;
         redirect_to = redirect ? base + redirect : 0;
         CHECK(func_table_call(base + cases[current].entry));
         /* Entry: supervisor stack bank, T cleared, six-byte frame of original SR + logical PC. */
-        CHECK(handler_runs == 1 && seen_s && !seen_t);
+        CHECK(handler_runs == (retry == 2 ? 2u : 1u) && seen_s && !seen_t);
         CHECK(seen_a7 == 0x7000u - 6u && seen_ssp == seen_a7 && seen_usp == 0x3000u);
-        CHECK(seen_sr == cases[current].sr); /* Divide clears C before the frame is built. */
+        CHECK(seen_sr == (retry ? 0x8515u : cases[current].sr)); /* Divide clears C before stacking. */
+        if (retry) CHECK(source_reads == (retry == 1 ? 1u : 0u));
         CHECK(seen_pc == base + cases[current].stacked);
         /* Return: stacked SR restored (so the stack bank swaps back), side effects applied once. */
         CHECK(m68k_get_sr() == cases[current].sr && g_m68k.a[7] == cases[current].a7);
@@ -1373,7 +1382,7 @@ int main(void) {
                                     0x202: ('rts', '', 2, bytes.fromhex('4e75'))})
         self.generate(generator)
         source = (Path(generator.output_dir) / 'recomp_000200_000202.c').read_text()
-        self.assertIn('m68k_sync_exception(8, func_table_logical_pc(0x00000200u), '
+        self.assertIn('m68k_sync_privilege(func_table_logical_pc(0x00000200u), '
                       'func_table_logical_pc(0x00000202u))', source)
         self.assertNotIn('func_table_tail(', source)
 
@@ -1391,7 +1400,7 @@ int main(void) {
     def test_non_terminal_user_rte_dispatches_its_continuation_across_a_gap(self):
         lines = self._rte_function_source(0x308)
         rte = next(i for i, line in enumerate(lines) if line.endswith('/* RTE */'))
-        self.assertIn('m68k_sync_exception(8, func_table_logical_pc(0x00000300u), '
+        self.assertIn('m68k_sync_privilege(func_table_logical_pc(0x00000300u), '
                       'func_table_logical_pc(0x00000302u))', lines[rte])
         self.assertEqual(lines[rte + 1].strip(),
                          '{ func_table_tail_checked(func_table_logical_pc(0x000302), '
@@ -1453,8 +1462,8 @@ static uint32_t fault_address;
 static jmp_buf fault;
 uint32_t func_table_logical_pc(uint32_t pc) { return pc; }
 static unsigned fault_vector;
-bool m68k_sync_exception(uint8_t vector, uint32_t pc, uint32_t next) {
-    (void)next; fault_vector = vector; fault_address = pc; longjmp(fault, 1);
+bool m68k_sync_privilege(uint32_t pc, uint32_t next) {
+    (void)next; fault_vector = 8; fault_address = pc; longjmp(fault, 1);
 }
 static unsigned rte_seam_calls;
 void m68k_rte_checked(uint32_t stacked_pc) { (void)stacked_pc; rte_seam_calls++; }  /* stand-in */
@@ -2229,9 +2238,9 @@ int main(void) {
 
     def test_rte_uses_the_unified_seam_behind_the_privilege_guard(self):
         code = self._translate_raw('4e73', 0x800)
-        self.assertIn('if (!g_m68k.flag_S) { if (m68k_sync_exception(8, func_table_logical_pc(0x00000800u), '
-                      'func_table_logical_pc(0x00000802u))) { return; } } '
-                      'else { { m68k_rte_checked(func_table_logical_pc(2050)); return; } } /* RTE */', code)
+        self.assertIn('if (!g_m68k.flag_S) { if (m68k_sync_privilege(func_table_logical_pc(0x00000800u), '
+                      'func_table_logical_pc(0x00000802u))) { return; }', code)
+        self.assertIn('else { { m68k_rte_checked(func_table_logical_pc(2050)); return; } }', code)
         self.assertIn('m68k_sync_exception(32, func_table_logical_pc(0x00000802u), '
                       'func_table_logical_pc(0x00000802u))', self._translate_raw('4e40', 0x800))
         self.assertIn('m68k_sync_exception(4, func_table_logical_pc(0x00000800u), '
@@ -2595,7 +2604,10 @@ int main(int argc, char **argv) {
         text = next((self.root / 'output').glob('recomp_001800_*.c')).read_text()
         functions.append('static ' + text[text.index('void sub_001800'):].replace('sub_001800', 'f1800'))
         functions.append('static void f1802(void) { g_m68k.d[2] = 7; }')
-        bodies = {**bodies, 0x1800: None, 0x1802: None}
+        # The privileged MOVE is inside f1900; 0x1902 is not a registered entry.
+        functions.append(f'static void f1900(void) {{\n{self._translate_raw("4e71", 0x1900)}\n'
+                         f'{self._translate_raw("46d8", 0x1902)}\n    g_m68k.d[2] = 7;\n}}')
+        bodies = {**bodies, 0x1800: None, 0x1802: None, 0x1900: None}
         register = '\n'.join(f'        func_table_register(0x{a:X}, f{a:04X});' for a in bodies)
         # entry, user, stacked PC, handler-written continuation (0 = unchanged), d0, then expected
         # a0, d1, final SR and final A7. Divide stacks the next PC; privilege stacks the instruction.
@@ -2620,9 +2632,12 @@ int main(int argc, char **argv) {
             # RTE last in its function; the handler resumes at the next PC (a separate function).
             (0x1800, 1, 0x1800, 0x1802, 0,      0x3000, 0x12345678, 0x0015, 0x3000),
         ]
-        rows = ',\n'.join('{' + ','.join(f'0x{value:X}u' for value in (
-            entry, user, stacked, redirect, d0, a0, d1, sr, a7)) + '}'
-            for entry, user, stacked, redirect, d0, a0, d1, sr, a7 in cases)
+        # Retry in supervisor mode, or return in user mode, fault again, and skip the MOVE.
+        cases = [(*case, 0) for case in cases] + [
+            (0x1900, 1, 0x1902, 0,      0,      0x3002, 0x12345678, 0x2519, 0x7000, 1),
+            (0x1900, 1, 0x1902, 0x1904, 0,      0x3000, 0x12345678, 0x8515, 0x3000, 2),
+        ]
+        rows = ',\n'.join('{' + ','.join(f'0x{value:X}u' for value in case) + '}' for case in cases)
         generator = CodeGenerator(None, None, None, str(self.root))
         generator._generate_registration([])  # Emits the _postinc helpers the bodies use.
         (self.root / 'recomp_funcs.h').write_text(generator.sources['recomp_funcs.h'])
@@ -3903,9 +3918,7 @@ int main(int argc, char **argv) {
                 self.assertNotIn('bus_insn', translated(mnemonic, operands, raw, local, instrument_timing=True))
 
     def test_trace_timing_adds_one_marker_before_each_instruction_under_every_timing_flag(self):
-        """--trace-timing inserts exactly one call after any label and before the instruction's code
-        (guards, faults and early exits included), or straight after an inline bus_insn_begin; the
-        code itself is unchanged."""
+        """Trace each instruction attempt, including privilege retries, before its operation."""
         at = 0x200
         labels = {at: 'loc_000200', 0x206: 'loc_000206'}
         forms = (
@@ -3936,6 +3949,10 @@ int main(int argc, char **argv) {
                         if 'bus_insn_begin(' in code:
                             self.assertIn(begin, code)
                             expected = plain[:-1] + [code.replace(begin, f'{begin}{call} ', 1)]
+                        elif raw in ('4e73', '46c0'):
+                            retry = 'for (;;) { '
+                            self.assertIn(retry, code)
+                            expected = plain[:-1] + [code.replace(retry, f'{retry}{call} ', 1)]
                         else:
                             expected = plain[:-1] + [f'    {call}', code]
                         self.assertEqual(traced, expected)

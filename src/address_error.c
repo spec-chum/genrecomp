@@ -136,7 +136,7 @@ static _Noreturn void sync_exception_fail(const char *reason, uint32_t value)
     exit(EXIT_FAILURE);
 }
 
-bool m68k_sync_exception(uint8_t vector, uint32_t stacked_pc, uint32_t inline_pc)
+static bool sync_exception(uint8_t vector, uint32_t stacked_pc, uint32_t inline_pc, uint32_t retry_pc)
 {
     if (!func_table_can_unwind())
         sync_exception_fail("no dispatch activation", stacked_pc);
@@ -169,10 +169,22 @@ bool m68k_sync_exception(uint8_t vector, uint32_t stacked_pc, uint32_t inline_pc
     g_m68k.pc = pc;
     if (pc & 1u)
         sync_exception_fail("odd RTE continuation", pc);
-    if (pc != inline_pc)
+    bool dispatch = pc != inline_pc && pc != retry_pc;
+    if (dispatch)
         func_table_tail_checked(pc, "unresolved synchronous RTE continuation");
     g_m68k_bus_critical--;
-    return pc != inline_pc;
+    return dispatch;
+}
+
+bool m68k_sync_exception(uint8_t vector, uint32_t stacked_pc, uint32_t inline_pc)
+{
+    return sync_exception(vector, stacked_pc, inline_pc, inline_pc);
+}
+
+bool m68k_sync_privilege(uint32_t stacked_pc, uint32_t inline_pc)
+{
+    // The faulting instruction need not be a registered entry to retry it.
+    return sync_exception(8, stacked_pc, inline_pc, stacked_pc);
 }
 
 /* RTE in an activation that owns no vector-3 frame. The dispatcher decides who the frame belongs to; all frame

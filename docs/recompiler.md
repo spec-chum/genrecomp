@@ -373,7 +373,7 @@ frame-write bus order or SSW details beyond the local evidence.
 
 ## Synchronous exceptions: supported set and limits
 
-Supported (emitted through `m68k_sync_exception(vector, stacked_pc, inline_pc)` in
+Supported (emitted through `m68k_sync_exception` or `m68k_sync_privilege` in
 `src/address_error.c`, which builds a six-byte frame and dispatches the handler in a fresh frame):
 
 | Source | Vector | Stacked PC | Notes |
@@ -381,14 +381,16 @@ Supported (emitted through `m68k_sync_exception(vector, stacked_pc, inline_pc)` 
 | `TRAP #n` | 32 + n | next instruction | |
 | `ILLEGAL` (`$4AFC` only) | 4 | the `ILLEGAL` instruction itself | resuming it inline would loop, so a handler must redirect |
 | `DIVU.W` / `DIVS.W` by zero | 5 | next instruction | source read once (checked: an odd EA is vector 3 instead); C cleared (see below) |
-| privileged op in user mode (`MOVE <ea>,SR`, `ANDI/ORI/EORI #,SR`, `MOVE USP`, `RTE`) | 8 | the privileged instruction | the instruction is skipped |
+| privileged op in user mode (`MOVE <ea>,SR`, `ANDI/ORI/EORI #,SR`, `MOVE USP`, `RTE`) | 8 | the privileged instruction | no operand access or EA update before entry |
 | `CHK.W <ea>,Dn` | 6 | next instruction | see "CHK" below |
 
 Contract: on entry the CPU is in supervisor mode with T cleared, the old SR and the stacked PC are
 pushed on the supervisor stack, and the handler must end with `RTE` (`m68k_rte()`). If the popped PC
-equals `inline_pc` the generated function carries on inline; any other PC is dispatched as a tail
-jump and must be a registered entry. Logical-PC alias bits (for example `$AB00xxxx`) are carried
-through the stacked PC and the redirect.
+equals `inline_pc` the generated function carries on inline. Vector 8 can also retry inline if RTE
+restores the faulting PC, even when that instruction has no registered entry. The privilege check is
+reapplied before any operand access. Other PCs are dispatched as tail jumps and must be registered
+entries. Logical-PC alias bits (for example `$AB00xxxx`) are carried through the stacked PC and the
+redirect.
 
 Fail-closed (stderr diagnostic, exit 1; covered by the `sync_exception_*` CTest cases): no dispatch
 activation or an unwind barrier, odd SSP, odd or unregistered handler vector, a handler that returns
@@ -494,7 +496,7 @@ and RTE pop through the production bus, and fails if the guard is removed. Limit
   not use the frame critical guard and remains outside this fix.
 
 User-mode RTE as the last instruction of a function: the privilege handler may resume at the next
-PC, which `m68k_sync_exception` reports as an inline continuation. The generator now emits a checked
+PC, which `m68k_sync_privilege` reports as an inline continuation. The generator now emits a checked
 tail to that PC after a terminal RTE, so execution dispatches there instead of silently returning
 to the caller. A next PC with no registered entry is fatal. Covered end-to-end by case `0x1800` in
 `test_synchronous_exceptions_execute_through_the_runtime`.

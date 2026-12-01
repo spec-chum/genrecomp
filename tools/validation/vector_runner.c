@@ -34,6 +34,10 @@ bool m68k_sync_exception(uint8_t vector, uint32_t pc, uint32_t successor)
     snprintf(raised, sizeof(raised), "vector %u at %08X", (unsigned)vector, (unsigned)pc);
     longjmp(escape, 1);
 }
+bool m68k_sync_privilege(uint32_t pc, uint32_t successor)
+{
+    return m68k_sync_exception(8, pc, successor);
+}
 typedef struct
 {
     uint32_t address;

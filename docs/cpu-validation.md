@@ -99,14 +99,19 @@ reserved-bit reads, trace-bit storage, unchanged control bits on CCR writes,
 same-mode A7 preservation and live USP/SSP bank switching. It also links the
 production CPU adapter against a stub bus to test reset, exception-frame SR
 restoration and interrupt entry from both modes. A separate subprocess verifies
-that privilege failures terminate with a diagnostic.
+the legacy fail-closed privilege helper, which is no longer emitted.
 
 Compiled generator regressions cover CCR/SR moves and immediate logic, word-sized
 operand accesses (including A7 updates before an SR bank switch), full-width
 USP transfers without CCR changes, and privilege guards before operand accesses.
 MOVE from SR remains legal in user mode on the 68000; MOVE from CCR is not a
 68000 instruction and fails generation. User-mode SR writes, USP transfers and
-RTE fail closed: architectural privilege-violation delivery is not implemented.
+RTE raise vector 8. Compiled tests exercise the six-byte frame, logical-PC aliases,
+and handler RTE that skips, redirects or retries the faulting instruction. Retry
+is tested at an unregistered instruction for a handler that promotes the saved SR
+(exactly one source read and postincrement), and one that returns to user mode
+(faults again without reading or updating the operand). `RESET` and `STOP` are
+still unsupported at generation time.
 
 A7 is authoritative for the active stack bank. The `usp`/`ssp` fields hold saved
 bank values and can be stale for the active bank until S changes. Internal
@@ -337,7 +342,8 @@ The sweep exits 0. Skips are not passes:
 
 - **Address-error (46,603) and privilege-violation (7,453) skips:** out of scope
   for the ordinary instruction runner; operand-side vector-3 faults are covered
-  separately by `check_address_error.py` and `test_generate.py`. There are no
+  separately by `check_address_error.py` and `test_generate.py`, and vector 8 by
+  the opt-in [privilege suite](#privilege-violation-vector-8). There are no
   divide-by-zero exception cases in the upstream `DIVU`/`DIVS` files (divide-by-zero
   vector 5 is covered by native/generator tests).
 - **Memory `TAS` (2,108 platform skips):** the generic reference writes bit 7
@@ -428,6 +434,31 @@ decoder and all ten vector files matched the pinned Git blobs.
   trace entry, prefetch state, access order, cycles, timed emission, or
   analyzer-discovered jump tables. These are single-instruction tests, not
   multi-instruction call/return or gameplay tests.
+
+### Privilege violation (vector 8)
+
+Use the same pinned vectors and patched Capstone as for the default control-flow
+suite. For a sparse checkout, add the privilege families:
+
+```bash
+git -C build/m68000-tests sparse-checkout add \
+    /v1/RTE.json.bin /v1/MOVEtoSR.json.bin /v1/MOVEtoUSP.json.bin /v1/MOVEfromUSP.json.bin \
+    /v1/ANDItoSR.json.bin /v1/ORItoSR.json.bin /v1/EORItoSR.json.bin
+python tools/validation/check_control_flow.py --tests build/m68000-tests --suite privilege --jobs 8
+```
+
+**8,739 of 17,500 vectors passed**: RTE 1,286; MOVE to SR 1,290; MOVE to USP
+1,226; MOVE from USP 1,207; ANDI/ORI/EORI to SR 1,207/1,301/1,222. The other
+8,761 start in supervisor mode and are skipped. No failures or coverage errors.
+These are separate from the historical default control-flow and ISA totals.
+
+The runner executes generated C and stops at the production vector-8 handler
+entry. It checks the vector target, six-byte frame (original SR and faulting PC),
+S set and T cleared, the USP/SSP banks, register preservation, and exactly the
+vector reads and frame writes, not an operand access. The expected inline PC
+(next instruction) is checked separately from the stacked PC. RTE from the
+privilege handler is covered by the compiled generator regressions above, not
+this vector suite. This does not validate bus order, cycle timing or prefetch.
 
 ### Runner comparison rules
 

@@ -210,7 +210,9 @@ class M68KTranslator:
         # A separate statement after the label, so gotos pass through it. Forms with an inline
         # interval already carry the call (_insn_begin). The func_table_*_timed helpers open their
         # interval at run time, so for those the call necessarily precedes bus_insn_begin.
-        if self.trace_timing and 'bus_insn_begin(' not in c_code:
+        # The privilege guard also carries its own marker, inside the retry loop.
+        if (self.trace_timing and 'bus_insn_begin(' not in c_code
+                and 'genrecomp_timing_trace_instruction(' not in c_code):
             lines.append(f'    {self._trace_call(addr)}')
         lines.append(f"    {c_code}")
 
@@ -2022,12 +2024,14 @@ class M68KTranslator:
     def _privilege_guard(self, addr, statement):
         """Vector 8 in user mode: the frame holds the faulting instruction's logical PC.
 
-        The privileged statement (and its source read) is skipped; an RTE that lands on
-        the next instruction resumes inline after it, any other target is dispatched."""
+        RTE may retry in this function, skip to the next instruction, or redirect.
+        Only supervisor execution evaluates the privileged statement or its operands."""
         pc = self._logical_pc(f'0x{addr:08X}u')
         next_pc = self._logical_pc(f'0x{self._ret:08X}u')
-        return (f'if (!g_m68k.flag_S) {{ if (m68k_sync_exception(8, {pc}, {next_pc})) {{ return; }} }} '
-                f'else {{ {statement} }}')
+        trace = f'{self._trace_call(addr)} ' if self.trace_timing else ''
+        return (f'for (;;) {{ {trace}if (!g_m68k.flag_S) {{ '
+                f'if (m68k_sync_privilege({pc}, {next_pc})) {{ return; }} '
+                f'if (g_m68k.pc == {pc}) {{ continue; }} }} else {{ {statement} }} break; }}')
 
     def _gen_move_sr(self, ops, addr, raw_bytes=b''):
         if len(ops) != 2:
@@ -2347,7 +2351,7 @@ class CodeGenerator:
 
         if last_base == 'rte':
             # The guarded RTE returns itself in supervisor mode. In user mode the privilege handler may
-            # resume at the next PC, which m68k_sync_exception reports as "continue inline": with no
+            # resume at the next PC, which m68k_sync_privilege reports as "continue inline": with no
             # instruction after the RTE in this function, dispatch there instead of returning to the caller.
             lines.append('    /* User-mode RTE resumed at the next instruction */')
             lines.append(f'    func_table_tail_checked(func_table_logical_pc(0x{func["end"]:06X}), '
