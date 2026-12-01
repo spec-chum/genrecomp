@@ -83,6 +83,23 @@ const uint8_t *bus_get_rom(uint32_t *size_out);
 typedef void (*bus_vblank_callback_t)(void);
 void bus_set_vblank_callback(bus_vblank_callback_t cb);
 
+/* ---- Opt-in line-batched 68K-bus DMA (default off) ----
+ *
+ * Off: every VDP DMA completes inside the write that triggers it (unchanged).
+ *
+ * On: a DMA from the 68000 bus (ROM, work RAM or I/O area to VRAM/CRAM/VSRAM) follows Genesis Plus GX's
+ * frame-loop schedule. The control port write that starts it does not return until the transfer's time has
+ * passed on the bus clock: scanlines, the Z80, audio, HInt/VBlank latches and line rendering advance meanwhile,
+ * and the resulting callback/IRQ is delivered afterwards under the usual rules (several VBlanks during one
+ * very long transfer coalesce into one callback). Works with and without instruction intervals.
+ *
+ * Granularity is GPGX's line batches, not real VDP access slots: each batch's words are written at the start of
+ * the batch and the CPU is released at its end; an active (or last blanking) line is one batch; the rest of
+ * VBlank is a single batch. VRAM fill and VRAM copy still complete instantly. FIFO behaviour is untouched.
+ *
+ * A configuration setting: kept across bus_insn_reset(). Do not change it from inside a bus handler. */
+void bus_set_dma_line_timing(bool enabled);
+
 /* ---- Opt-in instruction intervals (runtime pilot; legacy behaviour when unused) ----
  *
  * Without these calls every data beat advances the clock by 28 master clocks and may run the

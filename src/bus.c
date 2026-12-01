@@ -224,6 +224,97 @@ static void bus_account_hint(int line, int vblank_line)
     bus_trace_hint(was_asserted, "hint_latch");
 }
 
+/* ================================================================
+ * Opt-in line-batched 68K-bus DMA (bus_set_dma_line_timing, see bus.h)
+ *
+ * vdp_dma_update() measures an active-line batch from mcycles_vdp, but a
+ * VBlank batch as (lines_per_frame - height - 1) lines minus an absolute
+ * cycle count: system_frame_gen() starts its frame at VBlank entry. The recomp
+ * frame starts at line 0, and GPGX also treats the last blanking line as an
+ * ordinary single line.
+ *
+ * Only two calls are bracketed to present that view: a control port write and the
+ * accounting loop's own vdp_dma_update(). Invariants of the bracket:
+ *  - m68k.cycles >= mcycles_vdp >= origin, so both shift exactly. The origin is
+ *    non-zero only while the accounting loop's VBlank bit is set.
+ *  - Z80.cycles, dma_endCycles and the FIFO stamps may be older than the origin.
+ *    GPGX compares them unsigned, so they read as 0 inside, never wrapped, and
+ *    get their original value back unless the call wrote them.
+ *  - Neither call runs the Z80 or writes a FIFO stamp.
+ * Data port writes (FIFO stalls, fill start) are deliberately not bracketed.
+ * ================================================================ */
+static bool s_dma_line_timing;
+
+void bus_set_dma_line_timing(bool enabled)
+{
+    s_dma_line_timing = enabled;
+}
+
+#define BUS_DMA_NOT_STARTED 0xFFFFFFFFu /* dma_endCycles of a fill waiting for its data write */
+
+typedef struct
+{
+    uint32_t origin;                 /* subtracted from the timestamps during the call */
+    uint32_t z80, dma_end, fifo[4];  /* original values */
+    uint32_t z80_seen, dma_end_seen; /* values presented to GPGX */
+    uint16_t vblank;                 /* VBlank status bit to restore */
+} bus_dma_frame_t;
+
+static uint32_t bus_dma_stamp(uint32_t stamp, uint32_t origin)
+{
+    return stamp > origin ? stamp - origin : 0;
+}
+
+static bus_dma_frame_t bus_dma_frame_enter(void)
+{
+    bus_dma_frame_t frame = {.vblank = (uint16_t)(status & 0x08)};
+    if (v_counter == lines_per_frame - 1)
+        status &= ~0x08;
+    else if (frame.vblank)
+        frame.origin = mcycles_vdp - (uint32_t)(v_counter - bitmap.viewport.h) * MCYCLES_PER_LINE;
+    m68k.cycles -= frame.origin;
+    mcycles_vdp -= frame.origin;
+    frame.z80 = Z80.cycles;
+    Z80.cycles = frame.z80_seen = bus_dma_stamp(frame.z80, frame.origin);
+    frame.dma_end = dma_endCycles;
+    frame.dma_end_seen =
+        frame.dma_end == BUS_DMA_NOT_STARTED ? frame.dma_end : bus_dma_stamp(frame.dma_end, frame.origin);
+    dma_endCycles = frame.dma_end_seen;
+    for (int i = 0; i < 4; i++)
+    {
+        frame.fifo[i] = fifo_cycles[i];
+        fifo_cycles[i] = bus_dma_stamp(frame.fifo[i], frame.origin);
+    }
+    return frame;
+}
+
+static void bus_dma_frame_leave(const bus_dma_frame_t *frame)
+{
+    m68k.cycles += frame->origin;
+    mcycles_vdp += frame->origin;
+    Z80.cycles = Z80.cycles == frame->z80_seen ? frame->z80 : Z80.cycles + frame->origin;
+    if (dma_endCycles == frame->dma_end_seen)
+        dma_endCycles = frame->dma_end;
+    else if (dma_endCycles != BUS_DMA_NOT_STARTED)
+        dma_endCycles += frame->origin;
+    for (int i = 0; i < 4; i++)
+        fifo_cycles[i] = frame->fifo[i];
+    status = (status & ~0x08) | frame->vblank;
+}
+
+/* The per-line vdp_dma_update() calls of system_frame_gen(): VBlank entry (one batch for
+ * the blanking period), the last blanking line, and every active line. */
+static void bus_dma_line(int vblank_line)
+{
+    if (!s_dma_line_timing || !dma_length || dma_type >= 2)
+        return;
+    if ((status & 0x08) && v_counter != vblank_line && v_counter != lines_per_frame - 1)
+        return; /* covered by the batch that already stalled the CPU */
+    bus_dma_frame_t frame = bus_dma_frame_enter();
+    vdp_dma_update(mcycles_vdp);
+    bus_dma_frame_leave(&frame);
+}
+
 /* Master clocks of every frame rebased so far: tick = s_tick_base + m68k.cycles stays monotonic for the trace. */
 static int64_t s_tick_base;
 
@@ -277,6 +368,7 @@ static void bus_account_lines(void)
             bus_apply_pending_viewport(); /* new frame: pending display change takes effect (see above) */
             vblank_line = bitmap.viewport.h > 0 ? bitmap.viewport.h : 224;
         }
+        bus_dma_line(vblank_line);         /* opt-in; before the line is rendered, as in GPGX */
         genrecomp_line_entered(v_counter); /* the clock has entered this line */
         bus_account_hint(v_counter, vblank_line);
     }
@@ -461,8 +553,8 @@ void bus_timing_trace_open(void)
  * system_frame_gen, so a large DMA would stay pending forever, and while
  * a 68K-bus DMA is pending GPGX latches (and here, loses) further control
  * port writes, wedging the VDP. So after any VDP write we run the DMA to
- * completion, as if it happened between two instructions. Timing-exact
- * DMA (mid-frame raster effects fed by DMA) is out of scope.
+ * completion, as if it happened between two instructions. This is the default;
+ * bus_set_dma_line_timing() replaces it for 68K-bus transfers only.
  * ================================================================ */
 static void bus_finish_dma(void)
 {
@@ -475,6 +567,30 @@ static void bus_finish_dma(void)
         vdp_dma_update(0);
     status = (status & ~0x0A) | saved_vblank;
     m68k.cycles = saved_cycles; /* 68K-bus DMA stalls the CPU; we don't */
+}
+
+/* One write into a VDP region. Opted in, a control port write runs in the DMA clock view and
+ * the CPU stays frozen here while the accounting loop advances the lines a 68K-bus DMA takes.
+ * No guest code runs meanwhile; VBlank/HInt raised on those lines stay queued for delivery.
+ * Anything else, including VRAM fill and copy, is completed instantly. */
+static void bus_vdp_write(uint32_t addr, unsigned value, void (*write)(unsigned, unsigned))
+{
+    bool hint_was = g_timing_trace_on && bus_hint_asserted();
+    bool timed = s_dma_line_timing && (addr & 0xE700FC) == 0xC00004;
+    if (timed)
+    {
+        bus_dma_frame_t frame = bus_dma_frame_enter();
+        write(addr, value);
+        bus_dma_frame_leave(&frame);
+    }
+    else
+    {
+        write(addr, value);
+    }
+    bus_trace_hint(hint_was, "hint_ie1");
+    if (timed && (uint32_t)m68k.cycles >= mcycles_vdp)
+        bus_account_lines();
+    bus_finish_dma();
 }
 
 /* ================================================================
@@ -567,13 +683,10 @@ void bus_write8(uint32_t addr, uint8_t val)
 
     if (map->write8)
     {
-        bool hint_was = g_timing_trace_on && bus_hint_asserted();
-        map->write8(addr, val);
         if (region >= 0xC0 && region <= 0xDF)
-        {
-            bus_finish_dma();
-            bus_trace_hint(hint_was, "hint_ie1");
-        }
+            bus_vdp_write(addr, val, map->write8);
+        else
+            map->write8(addr, val);
         return;
     }
     if (map->base)
@@ -595,13 +708,10 @@ void bus_write16(uint32_t addr, uint16_t val)
 
     if (map->write16)
     {
-        bool hint_was = g_timing_trace_on && bus_hint_asserted();
-        map->write16(addr, val);
         if (region >= 0xC0 && region <= 0xDF)
-        {
-            bus_finish_dma();
-            bus_trace_hint(hint_was, "hint_ie1");
-        }
+            bus_vdp_write(addr, val, map->write16);
+        else
+            map->write16(addr, val);
         return;
     }
     if (map->base)

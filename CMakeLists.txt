@@ -403,6 +403,16 @@ add_test(NAME hint_trace COMMAND genrecomp_test_hint trace)
 set_tests_properties(hint_trace PROPERTIES TIMEOUT 60
     ENVIRONMENT "GENRECOMP_TIMING_TRACE=hint_trace.jsonl;GENRECOMP_TIMING_TRACE_LIMIT=100")
 
+# 68K-bus DMA: instant default and opt-in line batches through the real bus and VDP port handlers.
+add_executable(genrecomp_test_dma_timing tests/test_dma_timing.c tests/bus_with_audio_probe.c)
+target_link_libraries(genrecomp_test_dma_timing PRIVATE genrecomp)
+target_include_directories(genrecomp_test_dma_timing PRIVATE ${GPGX_DIR} ${GPGX_DIR}/m68k ${GPGX_DIR}/z80
+    ${GPGX_DIR}/sound ${GPGX_DIR}/cart_hw ${GPGX_DIR}/cart_hw/svp ${GPGX_DIR}/cd_hw
+    ${GPGX_DIR}/input_hw ${GPGX_DIR}/ntsc ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_compile_definitions(genrecomp_test_dma_timing PRIVATE USE_32BPP_RENDERING LSB_FIRST HAVE_NO_SPRITE_LIMIT)
+add_test(NAME dma_timing COMMAND genrecomp_test_dma_timing)
+set_tests_properties(dma_timing PROPERTIES TIMEOUT 60)
+
 # Opt-in timing trace: JSONL schema, limit/termination records and fatal configuration (standalone, fake clock).
 add_executable(genrecomp_test_timing_trace tests/test_timing_trace.c src/timing_trace.c)
 target_include_directories(genrecomp_test_timing_trace PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
