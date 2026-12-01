@@ -16,17 +16,19 @@ TRACE_LIMIT = 12000
 CPU_LOOP_TICKS = 152 * 7
 
 
-def launch(executable, rom, directory, side, *, vdp_timing=False):
+def launch(executable, rom, directory, side, *, vdp_timing=False, dma_slots=False):
     directory.mkdir()
     trace = directory / 'trace.jsonl'
     env = dict(os.environ, GENRECOMP_TIMING_TRACE=str(trace), GENRECOMP_TIMING_TRACE_LIMIT=str(TRACE_LIMIT),
-               GENRECOMP_VDP_TIMING='1' if vdp_timing else '0')
+               GENRECOMP_VDP_TIMING='1' if vdp_timing else '0', GENRECOMP_DMA_SLOTS='1' if dma_slots else '0')
     with (directory / 'run.log').open('wb') as log:
         result = subprocess.run([str(executable.resolve()), '--headless', '--frames', '1',
                                  '--ram-dump', f'{directory}:1', str(rom)], env=env, timeout=45,
                                 stdout=log, stderr=subprocess.STDOUT)
     if result.returncode:
         raise ValueError(f'{executable}: exit {result.returncode}; see {directory / "run.log"}')
+    if dma_slots and b'GENRECOMP_DMA_SLOTS requires' in (directory / 'run.log').read_bytes():
+        raise ValueError('DMA slot probe requires a runtime built with -DGENRECOMP_BUILD_DMA_SLOTS=ON')
     records = read_trace(trace)
     _, begin = next(records, (0, {}))
     if (begin.get('event'), begin.get('schema'), begin.get('side')) != ('trace_begin', 1, side):
@@ -142,10 +144,13 @@ def main():
     parser.add_argument('--legacy', type=Path, required=True, help='emitted probe, trace on, instruction timing off')
     parser.add_argument('--timed', type=Path, required=True, help='emitted probe with trace and timing on')
     parser.add_argument('--verify-repeat', action='store_true', help='also check byte-for-byte trace determinism')
+    parser.add_argument('--verify-slots', action='store_true', help='capture the experimental slot mode for --local-dma')
     args = parser.parse_args()
     try:
         fixture = args.fixture.resolve()
         labels = json.loads((fixture / 'labels.json').read_text(encoding='utf-8'))
+        if args.verify_slots and 'fill_trigger' not in labels:
+            raise ValueError('--verify-slots requires a fixture built with --local-dma')
         rom = fixture / 'timing-hv.bin'
         output = Path(tempfile.mkdtemp(prefix='run-', dir=fixture))
         print(f'artifacts: {output}', flush=True)
@@ -207,6 +212,17 @@ def main():
                     raise ValueError(f'expected multi-line fill and copy: off {legacy}, on {timed}')
                 print(f'PASS: fill/copy busy and final VRAM; trigger-to-done {legacy} -> {timed} mclk '
                       f'(reference {reference})')
+                if args.verify_slots:
+                    slots = launch(args.timed, rom, output / 'timed-slots', 'runtime', dma_slots=True)
+                    samples(slots.parent)
+                    slotted = local_dma_result(slots, labels, busy=True)
+                    if any(on - off < 3420 for on, off in zip(slotted, legacy)):
+                        raise ValueError(f'expected multi-line slot results: off {legacy}, slots {slotted}')
+                    if args.verify_repeat:
+                        repeat = launch(args.timed, rom, output / 'timed-slots-repeat', 'runtime', dma_slots=True)
+                        if repeat.read_bytes() != slots.read_bytes():
+                            raise ValueError('timed-slots: repeated trace was not identical')
+                    print(f'PASS: experimental fill/copy slot mode; trigger-to-done {slotted} mclk')
             else:
                 reference, _ = vdp_burst(traces['reference'], labels)
                 legacy, _ = vdp_burst(traces['timed'], labels)

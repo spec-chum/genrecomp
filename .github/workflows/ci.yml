@@ -68,7 +68,7 @@ jobs:
       - name: SDL2
         run: sudo apt-get update && sudo apt-get install -y libsdl2-dev
       - name: Configure
-        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DGENRECOMP_BUILD_DMA_SLOTS=ON
       - name: Build
         run: cmake --build build -j
       - name: Test

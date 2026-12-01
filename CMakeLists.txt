@@ -6,12 +6,17 @@ set(CMAKE_C_STANDARD_REQUIRED ON)
 
 # Options
 option(GENRECOMP_BUILD_EXAMPLES "Build example programs" ON)
+option(GENRECOMP_BUILD_DMA_SLOTS "Build the experimental GPGX DMA slot adapter" OFF)
 
 # SDL2
 find_package(SDL2 REQUIRED)
 
 # --- Genesis Plus GX hardware backend (static lib) ---
 set(GPGX_DIR ${CMAKE_CURRENT_SOURCE_DIR}/ext/Genesis-Plus-GX/core)
+set(GPGX_VDP_SOURCE "${GPGX_DIR}/vdp_ctrl.c")
+if(GENRECOMP_BUILD_DMA_SLOTS)
+    include(cmake/GpgxVdpSlots.cmake)
+endif()
 
 add_library(genplusgx_hw STATIC
     # Core
@@ -23,7 +28,7 @@ add_library(genplusgx_hw STATIC
     ${GPGX_DIR}/membnk.c
     ${GPGX_DIR}/memz80.c
     ${GPGX_DIR}/state.c
-    ${GPGX_DIR}/vdp_ctrl.c
+    ${GPGX_VDP_SOURCE}
     ${GPGX_DIR}/vdp_render.c
 
     # M68K CPU (Musashi — needed for memory map infrastructure)
@@ -101,6 +106,9 @@ target_include_directories(genplusgx_hw
     PUBLIC  ${CMAKE_CURRENT_SOURCE_DIR}/include
 )
 
+if(GENRECOMP_BUILD_DMA_SLOTS)
+    target_compile_definitions(genplusgx_hw INTERFACE GENRECOMP_GPGX_DMA_SLOTS)
+endif()
 target_compile_definitions(genplusgx_hw PRIVATE
     USE_32BPP_RENDERING
     LSB_FIRST
@@ -142,6 +150,9 @@ add_library(genrecomp STATIC
     src/input.c
     src/timing_trace.c
 )
+if(GENRECOMP_BUILD_DMA_SLOTS)
+    target_sources(genrecomp PRIVATE src/vdp_dma_slots.c)
+endif()
 target_include_directories(genrecomp
     PUBLIC  ${CMAKE_CURRENT_SOURCE_DIR}/include
     PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src

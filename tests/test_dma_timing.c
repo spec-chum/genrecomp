@@ -83,6 +83,9 @@ void recomp_input_update(void)
 extern unsigned g_bus_test_audio_flushes;
 
 static const char *scenario = "";
+#ifdef GENRECOMP_GPGX_DMA_SLOTS
+static bool s_test_slots;
+#endif
 static uint16_t vectors[128];
 static unsigned words_on_line[313];
 static unsigned words_read, vblanks, hints, delivered_during_dma, vblank_line_seen, wrapped_stamps;
@@ -163,6 +166,10 @@ static void setup(const char *name, bool timed, unsigned line, unsigned offset)
     words_read = vblanks = hints = delivered_during_dma = vblank_line_seen = wrapped_stamps = 0;
     g_bus_test_audio_flushes = 0;
     bus_set_dma_line_timing(timed);
+#ifdef GENRECOMP_GPGX_DMA_SLOTS
+    if (s_test_slots)
+        CHECK(bus_set_dma_slot_timing(true));
+#endif
 }
 
 /* Everything up to the second command word, which starts a 68K-bus transfer. */
@@ -709,6 +716,70 @@ static void test_blanking_fill_and_copy(void)
     CHECK(dma_length == 85);
 }
 
+#ifdef GENRECOMP_GPGX_DMA_SLOTS
+static void reach(unsigned line, unsigned phase)
+{
+    CHECK((unsigned)m68k.cycles <= at(line, phase));
+    m68k.cycles = at(line, phase);
+    bus_sync_reset_clock();
+}
+
+static void test_slot_visibility(void)
+{
+    s_test_slots = true;
+    fill_start("H40 fill access slots", true, 10, 128, 3);
+    CHECK(filled() == 2 && dma_length == 3 && (status & 2)); /* seed word only */
+    reach(10, 947);
+    CHECK(filled() == 2 && dma_length == 3);
+    reach(10, 948); /* two startup accesses, then the first fill byte */
+    CHECK(dma_length == 2);
+    reach(10, 1075);
+    CHECK(filled() == 2 && dma_length == 2);
+    reach(10, 1076);
+    CHECK(filled() == 3 && dma_length == 1);
+    reach(10, 1332);
+    CHECK(filled() == 4 && dma_length == 0 && dma_endCycles == at(10, 1332));
+    CHECK(!busy());
+
+    copy_start("H40 copy read then write", true, 10, 128, 2);
+    reach(10, 352); /* latch source byte, but destination stays unchanged */
+    CHECK(copied() == 0);
+    vram[COPY_SOURCE] = 0xAA; /* another actor changes source after the read slot */
+    reach(10, 819);
+    CHECK(copied() == 0 && dma_length == 2);
+    reach(10, 820);
+    CHECK(vram[COPY_DEST] == 1 && dma_length == 1);
+    reach(10, 1076);
+    CHECK(vram[COPY_DEST + 1] == 2 && dma_length == 0 && !busy());
+
+    copy_start("H40 copy in blanking", true, 230, 128, 1);
+    reach(230, 135); /* first of two evenly spaced accesses */
+    CHECK(copied() == 0);
+    reach(230, 150);
+    CHECK(copied() == 0 && dma_length == 1);
+    reach(230, 151);
+    CHECK(vram[COPY_DEST] == 1 && dma_length == 0 && dma_endCycles == at(230, 151));
+
+    fill_start("H40 late fill crosses wrap", true, 261, 3379, 3);
+    CHECK(filled() == 2 && dma_length == 3);
+    reach(262, 819); /* both startup accesses elapsed; neither was a fill byte */
+    CHECK(v_counter == 0 && filled() == 2 && dma_length == 3);
+    reach(0, 820);
+    CHECK(dma_length == 2);
+
+    copy_start("H40 copy latch survives wrap", true, 261, 3379, 1);
+    reach(261, 3380);
+    CHECK(copied() == 0 && dma_length == 1);
+    reach(262, 351);
+    CHECK(v_counter == 0 && copied() == 0);
+    reach(0, 352);
+    CHECK(vram[COPY_DEST] == 1 && dma_length == 0 && dma_endCycles == 352);
+    CHECK(!busy());
+    CHECK(bus_set_dma_slot_timing(false));
+    s_test_slots = false;
+}
+#endif
+
 int main(void)
 {
     genrecomp_init("DMA timing test", 1);
@@ -732,6 +803,9 @@ int main(void)
     test_active_copy();
     test_late_fill_start();
     test_blanking_fill_and_copy();
+#ifdef GENRECOMP_GPGX_DMA_SLOTS
+    test_slot_visibility();
+#endif
     puts("DMA default, line batches, VBlank origin, deferred delivery, long writes, fill and copy passed");
     return 0;
 }

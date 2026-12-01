@@ -99,6 +99,15 @@ bool genrecomp_load_rom(const char *path)
         bus_set_fifo_timing(true);
     }
 
+    const char *dma_slots = getenv("GENRECOMP_DMA_SLOTS");
+    if (dma_slots && !strcmp(dma_slots, "1"))
+    {
+        if (bus_set_dma_slot_timing(true))
+            bus_set_fifo_timing(true);
+        else
+            fprintf(stderr, "genrecomp: GENRECOMP_DMA_SLOTS requires -DGENRECOMP_BUILD_DMA_SLOTS=ON\n");
+    }
+
     /* Re-point bitmap after reset */
     bitmap.data = (uint8 *)s_bitmap_data;
 

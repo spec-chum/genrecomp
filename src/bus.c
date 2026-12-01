@@ -18,6 +18,10 @@
 
 /* GenPlusGX headers */
 #include "shared.h"
+#ifdef GENRECOMP_GPGX_DMA_SLOTS
+#include "gpgx_vdp_slots.h"
+#include "vdp_dma_slots.h"
+#endif
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -251,6 +255,23 @@ static void bus_account_hint(int line, int vblank_line)
  * ================================================================ */
 static bool s_dma_line_timing;
 static bool s_fifo_timing;
+#ifdef GENRECOMP_GPGX_DMA_SLOTS
+static bool s_dma_slot_timing;
+#endif
+
+bool bus_set_dma_slot_timing(bool enabled)
+{
+#ifdef GENRECOMP_GPGX_DMA_SLOTS
+    s_dma_slot_timing = enabled;
+    if (enabled)
+        s_dma_line_timing = true;
+    else
+        vdp_dma_slots_reset();
+    return true;
+#else
+    return !enabled;
+#endif
+}
 
 void bus_set_fifo_timing(bool enabled)
 {
@@ -260,6 +281,8 @@ void bus_set_fifo_timing(bool enabled)
 void bus_set_dma_line_timing(bool enabled)
 {
     s_dma_line_timing = enabled;
+    if (!enabled)
+        bus_set_dma_slot_timing(false);
 }
 
 #define BUS_DMA_NOT_STARTED 0xFFFFFFFFu /* dma_endCycles of a fill waiting for its data write */
@@ -373,6 +396,10 @@ static void bus_dma_line(int vblank_line)
 {
     if (!s_dma_line_timing || !dma_length)
         return;
+#ifdef GENRECOMP_GPGX_DMA_SLOTS
+    if (s_dma_slot_timing && vdp_dma_slots_pending())
+        return;
+#endif
     if ((status & 0x08) && v_counter != vblank_line && v_counter != lines_per_frame - 1)
         return; /* covered by an earlier batch of this blanking period */
     bus_dma_frame_t frame = bus_dma_frame_enter();
@@ -388,6 +415,13 @@ static void bus_account_lines(void)
     s_in_tick = true;
     while ((m68k.cycles - mcycles_vdp) >= MCYCLES_PER_LINE)
     {
+#ifdef GENRECOMP_GPGX_DMA_SLOTS
+        if (s_dma_slot_timing)
+        {
+            vdp_dma_slots_service(MCYCLES_PER_LINE);
+            vdp_dma_slots_next_line();
+        }
+#endif
         mcycles_vdp += MCYCLES_PER_LINE;
         v_counter++;
 
@@ -438,6 +472,10 @@ static void bus_account_lines(void)
         genrecomp_line_entered(v_counter); /* the clock has entered this line */
         bus_account_hint(v_counter, vblank_line);
     }
+#ifdef GENRECOMP_GPGX_DMA_SLOTS
+    if (s_dma_slot_timing)
+        vdp_dma_slots_service((unsigned)m68k.cycles - mcycles_vdp);
+#endif
     s_in_tick = false;
 }
 
@@ -585,6 +623,9 @@ void bus_insn_reset(void)
     g_m68k.insn_live = g_m68k.irq_deferred = false;
     s_insn_draining = s_vblank_deferred = s_hint_pending = false;
     s_boundary_pc = 0;
+#ifdef GENRECOMP_GPGX_DMA_SLOTS
+    vdp_dma_slots_reset();
+#endif
 }
 
 /* ================================================================
@@ -652,7 +693,17 @@ static void bus_vdp_write(uint32_t addr, unsigned value, void (*write)(unsigned,
     if (timed || fill)
     {
         bus_dma_frame_t frame = bus_dma_frame_enter();
-        if (fill)
+#ifdef GENRECOMP_GPGX_DMA_SLOTS
+        bool slot_hook = s_dma_slot_timing && (!fill || genrecomp_gpgx_dma_vram_supported(true));
+        if (slot_hook)
+        {
+            vdp_dma_slots_port_begin();
+            write(addr, value);
+            vdp_dma_slots_port_end();
+        }
+        else
+#endif
+            if (fill)
             bus_dma_fill_start(addr, value, write);
         else
             write(addr, value);

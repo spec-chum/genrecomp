@@ -64,6 +64,16 @@ All runtime columns use timed 68000 instructions. The reference trace does not s
 
 Use `--local-dma` instead of `--vdp-burst` for an active-display VRAM fill and copy probe. It checks that first status reads report busy with VDP timing on and clear with it off, that the CPU can poll while the transfers run, and that the final fill and copy byte patterns match the reference. In NTSC/H32 the option changed trigger-to-done times from 588/588 to **10,822/41,524** mclk (reference 10,976/41,412); in PAL/H40 the timed results were **9,870/37,002** mclk (reference 9,786/37,058). These totals include software polling.
 
+## Experimental DMA slot visibility
+
+Build with `-DGENRECOMP_BUILD_DMA_SLOTS=ON`, then set `GENRECOMP_DMA_SLOTS=1` when launching the recomp. This includes the line timing and FIFO options above, but replaces eager batches for 68000-started **VRAM fill and VRAM copy**. The adapter hooks a build-directory copy of the pinned GPGX source; the submodule is unchanged and the reference never installs the hook.
+
+- In active display, fill bytes become visible on individual GPGX H32/H40 table slots after two startup accesses. The initial CPU data-port seed word still uses the existing write path.
+- A copy latches the source byte on one access and writes the destination on the next. The latch survives scanline and frame boundaries. The CPU can continue running and the busy flag lasts through the final destination write.
+- Blanking slots are evenly distributed from the GPGX line budget, not a measured blanking slot table. Ordinary FIFO entry visibility, competing CPU/Z80 accesses, DMA starts by the Z80, CRAM/VSRAM fill, and mid-line rendering are not covered by the slot model. 68000-source DMA still uses line batches.
+
+The native `dma_timing` test checks bytes immediately before and at slot boundaries, including a copy whose source changes after the read slot. Use `--verify-slots --verify-repeat` with the `--local-dma` ROM to also compare busy polling and final bytes. The observed slot-mode fill/copy times were 11,060/41,048 mclk (NTSC/H32) and 9,870/36,764 mclk (PAL/H40). GPGX uses batches and is not the oracle for individual slot timestamps.
+
 ## Next hardware milestones
 
 1. Expand timing to more opcodes, starting with data-dependent shifts and multiply/divide. Then validate placement of fetch, operand, dummy and stack beats, with bus-refresh waits kept distinct from nominal CPU cycles.

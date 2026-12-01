@@ -94,14 +94,13 @@ Unbracketed code keeps the legacy bus-driven clock and delivery behavior. Use
 `--require-timing` to enable both timing flags and fail generation on missing nominal rules.
 See [Timing validation](timing.md) for raw traces, the H/V fixture and timing limitations.
 
-## DMA completes instantly (`bus_finish_dma`)
+## DMA timing (`bus_finish_dma`)
 
-`vdp_dma_update()` moves one line's worth of a DMA; `system_frame_gen()` does
-the rest. Without it a large DMA stays pending forever, and while a 68K-bus DMA
-is pending GPGX latches further control-port writes and drops them, so the VDP
-wedges. After every VDP write genrecomp runs the DMA to completion and restores
-`m68k.cycles` (a 68K-bus DMA would stall the CPU; recompiled code doesn't).
-Mid-frame raster effects fed by DMA timing are out of scope.
+The default drains DMA after a VDP write without advancing through the full
+transfer. `GENRECOMP_VDP_TIMING=1` schedules GPGX batches instead: 68K-source DMA
+stalls the CPU, while fill and copy run alongside it. The experimental slot
+mode goes further for VRAM fill/copy only. See [VDP timing](timing.md#opt-in-vdp-timing)
+for configuration, supported cases, and remaining raster limitations.
 
 ## Display width (`genrecomp_end_frame`)
 
