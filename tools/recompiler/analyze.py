@@ -5,7 +5,8 @@ functions for generate.py.
 
 Recursive descent from the vector table (reset, interrupts, TRAPs) and the
 title's seeds, then heuristic scans (address tables, address loads, function
-prologues) over whatever descent did not decode. See docs/recompiler.md.
+prologues) over whatever descent did not decode. Opt-in "dispatch_tables" also
+resolves indexed JSR/JMP through ROM tables before the scans. See docs/recompiler.md.
 
 Standalone, it prints statistics or a disassembly for debugging. Anything it
 writes is derived from the ROM: keep it out of every repo.
@@ -63,6 +64,14 @@ class ExclusionConflict(ValueError):
 
 class UnresolvedRootError(ValueError):
     """An authoritative entry point (reset, retained vector or seed) has no decodable instruction."""
+
+
+class DispatchConfigError(ValueError):
+    """Invalid "dispatch_tables"/"dispatch_counts" declaration, or a declared count the ROM contradicts."""
+
+
+class DispatchConflict(ValueError):
+    """Storage of an accepted dispatch table was also decoded as code."""
 
 
 def decode_control_operand(code, addr):
@@ -315,6 +324,113 @@ def decode_instruction(cs, code, addr):
     return insn.mnemonic.lower(), op_str, insn.size, bytes(code[:insn.size])
 
 
+# Abstract values for the dispatch dataflow (M68KAnalyzer._dispatch_*):
+#   ('unk',) / ('amb',)             unknown / different on merging paths
+#   ('const', c)
+#   ('idx', lo, hi, stride, wide)   non-negative index, hi None = unbounded, wide = upper word known
+#   ('addr', base, disp, idx)       base ('c', addr) or ('t', load); idx None for a fixed address
+#   ('load', kind, addr)            kind 'abs32' (longword), 'rel16' (word + its own address), 'word'
+_UNK = ('unk',)
+_AMB = ('amb',)
+_DREGS = {f'd{i}' for i in range(8)}
+_AREGS = {f'a{i}' for i in range(8)}
+_REGS = _DREGS | _AREGS
+
+
+def _imm(text):
+    text = text.strip()
+    sign = -1 if text.startswith('-') else 1
+    text = text.lstrip('-')
+    return sign * (int(text[1:], 16) if text.startswith('$') else int(text or '0'))
+
+
+def _split_operands(ops):
+    out, depth, cur = [], 0, ''
+    for ch in ops:
+        depth += (ch == '(') - (ch == ')')
+        if ch == ',' and depth == 0:
+            out.append(cur.strip())
+            cur = ''
+        else:
+            cur += ch
+    return out + [cur.strip()] if cur.strip() else out
+
+
+def _registers_in(operand):
+    """Registers named by a register or register-list operand (not memory operands)."""
+    if '(' in operand or not operand:
+        return set()
+    regs = set()
+    for part in operand.lower().split('/'):
+        m = re.fullmatch(r'([ad])([0-7])(?:-([ad])([0-7]))?', part.strip())
+        if not m:
+            return set()
+        if m.group(3):
+            lo, hi = int(m.group(2)) + 8 * (m.group(1) == 'a'), int(m.group(4)) + 8 * (m.group(3) == 'a')
+            regs |= {('d', 'a')[n // 8] + str(n % 8) for n in range(lo, hi + 1)}
+        else:
+            regs.add(m.group(1) + m.group(2))
+    return regs
+
+
+def _addr_plus(base, disp, index):
+    if base[0] == 'const':
+        return ('addr', ('c', (base[1] + disp) & 0xFFFFFF), 0, index)
+    if base[0] == 'addr' and (base[3] is None or index is None):
+        return ('addr', base[1], base[2] + disp, base[3] if index is None else index)
+    if base[0] == 'load':
+        return ('addr', ('t', base), disp, index)
+    return None
+
+
+def _join(a, b):
+    out = {}
+    for reg in set(a) | set(b):
+        x, y = a.get(reg, _UNK), b.get(reg, _UNK)
+        if x == y:
+            out[reg] = x
+        elif x[0] == 'idx' and y[0] == 'idx':
+            hi = None if x[2] is None or y[2] is None else max(x[2], y[2])
+            out[reg] = ('idx', min(x[1], y[1]), hi, min(x[3], y[3]), x[4] and y[4])
+        else:
+            out[reg] = _UNK if _UNK in (x, y) else _AMB
+    return out
+
+
+def _narrow_move(value, old, size):
+    """MOVE.W/.B into a data register: only the low word/byte changes; the rest keeps its old value."""
+    value = _as_index(value)
+    if size == 'b':
+        if old != ('const', 0):
+            return _UNK
+        if value[0] == 'const':
+            return ('const', value[1] & 0xFF)
+        if value[0] == 'idx' and value[2] is not None and value[2] <= 0xFF:
+            return ('idx', value[1], value[2], value[3], True)
+        return _UNK
+    if value[0] == 'const':
+        v = value[1] & 0xFFFF
+        if old[0] == 'const':
+            return ('const', (old[1] & 0xFFFF0000) | v)
+        return ('idx', v, v, 1, old[0] == 'idx' and old[4])
+    if value[0] == 'idx' and value[2] is not None and value[2] <= 0xFFFF:
+        upper_zero = (old[0] == 'const' and not old[1] & 0xFFFF0000) or (old[0] == 'idx' and old[4])
+        return ('idx', value[1], value[2], value[3], upper_zero)
+    return _UNK
+
+
+def _as_index(value):
+    """A word loaded from memory used as a number: any value 0-$FFFF."""
+    return ('idx', 0, 0xFFFF, 1, False) if value[0] == 'load' and value[1] == 'word' else value
+
+
+def _describe(value):
+    if value[0] == 'load':
+        return f'a {value[1]} load'
+    return {'unk': 'unknown', 'amb': 'ambiguous (different values on merging paths)', 'const': 'a constant',
+            'idx': 'an index', 'addr': 'an address without a table load'}[value[0]]
+
+
 class M68KAnalyzer:
     CALL_MNEMONICS = {'bsr', 'jsr'}
     UNCONDITIONAL_ENDS = {'bra', 'jmp', 'rts', 'rte', 'rtr'}
@@ -339,6 +455,13 @@ class M68KAnalyzer:
         self._strict_exclusion = False  # True while descending from certain code (vectors and seeds)
         self.excluded_stops = 0         # guessed blocks stopped at a span
         self.omitted_vectors = set()    # vector names not used as discovery seeds (see load_config)
+        # Opt-in indexed dispatch discovery ("dispatch_tables"); see _discover_dispatch().
+        self.dispatch_tables = False
+        self.dispatch_counts = {}       # JSR/JMP addr -> declared entries per final-level table
+        self.dispatch_sites = {}        # JSR/JMP addr -> report dict (status, reason, tables, targets)
+        self._dispatch_storage = {}     # word addr -> (kind, entry addr) of accepted table storage
+        self._dispatch_code = set()     # instructions decoded only because of dispatch targets
+        self._entry_marks = set()       # addresses with control entries descent cannot see
 
     # Per-title settings; see load_config(). Seeds are entry points descent
     # can't reach (targets of computed jumps, pointers stored in data).
@@ -361,6 +484,40 @@ class M68KAnalyzer:
         self.omitted_vectors = self.parse_omit_vectors(cfg)
         if 'code_ranges' in cfg:
             self.CODE_RANGES = [(int(lo, 16), int(hi, 16)) for lo, hi in cfg['code_ranges']]
+        self.dispatch_tables, self.dispatch_counts = self.parse_dispatch_config(cfg)
+
+    def parse_dispatch_config(self, cfg):
+        """Validate "dispatch_tables" (bool, default false) and "dispatch_counts" ({"HEX": count}).
+
+        A count bounds every final-level table of the indexed JSR/JMP at that address. It needs
+        "dispatch_tables": true. Keys must name distinct even ROM addresses and counts must be integers
+        from 1 to DISPATCH_MAX_ENTRIES. Whether the site exists and agrees is checked during analysis.
+        """
+        err = DispatchConfigError
+        enabled = cfg.get('dispatch_tables', False)
+        if not isinstance(enabled, bool):
+            raise err(f'dispatch_tables: expected true or false, got {enabled!r}')
+        declared = cfg.get('dispatch_counts')
+        if declared is None:
+            return enabled, {}
+        if not enabled:
+            raise err('dispatch_counts needs "dispatch_tables": true')
+        if not isinstance(declared, dict):
+            raise err('dispatch_counts: expected an object of {"HEX site": count}')
+        counts = {}
+        for key, count in declared.items():
+            try:
+                site = int(key, 16)
+            except (TypeError, ValueError):
+                raise err(f'dispatch_counts: site is not hexadecimal: {key!r}') from None
+            if site & 1 or not 0x200 <= site < self.rom.size:
+                raise err(f'dispatch_counts: site ${site:06X} is odd or outside ROM code ($000200-${self.rom.size:06X})')
+            if site in counts:
+                raise err(f'dispatch_counts: site ${site:06X} listed twice')
+            if isinstance(count, bool) or not isinstance(count, int) or not 1 <= count <= self.DISPATCH_MAX_ENTRIES:
+                raise err(f'dispatch_counts: ${site:06X} count must be an integer 1-{self.DISPATCH_MAX_ENTRIES}: {count!r}')
+            counts[site] = count
+        return enabled, counts
 
     def parse_omit_vectors(self, cfg):
         """Validate "omit_vectors" and return the set of vector names to leave out as discovery seeds.
@@ -458,6 +615,9 @@ class M68KAnalyzer:
             all_func_entries.update(guesses)
             self._descend(guesses, all_func_entries)
         sources.append(pushed)
+        if self.dispatch_tables:
+            # Own rank between pushed continuations and the broad scans.
+            sources.append(self._discover_dispatch(all_func_entries, pushed))
         for scan in (self._scan_jump_tables, self._scan_address_loads, self._scan_prologues):
             guesses = {t for t in scan() if self._plausible(t)}
             print(f"  {scan.__name__}: {len(guesses)} plausible targets")
@@ -466,6 +626,8 @@ class M68KAnalyzer:
             sources.append(guesses)
 
         dropped = self._resolve_overlaps(sources)
+        if self.dispatch_tables:
+            self._check_dispatch_storage()
         all_func_entries -= dropped
         self._build_functions(all_func_entries)
         print(f"Disassembled {len(self.instructions)} instructions")
@@ -569,7 +731,7 @@ class M68KAnalyzer:
             return False
         if t in self.instructions:
             return True
-        if t in self._jump_table_words:
+        if t in self._jump_table_words or t in self._dispatch_storage:
             return False
         if not hasattr(self, '_cov_cache') or self._cov_n != len(self.instructions):
             self._cov_cache, self._cov_n = self._covered(), len(self.instructions)
@@ -639,9 +801,628 @@ class M68KAnalyzer:
                 pending.append(addr + size)
         return found_rts
 
+    # ---- Opt-in indexed dispatch discovery ("dispatch_tables") -----------------------------------
+    #
+    # For an indirect JSR/JMP in decoded code, interpret the decoded code just before it to find a
+    # one- to three-level table load, then bound each table from the ROM. Accepted targets are guesses
+    # with their own overlap rank. See docs/recompiler.md, "Indexed dispatch tables".
+    DISPATCH_WINDOW = 0x80        # bytes of decoded code before a site that are interpreted
+    DISPATCH_MAX_ENTRIES = 256    # entries read per table
+    DISPATCH_TRIAL_INSNS = 48     # straight-line decode budget for a candidate target
+    # An inferred table needs a structural stop. Invalid targets, non-slot instructions, the scan cap
+    # and end of ROM are soft stops unless the address is decoded code or pointed to by the same dispatch.
+    _DISPATCH_SOFT = ('invalid target', 'not a slot', 'cap', 'end of ROM')
+    _DISPATCH_FLAG_KEEPERS = ('lea', 'movea', 'adda', 'suba', 'pea', 'nop', 'jmp')
+    _DISPATCH_NO_WRITE = ('cmp', 'cmpi', 'cmpa', 'cmpm', 'tst', 'btst', 'chk', 'pea', 'nop', 'jmp')
+
+    def _discover_dispatch(self, all_func_entries, pushed):
+        """Resolve indexed JSR/JMP sites to a fixed point and return their targets (one overlap rank).
+
+        Each round re-examines every site not yet accepted, then descends into the new targets.
+        Pushed-RTS continuations found in the newly decoded code join the same rank. Code decoded
+        here is never evidence for the broad scans that follow.
+        """
+        before = set(self.instructions)
+        self._entry_marks = all_func_entries
+        found = set()
+        while True:
+            guesses = self._dispatch_round()
+            guesses |= self._pushed_rts_targets() - pushed
+            guesses -= found
+            if not guesses:
+                break
+            found |= guesses
+            all_func_entries.update(guesses)
+            self._descend(guesses, all_func_entries)
+        self._dispatch_code = set(self.instructions) - before
+        missing = sorted(site for site in self.dispatch_counts
+                         if self.dispatch_sites.get(site, {}).get('status') != 'resolved')
+        if missing:
+            details = []
+            for site in missing:
+                rep = self.dispatch_sites.get(site)
+                details.append(f'${site:06X}: ' + (f"{rep['status']}, {rep['reason']}" if rep
+                                                   else 'not a decoded indirect JSR/JMP'))
+            raise DispatchConfigError('dispatch_counts: ' + '; '.join(details))
+        self._report_dispatch()
+        return found
+
+    def _dispatch_round(self):
+        cov = self._covered()
+        found = set()
+        for addr in sorted(self.instructions):
+            mnemonic, ops, _, raw = self.instructions[addr]
+            if mnemonic.split('.')[0] not in ('jsr', 'jmp') or decode_control_target(raw, addr) is not None:
+                continue
+            if addr in self.pc_switches or self.dispatch_sites.get(addr, {}).get('status') == 'resolved':
+                continue
+            rep = self._dispatch_site(addr, mnemonic, ops.strip().lower(), cov)
+            self.dispatch_sites[addr] = rep
+            if rep['status'] != 'resolved':
+                continue
+            self._dispatch_storage.update(rep.pop('storage'))
+            for t in rep['targets']:
+                self.labels.setdefault(t, f'dt_{t:06X}')
+            found.update(rep['targets'])
+        return found
+
+    def _dispatch_site(self, addr, mnemonic, ops, cov):
+        rep = {'insn': f'{mnemonic} {ops}', 'status': 'unresolved', 'reason': '', 'tables': [], 'targets': []}
+        count = self.dispatch_counts.get(addr)
+        areg = re.fullmatch(r'\((a[0-7])\)', ops)
+        pcrel = re.fullmatch(r'(-?\$[0-9a-f]+)\(pc, (d[0-7])\.w\)', ops)
+        if not areg and not pcrel:
+            rep.update(status='unsupported', reason='operand form not modelled (only (An) and T(pc,Dn.w))')
+            return rep
+        st = self._dispatch_state_at(addr)
+        if areg:
+            value = st.get(areg.group(1), _UNK)
+            if value[0] == 'load':
+                res = self._dispatch_resolve(value, cov, count)
+            elif value[0] == 'addr' and value[1][0] == 'c' and value[3] is not None:
+                res = self._dispatch_slots(value, cov, count)
+            else:
+                res = f'{areg.group(1)} is {_describe(value)}, not a table load'
+        else:
+            table, reg = _imm(pcrel.group(1)) & 0xFFFFFF, pcrel.group(2)
+            value = st.get(reg, _UNK)
+            if (value[0] == 'load' and value[1] == 'word' and value[2][1] == ('c', table)
+                    and value[2][2] == 0 and value[2][3] is not None):
+                res = self._dispatch_resolve(('load', 'base16', value[2]), cov, count)
+            else:
+                res = f'{reg} is {_describe(value)}, not a word from the table at ${table:06X}'
+        if isinstance(res, str):
+            rep['reason'] = res
+            return rep
+        rep['tables'] = res['tables']
+        clash = [t for t in res['tables'] if t['stop'] == 'other table' and t['count'] == 0]
+        if clash:
+            rep.update(status='ambiguous', reason=f"table at ${clash[0]['start']:06X} starts inside other "
+                                                  f"accepted table storage of a different shape")
+            return rep
+        final_level = max(t['level'] for t in res['tables'])
+        for t in res['tables']:
+            if count is not None and t['level'] == final_level and t['count'] < count and not (
+                    t['count'] == 0 and t['stop'] == 'code'):
+                raise DispatchConfigError(
+                    f"dispatch_counts: ${addr:06X} declares {count} entries but the {t['kind']} table at "
+                    f"${t['start']:06X} ends after {t['count']} at ${t['end']:06X} ({t['stop']})")
+            if (t['stop'] in self._DISPATCH_SOFT and t['end'] not in res['pointed']
+                    and t['end'] not in self.instructions and rep['status'] != 'deferred'):
+                rep.update(status='deferred', reason=(
+                    f"{t['kind']} table ${t['start']:06X} stops after {t['count']} entries at ${t['end']:06X} "
+                    f"({t['stop']}) with no structural end; bound it with \"dispatch_counts\""))
+        if rep['status'] == 'deferred':
+            return rep
+        if not res['values']:
+            rep['reason'] = 'tables have no valid entries'
+            return rep
+        rep.update(status='resolved', reason='declared count' if count is not None else '',
+                   targets=sorted(res['values']), storage=res['storage'])
+        return rep
+
+    def _dispatch_slots(self, value, cov, count):
+        """`lea T(pc,Dn.w),An; jmp (An)` into an array of equal-sized BRA/JMP slots."""
+        _, (_, base), disp, index = value
+        lo, hi, stride = index[1], index[2], index[3]
+        if stride < 4:
+            return f'jump into ${(base + disp) & 0xFFFFFF:06X} with index stride {stride}, not a slot array'
+        start = (base + disp + lo) & 0xFFFFFF
+        limit = None if hi is None else (hi - lo) // stride + 1
+        stop = 'cap' if limit is None else 'index bound'
+        if count is not None and (limit is None or count <= limit):
+            limit, stop = count, 'declared count'
+        slots, a = [], start
+        while len(slots) < (self.DISPATCH_MAX_ENTRIES if limit is None else limit):
+            if a + stride > self.rom.size:
+                stop = 'end of ROM'
+                break
+            known = self.instructions.get(a)
+            if a in cov or any(x in self.instructions or (known is None and x in cov)
+                               for x in range(a + 1, a + stride)):
+                stop = 'code'
+                break
+            if self._hits_excluded(a, stride):
+                stop = 'excluded'
+                break
+            if any(x in self._dispatch_storage for x in range(a, a + stride, 2)):
+                stop = 'other table'
+                break
+            decoded = known or decode_instruction(self.cs, bytes(self.rom.data[a:a + 10]), a)
+            if (decoded is None or decoded[2] != stride or decoded[0].split('.')[0] not in ('bra', 'jmp')
+                    or decode_control_target(decoded[3], a) is None):
+                stop = 'code' if known else 'not a slot'
+                break
+            slots.append(a)
+            a += stride
+        if not slots:
+            return f'no decoded {stride}-byte BRA/JMP slot at ${start:06X}'
+        table = {'start': start, 'end': a, 'kind': 'slots', 'level': 1, 'count': len(slots), 'stop': stop}
+        return {'values': set(slots), 'tables': [table], 'level': 1, 'pointed': set(), 'storage': {}}
+
+    def _dispatch_resolve(self, load, cov, count, final=True, depth=0):
+        """Bound the table(s) behind ('load', kind, addr); return a result dict or a reason string."""
+        _, kind, ea = load
+        if kind == 'word':
+            return 'a word loaded from memory is not a code address'
+        if depth > 2:
+            return 'more than three table levels'
+        _, base, disp, index = ea
+        esz = 4 if kind == 'abs32' else 2
+        if index is None:
+            return 'load from a fixed address, not an indexed table'
+        lo, hi, stride = index[1], index[2], index[3]
+        if stride == 1 and esz == 2 and not (disp | lo) & 1:
+            # A word read from an even table base at an odd index is an address error, so on any path
+            # that reaches the jump the index is even.
+            stride = 2
+        if stride != esz:
+            return f'index stride {stride} does not match {esz}-byte entries'
+        inner = None
+        if base[0] == 'c':
+            bases = [base[1]]
+        elif base[0] == 't':
+            inner = self._dispatch_resolve(base[1], cov, None, final=False, depth=depth + 1)
+            if isinstance(inner, str):
+                return inner
+            bases = sorted(inner['values'])
+        else:
+            return 'table base is not a constant or a table entry'
+        if any(b & 1 for b in bases):
+            return 'odd table base'
+        level = 1 if inner is None else inner['level'] + 1
+        starts = sorted({(b + disp + lo) & 0xFFFFFF for b in bases})
+        origin = (bases[0] + disp) & 0xFFFFFF   # base16 offsets are from the table base
+        limit = None if hi is None else (hi - lo) // stride + 1
+        if final and count is not None:
+            limit = count if limit is None else min(limit, count)
+        gaps = {b - a for a, b in zip(starts, starts[1:])}
+        tiled = len(starts) >= 3 and len(gaps) == 1 and next(iter(gaps)) % esz == 0
+        skip = level == 1 and lo == 0 and kind != 'base16'
+        # Pass 1 collects every address this level points to; pass 2 ends each table before the first
+        # of them, since a target of a sibling table is not table storage either.
+        pointed = set()
+        for s in starts:
+            entries, _, _ = self._dispatch_bound(kind, s, origin, limit, cov, starts, skip, final, set())
+            pointed.update(t for _, t in entries)
+        tables, values, storage = [], set(), {}
+        for s in starts:
+            n, stride_cap = limit, False
+            if tiled and s == starts[-1]:
+                gap = next(iter(gaps)) // esz   # the same size as its equally spaced siblings
+                stride_cap = n is None or gap < n
+                n = gap if n is None else min(gap, n)
+            entries, stop, end = self._dispatch_bound(kind, s, origin, n, cov, starts, skip, final, pointed)
+            if stop == 'index bound' and stride_cap:
+                stop = 'sibling stride'
+            elif stop == 'index bound' and final and count is not None:
+                stop = 'declared count'
+            tables.append({'start': entries[0][0] if entries else s, 'end': end, 'kind': kind,
+                           'level': level, 'count': len(entries), 'stop': stop})
+            values.update(t for _, t in entries)
+            for e, _ in entries:
+                for w in range(e, e + esz, 2):
+                    storage[w] = (kind, e)
+        result = {'values': values, 'level': level, 'tables': tables, 'storage': storage,
+                  'pointed': pointed | values | set(starts)}
+        if inner:
+            result['tables'] = inner['tables'] + tables
+            result['storage'] = {**inner['storage'], **storage}
+            result['pointed'] |= inner['pointed']
+        return result
+
+    def _dispatch_bound(self, kind, start, origin, limit, cov, siblings, skip_code, code_targets, pointed):
+        """Read entries from `start`; return (entries [(addr, target)], stop reason, stop address)."""
+        esz = 4 if kind == 'abs32' else 2
+        a = start
+        if skip_code:  # a biased base: leading slots that are code cannot be entries (SoR2 $DDF0)
+            for _ in range(8):
+                if not any(x in cov or x in self.instructions for x in range(a, a + esz)):
+                    break
+                a += esz
+            else:
+                return [], 'code', start
+            if limit is not None:
+                limit -= (a - start) // esz   # the skipped slots are part of the index range
+        entries, first_target = [], None
+        stop = 'cap' if limit is None else 'index bound'
+        while len(entries) < (self.DISPATCH_MAX_ENTRIES if limit is None else limit):
+            if a + esz > self.rom.size:
+                stop = 'end of ROM'
+                break
+            if any(x in cov or x in self.instructions for x in range(a, a + esz)):
+                stop = 'code'
+                break
+            if self._hits_excluded(a, esz):
+                stop = 'excluded'
+                break
+            if entries and (a in siblings or a in pointed or (first_target is not None and a >= first_target)):
+                stop = 'sibling' if a in siblings else 'pointed'
+                break
+            owners = {self._dispatch_storage.get(w) for w in range(a, a + esz, 2)} - {None}
+            if owners and owners != {(kind, a)}:
+                stop = 'other table'
+                break
+            if kind == 'abs32':
+                target = struct.unpack_from('>I', self.rom.data, a)[0]
+                if target >= self.rom.size:
+                    stop = 'non-pointer'   # cannot address the ROM at all
+                    break
+            else:
+                offset = struct.unpack_from('>h', self.rom.data, a)[0]
+                target = ((a if kind == 'rel16' else origin) + offset) & 0xFFFFFF
+            valid = self._dispatch_code_ok(target, cov) if code_targets else self._dispatch_data_ok(target, cov)
+            if not valid or start <= target < a + esz:
+                stop = 'invalid target'
+                break
+            entries.append((a, target))
+            if target > a:
+                first_target = target if first_target is None else min(first_target, target)
+            a += esz
+        return entries, stop, a
+
+    def _dispatch_data_ok(self, t, cov):
+        """A subtable pointer: an even ROM address that does not split an instruction."""
+        return not t & 1 and 0x200 <= t < self.rom.size and t not in cov and not self._hits_excluded(t)
+
+    def _dispatch_code_ok(self, t, cov):
+        """A target: decodes straight to a terminator or known code, splitting nothing."""
+        if not self._dispatch_data_ok(t, cov) or t in self._dispatch_storage or t in self._jump_table_words:
+            return False
+        a = t
+        for _ in range(self.DISPATCH_TRIAL_INSNS):
+            if a in self.instructions:
+                return True
+            if a in cov or a in self._dispatch_storage or a >= self.rom.size:
+                return False
+            decoded = decode_instruction(self.cs, bytes(self.rom.data[a:a + 10]), a)
+            if decoded is None or self._hits_excluded(a, decoded[2]):
+                return False
+            base = decoded[0].split('.')[0]
+            if base in ('illegal', 'stop', 'reset'):
+                return False
+            if base in ('bra', 'jmp', 'rts', 'rte', 'rtr'):
+                return True
+            a += decoded[2]
+        return True
+
+    def _dispatch_state_at(self, use):
+        """Abstract registers just before `use`, from the decoded code in the window before it.
+
+        States join at merges; a different value on another path becomes 'ambiguous'. A point entered
+        from outside the window (a branch from elsewhere, a call or another known entry) starts with
+        nothing known.
+        """
+        region = sorted(a for a in self.instructions if use - self.DISPATCH_WINDOW <= a < use)
+        inside = set(region) | {use}
+        preds = defaultdict(list)
+        for a in region:
+            mnemonic, _, size, raw = self.instructions[a]
+            base = mnemonic.split('.')[0]
+            if base not in ('bra', 'jmp', 'rts', 'rte', 'rtr') and a + size in inside:
+                preds[a + size].append((a, False))
+            if (base != 'bsr' and base not in self.BIT_MNEMONICS
+                    and (base.startswith('b') or base.startswith('db'))):
+                target = decode_control_target(raw, a)
+                if target in inside:
+                    preds[target].append((a, True))
+        first = region[0] if region else use
+        out = {}
+        for a in region + [use]:
+            modelled = {f for f, _ in preds[a]}
+            outside = a in self._entry_marks or any(f not in modelled for f in self.xrefs_to.get(a, ()))
+            st = {} if a == first or outside else None
+            flags = {}
+            for f, taken in preds[a]:
+                if f not in out:
+                    st, flags = {}, {}
+                    continue
+                fst, fflags = out[f]
+                fst = self._dispatch_refine(fst, fflags, self.instructions[f][0].split('.')[0], taken)
+                st = fst if st is None else _join(st, fst)
+                flags = dict(fflags) if len(preds[a]) == 1 and not outside else {}
+            st = dict(st or {})
+            if a == use:
+                return st
+            mnemonic, ops, _, _ = self.instructions[a]
+            self._dispatch_step(st, flags, mnemonic, ops.strip().lower())
+            out[a] = (st, flags)
+        return {}
+
+    @staticmethod
+    def _dispatch_refine(st, flags, branch, taken):
+        """Narrow an index on a conditional edge after CMPI #k,Dn or a flag-setting write of Dn."""
+        reg = flags.get('reg')
+        if not reg:
+            return st
+        # A compared memory word ('m:d(An)', see _dispatch_step) starts as any unsigned word.
+        cur = st.get(reg, ('idx', 0, 0xFFFF, 1, False) if reg.startswith('m:') else _UNK)
+        if cur[0] != 'idx':
+            return st
+        _, lo, hi, s, wide = cur
+        branch = {'blo': 'bcs', 'bhs': 'bcc'}.get(branch, branch)
+        kind = flags.get('kind')
+        if kind == 'cmp':
+            # A byte compare says nothing about the word. A long compare of a value whose upper word is
+            # unknown bounds it only from above (full < k implies low word < k, not the converse).
+            size = flags.get('size')
+            raises_lo = (branch == 'bcc') == taken if branch in ('bcc', 'bcs') else (branch == 'bhi') == taken
+            if size not in ('w', 'l') or (size == 'l' and not wide and raises_lo):
+                return st
+        if kind == 'cmp' and branch in ('bcc', 'bcs'):
+            if (branch == 'bcc') == taken:      # unsigned >= k
+                lo = max(lo, -(-flags['k'] // s) * s)
+            else:                               # unsigned < k
+                hi = flags['k'] - 1 if hi is None else min(hi, flags['k'] - 1)
+        elif kind == 'cmp' and branch in ('bhi', 'bls'):
+            if (branch == 'bhi') == taken:      # unsigned > k
+                lo = max(lo, -(-(flags['k'] + 1) // s) * s)
+            else:                               # unsigned <= k
+                hi = flags['k'] if hi is None else min(hi, flags['k'])
+        elif kind == 'zero' and branch in ('beq', 'bne') and (branch == 'bne') == taken:
+            size = flags.get('size')
+            # A nonzero long can still have a zero low word unless the upper word is known zero.
+            if size not in ('b', 'w') and not (size == 'l' and wide and hi is not None and hi <= 0xFFFF):
+                return st
+            lo = max(lo, s)                     # nonzero
+        else:
+            return st
+        st = dict(st)
+        st[reg] = ('idx', lo, hi, s, wide)
+        return st
+
+    def _dispatch_step(self, st, flags, mnemonic, ops):
+        """Apply one instruction to the abstract registers (unmodelled writes become unknown).
+
+        Besides registers, the state may hold 'm:d(An)' facts: the range of a memory word learnt from
+        CMPI.W #k,d(An) and a conditional branch (SoR2 $0049DC-$0049EC). A fact is dropped by any
+        memory write, any change to that An and any call. Interrupt handlers writing the same word
+        between the compare and the reload are not modelled.
+        """
+        self._dispatch_step_registers(st, flags, mnemonic, ops)
+        pending = flags.get('reg', '')
+        facts = [k for k in st if k.startswith('m:')] + ([pending] if pending.startswith('m:') else [])
+        if not facts:
+            return
+        written, writes_memory = self._dispatch_written(mnemonic, ops)
+        for key in facts:
+            if writes_memory or written & set(re.findall(r'a[0-7]', key)):
+                st.pop(key, None)
+                if key == pending:
+                    flags.clear()
+
+    def _dispatch_written(self, mnemonic, ops):
+        """(address registers an instruction writes, whether it may write memory), from its syntax."""
+        base = mnemonic.split('.')[0]
+        operands = _split_operands(ops)
+        dst = operands[-1] if operands else ''
+        src = operands[0] if len(operands) == 2 else ''
+        is_branch = base.startswith('db') or (base.startswith('b') and base not in self.BIT_MNEMONICS)
+        if base in ('bsr', 'jsr', 'trap', 'trapv'):
+            return set(_AREGS), True
+        written = {m.group(2) for m in re.finditer(r'(-?)\((a[0-7])\)(\+?)', ops) if m.group(1) or m.group(3)}
+        if not is_branch and base not in self._DISPATCH_NO_WRITE:
+            written |= _registers_in(dst) | (_registers_in(src) if base == 'exg' else set())
+        if base == 'pea':
+            written.add('a7')
+        if base in ('link', 'unlk'):
+            written |= {'a7'} | _registers_in(src or dst)
+        writes_memory = base in ('pea', 'link') or (
+            not is_branch and base not in self._DISPATCH_NO_WRITE and base not in ('lea', 'jsr', 'bsr')
+            and ('(' in dst or re.fullmatch(r'\$[0-9a-f]+(\.[wl])?', dst) is not None))
+        return written & _AREGS, writes_memory
+
+    def _dispatch_step_registers(self, st, flags, mnemonic, ops):
+        base, _, size = mnemonic.partition('.')
+        operands = _split_operands(ops)
+        dst = operands[-1] if operands else ''
+        src = operands[0] if len(operands) == 2 else ''
+        is_branch = base.startswith('db') or (base.startswith('b') and base not in self.BIT_MNEMONICS)
+        for m in re.finditer(r'(-?)\((a[0-7])\)(\+?)', ops):
+            if m.group(1) or m.group(3):
+                st[m.group(2)] = _UNK   # predecrement / postincrement
+        if base not in self._DISPATCH_FLAG_KEEPERS and not is_branch:
+            flags.clear()
+        if base in ('bsr', 'jsr', 'trap', 'trapv'):
+            st.clear()
+            return
+        if base.startswith('db') and is_branch:
+            st[operands[0]] = _UNK
+            return
+        if base in self._DISPATCH_NO_WRITE or is_branch:
+            if base in ('cmp', 'cmpi') and src.startswith('#') and dst in _DREGS and size in ('b', 'w', 'l'):
+                mask = {'b': 0xFF, 'w': 0xFFFF, 'l': 0xFFFFFFFF}[size]
+                flags.update(kind='cmp', reg=dst, k=_imm(src[1:]) & mask, size=size)
+            elif (base in ('cmp', 'cmpi') and src.startswith('#') and size == 'w'
+                  and re.fullmatch(r'(-?\$[0-9a-f]+)?\(a[0-7]\)', dst)):
+                flags.update(kind='cmp', reg='m:' + dst, k=_imm(src[1:]) & 0xFFFF, size='w')
+            elif base == 'tst' and dst in _DREGS:
+                flags.update(kind='zero', reg=dst, size=size)
+            return
+        value = _UNK
+        if base == 'moveq':
+            value = ('const', _imm(src[1:]))
+        elif base == 'clr' and dst in _DREGS and size == 'l':
+            value = ('const', 0)
+        elif base == 'move' and size == 'w' and dst in _DREGS and st.get('m:' + src, _UNK)[0] == 'idx':
+            value = st['m:' + src]   # reload of a compared memory word
+        elif base in ('move', 'movea') and dst in _REGS:
+            if (src in _REGS or src.startswith('#')) and size in ('w', 'b') and base == 'move':
+                value = _narrow_move(st.get(src, _UNK) if src in _REGS else ('const', _imm(src[1:])),
+                                     st.get(dst, _UNK), size)
+            elif src in _REGS:
+                value = st.get(src, _UNK)
+            elif src.startswith('#'):
+                value = ('const', _imm(src[1:]) & 0xFFFFFFFF)
+            else:
+                ea = self._dispatch_ea(st, src)
+                if ea is not None and size == 'l':
+                    value = ('load', 'abs32', ea)
+                elif ea is not None and size == 'w' and dst in _DREGS:
+                    value = ('load', 'word', ea)
+                elif size == 'w' and dst in _DREGS:
+                    value = ('idx', 0, 0xFFFF, 1, False)
+                elif size == 'b' and dst in _DREGS and st.get(dst) == ('const', 0):
+                    value = ('idx', 0, 0xFF, 1, True)
+            if base == 'movea' and size == 'w':
+                if value[0] == 'const':
+                    word = value[1] & 0xFFFF
+                    value = ('const', word | 0xFFFF0000 if word & 0x8000 else word)
+                else:
+                    value = _UNK
+        elif base == 'lea':
+            value = self._dispatch_ea(st, src) or _UNK
+        elif base == 'adda' and dst in _AREGS:
+            cur = st.get(dst, _UNK)
+            if size == 'w' and src == f'({dst})' and cur[0] == 'addr':
+                value = ('load', 'rel16', cur)
+            elif src.startswith('#') and size == 'l':
+                k = _imm(src[1:])
+                if cur[0] == 'idx':
+                    index = self._dispatch_index(cur, 'l')
+                    value = _UNK if index is None else ('addr', ('c', k & 0xFFFFFF), 0, index)
+                elif cur[0] == 'addr':
+                    value = ('addr', cur[1], cur[2] + k, cur[3])
+                elif cur[0] == 'const':
+                    value = ('const', (cur[1] + k) & 0xFFFFFFFF)
+        elif base in ('andi', 'and') and src.startswith('#') and dst in _DREGS:
+            mask, cur = _imm(src[1:]), _as_index(st.get(dst, _UNK))
+            if size != 'b' or (cur[0] == 'idx' and cur[2] is not None and cur[2] <= 0xFF):
+                hi = min(mask, cur[2]) if cur[0] == 'idx' and cur[2] is not None else mask
+                stride = max(mask & -mask or 1, cur[3] if cur[0] == 'idx' else 1)
+                wide = (size == 'l' or (cur[0] == 'idx' and cur[4])
+                        or (cur[0] == 'const' and not (cur[1] & 0xFFFFFFFF) >> 16))
+                value = ('idx', 0, hi, stride, wide)
+        elif base in ('addi', 'addq', 'add', 'subi', 'subq', 'sub') and src.startswith('#') and dst in _DREGS:
+            # Word add/subtract of a constant keeps a bounded index only if it provably cannot wrap.
+            k, cur = _imm(src[1:]), _as_index(st.get(dst, _UNK))
+            k = -k if base.startswith('sub') else k
+            if size == 'w' and cur[0] == 'idx' and cur[2] is not None and cur[1] + k >= 0 and cur[2] + k <= 0xFFFF:
+                value = ('idx', cur[1] + k, cur[2] + k, cur[3] if k % cur[3] == 0 else 1, cur[4])
+        elif base in ('add', 'lsl', 'asl') and dst in _DREGS and size in ('w', 'l'):
+            shift = None
+            if base == 'add' and src == dst:
+                shift = 1
+            elif base != 'add' and src.startswith('#'):
+                shift = _imm(src[1:])
+            cur = _as_index(st.get(dst, _UNK))
+            if shift is not None and cur[0] == 'idx' and cur[3] << shift <= 0x8000:
+                lo, hi = cur[1] << shift, None if cur[2] is None else cur[2] << shift
+                if (size == 'w' or not cur[4]) and (hi is None or hi > 0xFFFF):
+                    lo, hi = 0, 0xFFFF   # the low word may wrap
+                value = ('idx', lo, hi, cur[3] << shift, cur[4])
+            elif shift is not None and cur[0] == 'const':
+                c = cur[1] & 0xFFFFFFFF
+                value = ('const', (c << shift) & 0xFFFFFFFF if size == 'l'
+                         else (c & 0xFFFF0000) | ((c << shift) & 0xFFFF))
+            elif shift is not None:
+                value = ('idx', 0, None, 1 << shift, False)   # unknown, but a multiple of 2**shift
+        if base in ('move', 'moveq', 'clr', 'andi', 'and', 'add', 'addi', 'addq', 'sub', 'subi', 'subq', 'lsl',
+                    'asl') and dst in _DREGS:
+            flags.update(kind='zero', reg=dst, size='l' if base == 'moveq' else size)
+        for reg in _registers_in(dst) | (_registers_in(src) if base == 'exg' else set()):
+            st[reg] = _UNK
+        if dst in _REGS:
+            st[dst] = value
+
+    def _dispatch_ea(self, st, ea):
+        """Abstract address ('addr', base, disp, index) of a memory operand, or None."""
+        m = re.fullmatch(r'(-?\$[0-9a-f]+)?\((pc|a[0-7]), ([ad][0-7])\.([wl])\)', ea)
+        if m:
+            disp = _imm(m.group(1) or '0')
+            index = self._dispatch_index(st.get(m.group(3), _UNK), m.group(4))
+            if index is None:
+                return None
+            if m.group(2) == 'pc':   # Capstone prints the resolved absolute base
+                return ('addr', ('c', disp & 0xFFFFFF), 0, index)
+            return _addr_plus(st.get(m.group(2), _UNK), disp, index)
+        m = re.fullmatch(r'(-?\$[0-9a-f]+)?\((pc|a[0-7])\)', ea)
+        if m:
+            disp = _imm(m.group(1) or '0')
+            if m.group(2) == 'pc':
+                return ('addr', ('c', disp & 0xFFFFFF), 0, None)
+            return _addr_plus(st.get(m.group(2), _UNK), disp, None)
+        m = re.fullmatch(r'\$([0-9a-f]+)\.([wl])', ea)
+        if m:
+            v = int(m.group(1), 16)
+            if m.group(2) == 'w' and v & 0x8000:
+                v -= 0x10000
+            return ('addr', ('c', v & 0xFFFFFF), 0, None)
+        return None
+
+    @staticmethod
+    def _dispatch_index(value, size):
+        """An index range usable as Xn.size, assumed non-negative, or None if unknown."""
+        value = _as_index(value)
+        if value[0] == 'const':
+            v = value[1] & (0xFFFF if size == 'w' else 0xFFFFFFFF)
+            return ('idx', v, v, 1, True) if v < 0x8000 or size == 'l' else None
+        if value[0] != 'idx':
+            return None
+        _, lo, hi, stride, wide = value
+        if size == 'w' and lo > 0x7FFF:
+            return None   # every value is negative as a sign-extended word
+        if (size == 'l' and not wide) or (size == 'w' and hi is not None and hi > 0x7FFF):
+            hi = None   # unbounded: the upper word or the sign is unknown
+        return ('idx', lo, hi, stride, wide)
+
+    def _report_dispatch(self):
+        sites = self.dispatch_sites
+        by = defaultdict(list)
+        for addr in sorted(sites):
+            by[sites[addr]['status']].append(addr)
+        targets = {t for a in by['resolved'] for t in sites[a]['targets']}
+        print(f"  dispatch tables: {len(by['resolved'])} sites resolved ({len(targets)} targets), "
+              f"{len(by['deferred'])} deferred, {len(by['ambiguous'])} ambiguous, "
+              f"{len(by['unresolved'])} unresolved, {len(by['unsupported'])} unsupported")
+        for status in ('resolved', 'deferred', 'ambiguous', 'unresolved', 'unsupported'):
+            for addr in by[status]:
+                rep = sites[addr]
+                tables = ', '.join(f"{t['kind']} ${t['start']:06X} L{t['level']} x{t['count']} {t['stop']}"
+                                   for t in rep['tables'][:4]) + (', ...' if len(rep['tables']) > 4 else '')
+                if status == 'resolved':
+                    detail = f"{len(rep['targets'])} targets [{tables}]"
+                else:
+                    detail = rep['reason'] + (f' [{tables}]' if tables else '')
+                print(f"    {status} ${addr:06X} {rep['insn']}: {detail}")
+
+    def _check_dispatch_storage(self):
+        """Fail closed if accepted table storage was also decoded as code."""
+        cov = self._covered() | self.instructions.keys()
+        clash = sorted(w for w in self._dispatch_storage if w in cov or w + 1 in cov)
+        if clash:
+            raise DispatchConflict(f'dispatch table storage at {", ".join(f"${w:06X}" for w in clash[:8])} '
+                                   f'was also decoded as code; bound the site with "dispatch_counts" or '
+                                   f'disable "dispatch_tables"')
+
     def _jump_table_bases(self):
-        """Find table bases referenced by code discovered before the heuristic scans."""
-        for mnemonic, operands, _, _ in self.instructions.values():
+        """Find table bases referenced by code discovered before the heuristic scans.
+
+        Code decoded only through dispatch tables is not evidence for the broad scans.
+        """
+        for addr, (mnemonic, operands, _, _) in self.instructions.items():
+            if addr in self._dispatch_code:
+                continue
             base = mnemonic.split('.')[0]
             if base in ('lea', 'pea') or mnemonic in ('move.l', 'movea.l'):
                 target = self._parse_absolute_addr(operands)
@@ -673,7 +1454,8 @@ class M68KAnalyzer:
             addrs = []
             end = base
             while end + 4 <= rom.size:
-                if any(a in code for a in range(end, end + 4)) or self._hits_excluded(end, 4):
+                if (any(a in code or a in self._dispatch_storage for a in range(end, end + 4))
+                        or self._hits_excluded(end, 4)):
                     break
                 val, = struct.unpack_from('>I', rom.data, end)
                 # Only untagged, plausible targets. Explicit tables may alias.
@@ -696,9 +1478,15 @@ class M68KAnalyzer:
         return targets
 
     def _scan_address_loads(self):
-        """Scan disassembled code for LEA/MOVE.L #addr patterns that reference code."""
+        """Scan disassembled code for LEA/MOVE.L #addr patterns that reference code.
+
+        Code decoded only through dispatch tables is not evidence: its data pointers would
+        otherwise become code roots (Sonic 1 special-stage tables).
+        """
         targets = set()
         for addr, (mnemonic, op_str, size, raw) in self.instructions.items():
+            if addr in self._dispatch_code:
+                continue
             if mnemonic.split('.')[0] in ('lea', 'pea'):
                 # Look for absolute addresses in operand
                 target = self._parse_absolute_addr(op_str)
@@ -738,7 +1526,8 @@ class M68KAnalyzer:
             if word not in (0x4E55, 0x4E56, 0x48E7):
                 continue
             if (i + 2 in code or self._hits_excluded(i, 4)
-                    or i in self._jump_table_words or i + 2 in self._jump_table_words):
+                    or i in self._jump_table_words or i + 2 in self._jump_table_words
+                    or i in self._dispatch_storage or i + 2 in self._dispatch_storage):
                 continue
             if word in (0x4E55, 0x4E56):
                 displacement = rom.read16(i + 2)
@@ -786,6 +1575,8 @@ class M68KAnalyzer:
             mnemonic, op_str, size, raw = decoded
             if self._stop_at_excluded(start_addr, addr, size):
                 break
+            if self._dispatch_storage and any(w in self._dispatch_storage for w in range(addr, addr + size, 2)):
+                break  # accepted dispatch table storage is data
             base = mnemonic.split('.')[0]
 
             self.instructions[addr] = decoded

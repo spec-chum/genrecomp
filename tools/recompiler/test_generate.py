@@ -4420,5 +4420,42 @@ int main(int argc, char **argv) {
         text = ''.join(p.read_text() for p in output.glob('*'))
         self.assertNotIn('000300', text)
 
+    # ---- opt-in indexed dispatch tables ("dispatch_tables") ----
+    # BSR to $210: move.w $c(a2),d0; add.w d0,d0; lea $21e(pc,d0.w),a1; adda.w (a1),a1; jmp (a1).
+    # The table names the RTSes at $206/$208/$20A/$20C (only the first two are real), then an odd offset.
+    DISPATCH_SOFT = {0x200: '6100000e 60fe 4e75 4e75 4e75 4e75',
+                     0x210: '302a000c d040 43fb0006 d2d1 4ed1 ffe8 ffe8 ffe8 ffe8 ffff'}
+
+    def test_dispatch_tables_generate_only_when_enabled_and_report_sites(self):
+        rom = self.image(self.DISPATCH_SOFT)
+        run, output = self.run_cli(rom, {})
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertNotIn('dispatch tables', run.stdout)
+        self.assertNotIn('dt_000206', ''.join(p.read_text() for p in output.glob('*')))
+        on = {'dispatch_tables': True, 'code_ranges': []}
+        run, output = self.run_cli(rom, on)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertIn('deferred $00021C jmp (a1): rel16 table $00021E stops after 4 entries', run.stdout)
+        self.assertNotIn('dt_000206', ''.join(p.read_text() for p in output.glob('*')))
+        run, output = self.run_cli(rom, dict(on, dispatch_counts={'21c': 2}))
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertIn('resolved $00021C jmp (a1): 2 targets', run.stdout)
+        text = ''.join(p.read_text() for p in output.glob('*'))
+        self.assertIn('dt_000206', text)
+        self.assertIn('dt_000208', text)
+        self.assertNotIn('dt_00020A', text)
+
+    def test_dispatch_config_errors_fail_generation(self):
+        rom = self.image(self.DISPATCH_SOFT)
+        for config, message in (
+            ({'dispatch_tables': 'yes'}, 'dispatch_tables: expected true or false'),
+            ({'dispatch_counts': {'21c': 2}}, 'dispatch_counts needs "dispatch_tables": true'),
+            ({'dispatch_tables': True, 'dispatch_counts': {'21c': 5}},
+             'declares 5 entries but the rel16 table at $00021E ends after 4'),
+            ({'dispatch_tables': True, 'dispatch_counts': {'210': 2}}, '$000210: not a decoded indirect JSR/JMP'),
+        ):
+            with self.subTest(config=config):
+                self.assert_no_output(rom, config, message)
+
 if __name__ == '__main__':
     unittest.main()

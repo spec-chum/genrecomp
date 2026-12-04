@@ -3,7 +3,9 @@
     python tools/recompiler/test_analyze.py [--overdrive ROM] [--overdrive2 ROM]
 """
 import argparse
+import contextlib
 import hashlib
+import io
 import os
 import struct
 import sys
@@ -554,6 +556,324 @@ def test_chained_pushed_rts_targets():
     print('test_analyze chained RTS continuations: ok')
 
 
+
+def analyse_dispatch(code, cfg=None, excluded=()):
+    """Analyse a $800-byte ROM (reset $200) with `cfg`; returns (analyzer, printed output)."""
+    rom = bytearray(0x800)
+    struct.pack_into('>II', rom, 0, 0x00FFFE00, 0x200)
+    for address, text in code.items():
+        raw = bytes.fromhex(text)
+        rom[address:address + len(raw)] = raw
+    f = tempfile.NamedTemporaryFile(delete=False, suffix='.bin')
+    f.write(rom)
+    f.close()
+    try:
+        a = analyze.M68KAnalyzer(analyze.GenesisROM(f.name))
+        a.load_config(cfg or {})
+        a.excluded = list(excluded)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            a.analyze()
+        return a, out.getvalue()
+    finally:
+        os.unlink(f.name)
+
+
+ON = {'dispatch_tables': True, 'code_ranges': []}
+# move.w $c(a2),d0; add.w d0,d0; lea $20e(pc,d0.w),a1; adda.w (a1),a1; jmp (a1). Three entry-relative words, each
+# naming an RTS right behind the table: the first handler is a structural end.
+DISPATCH_REL16 = {0x200: '302a000c d040 43fb0006 d2d1 4ed1 0006 0006 0006 4e75 4e75 4e75'}
+# The same dispatch at $210 with its handlers BEFORE the table: $206/$208 are real, $20A/$20C are
+# junk entries naming valid but unreferenced RTSes, then an odd offset. Only a soft stop exists.
+DISPATCH_SOFT = {0x200: '6100000e 60fe 4e75 4e75 4e75 4e75',
+                 0x210: '302a000c d040 43fb0006 d2d1 4ed1 ffe8 ffe8 ffe8 ffe8 ffff'}
+# Two-level absolute: andi #4 selects one of two subtables at $220; andi #$c + beq selects one of
+# three handlers. The third outer pointer ($260) and the fourth entry of each subtable are junk.
+DISPATCH_ABS32 = {0x200: '302a000c 02400004 207b0016 3012 0240000c 6706 207000fc 4e90 4e75',
+                  0x220: '00000240 00000250 00000260',
+                  0x240: '00000300 00000304 00000308 0000030c',
+                  0x250: '00000310 00000314 00000318 0000031c',
+                  0x260: '00000320 00000320 00000320',
+                  0x300: '4e754e71' * 9}
+
+
+def test_dispatch_tables_are_opt_in():
+    for cfg in ({}, {'dispatch_tables': False}, {'code_ranges': []}):
+        a, out = analyse_dispatch(DISPATCH_REL16, cfg)
+        assert not a.dispatch_sites and 'dispatch tables' not in out, (cfg, out)
+        assert set(a.instructions) == {0x200, 0x204, 0x206, 0x20A, 0x20C}, (cfg, a.instructions)
+    a, out = analyse_dispatch(DISPATCH_REL16, ON)
+    site = a.dispatch_sites[0x20C]
+    assert site['status'] == 'resolved' and site['targets'] == [0x214, 0x216, 0x218], site
+    assert site['tables'][0]['stop'] == 'pointed' and {0x214, 0x216, 0x218} <= a.functions.keys()
+    assert 'resolved $00020C jmp (a1): 3 targets [rel16 $00020E L1 x3 pointed]' in out, out
+    # Table words are storage: never instructions, roots or scan targets.
+    assert {0x20E, 0x210, 0x212}.isdisjoint(a.instructions)
+    assert {0x20E, 0x210, 0x212} <= a._dispatch_storage.keys()
+    print('test_analyze dispatch tables are opt-in: ok')
+
+
+def test_dispatch_soft_stop_is_deferred_and_counts_bound_it():
+    a, out = analyse_dispatch(DISPATCH_SOFT, ON)
+    assert a.dispatch_sites[0x21C]['status'] == 'deferred', a.dispatch_sites
+    assert {0x206, 0x208, 0x20A, 0x20C}.isdisjoint(a.instructions), a.instructions
+    assert 'deferred $00021C jmp (a1): rel16 table $00021E stops after 4 entries at $000226' in out, out
+    a, out = analyse_dispatch(DISPATCH_SOFT, dict(ON, dispatch_counts={'21c': 2}))
+    assert a.dispatch_sites[0x21C]['targets'] == [0x206, 0x208], a.dispatch_sites[0x21C]
+    assert {0x20A, 0x20C}.isdisjoint(a.instructions) and 'declared count' in out, out
+    print('test_analyze dispatch soft stop deferred, count bounds it: ok')
+
+
+def test_dispatch_two_level_masks_bound_tables():
+    a, _ = analyse_dispatch(DISPATCH_ABS32, ON)
+    site = a.dispatch_sites[0x218]
+    assert site['status'] == 'resolved' and site['targets'] == [0x300, 0x304, 0x308, 0x310, 0x314, 0x318], site
+    assert [(t['start'], t['count'], t['stop']) for t in site['tables']] == [
+        (0x220, 2, 'index bound'), (0x240, 3, 'index bound'), (0x250, 3, 'index bound')], site['tables']
+    assert {0x30C, 0x31C, 0x320}.isdisjoint(a.instructions), 'junk past the index masks was decoded'
+    print('test_analyze dispatch two-level masked tables: ok')
+
+
+def test_dispatch_unresolved_unsupported_and_ambiguous_sites():
+    # JSR through a RAM pointer, then JMP (A0,D0.W): reported, nothing guessed.
+    a, out = analyse_dispatch({0x200: '207900ff0000 4e90 4ef00000'}, ON)
+    assert a.dispatch_sites[0x206]['status'] == 'unresolved', a.dispatch_sites
+    assert 'unresolved $000206 jsr (a0): load from a fixed address' in out, out
+    assert a.dispatch_sites[0x208]['status'] == 'unsupported', a.dispatch_sites
+    assert 'unsupported $000208 jmp (a0, d0.w)' in out, out
+    # The index is clobbered by a call between the table load set-up and the jump.
+    a, out = analyse_dispatch({0x200: '302a000c d040 d040 61000008 207b0008 4e90 4e75 4e75',
+                               0x216: '00000300 00000304', 0x300: '4e754e71 4e75'}, ON)
+    assert a.dispatch_sites[0x210]['status'] == 'unresolved' and 0x300 not in a.instructions, out
+    # Different tables on two merging paths: ambiguous, not either table.
+    a, out = analyse_dispatch({0x200: '302a000c d040 d040 4a41 6706 207b0012 6004 207b001c 4e90 4e75',
+                               0x220: '00000300 00000304', 0x230: '00000308 0000030c',
+                               0x300: '4e754e71' * 4}, ON)
+    assert 'ambiguous (different values on merging paths)' in a.dispatch_sites[0x216]['reason'], out
+    assert {0x300, 0x304, 0x308, 0x30C}.isdisjoint(a.instructions)
+    # One table read as longwords by $21C and as entry-relative words by $22C: the second is ambiguous.
+    a, out = analyse_dispatch({0x200: '6100000e 6100001a 60fe',
+                               0x210: '302a000c d040 d040 207b0026 4e90 4e75',
+                               0x220: '302a000c d040 43fb0018 d2d1 4ed1',
+                               0x240: '00000300 00000304 4e754e75', 0x300: '4e754e71 4e75'}, ON)
+    assert a.dispatch_sites[0x21C]['status'] == 'resolved', a.dispatch_sites[0x21C]
+    assert a.dispatch_sites[0x22C]['status'] == 'ambiguous', a.dispatch_sites[0x22C]
+    assert 'ambiguous $00022C jmp (a1): table at $000240 starts inside other accepted table storage' in out
+    print('test_analyze dispatch unresolved, unsupported and ambiguous sites: ok')
+
+
+def test_dispatch_code_is_not_scan_evidence():
+    # The handler at $300 is reached only through the table and loads data at $3A0 that happens to
+    # decode. Broad scans stay on (default code ranges); the load must not become a code root.
+    code = {0x200: '302a000c d040 43fb0006 d2d1 4ed1 00f2', 0x300: '43f9000003a0 4e75', 0x3A0: '4e714e75'}
+    a, _ = analyse_dispatch(code, {'dispatch_tables': True, 'dispatch_counts': {'20c': 1}})
+    assert 0x300 in a.instructions and 0x300 in a._dispatch_code, a.instructions
+    assert 0x3A0 not in a.instructions, 'a load in dispatch-only code became a scan root'
+    a, _ = analyse_dispatch(code, {'seeds': {'300': 'seeded'}})   # control: other evidence, same load
+    assert 0x3A0 in a.instructions, 'control: the address-load scan should take this root'
+    print('test_analyze dispatch-only code is not scan evidence: ok')
+
+
+def test_dispatch_respects_ram_code_exclusion():
+    span = (0x216, 0x218, 'ram_test')
+    a, _ = analyse_dispatch(DISPATCH_REL16, ON, excluded=[span])
+    assert 0x216 not in a.instructions and a.dispatch_sites[0x20C]['status'] == 'deferred', a.dispatch_sites
+    try:  # certain code still fails closed with dispatch tables enabled
+        analyse_dispatch(DISPATCH_REL16, dict(ON, seeds={'216': 'inside'}), excluded=[span])
+    except analyze.ExclusionConflict as error:
+        assert 'inside the ROM source span' in str(error), error
+    else:
+        raise AssertionError('seed inside a RAM-code span accepted')
+    a, _ = analyse_dispatch(DISPATCH_REL16, ON)
+    a.instructions[0x210] = ('nop', '', 2, b'\x4e\x71')    # storage later decoded: fail closed
+    try:
+        a._check_dispatch_storage()
+    except analyze.DispatchConflict as error:
+        assert '$000210' in str(error), error
+    else:
+        raise AssertionError('table storage overlapping code accepted')
+    print('test_analyze dispatch RAM-code exclusion and storage conflicts: ok')
+
+
+def test_dispatch_config_validation():
+    for cfg, text in (
+        ({'dispatch_tables': 1}, 'expected true or false'),
+        ({'dispatch_tables': 'yes'}, 'expected true or false'),
+        ({'dispatch_counts': {'20c': 3}}, 'needs "dispatch_tables": true'),
+        ({'dispatch_tables': False, 'dispatch_counts': {}}, 'needs "dispatch_tables": true'),
+        (dict(ON, dispatch_counts=[['20c', 3]]), 'expected an object'),
+        (dict(ON, dispatch_counts={'zz': 3}), 'not hexadecimal'),
+        (dict(ON, dispatch_counts={'20b': 3}), 'odd or outside'),
+        (dict(ON, dispatch_counts={'100': 3}), 'odd or outside'),
+        (dict(ON, dispatch_counts={'800': 3}), 'odd or outside'),
+        (dict(ON, dispatch_counts={'20c': 3, '020C': 3}), 'listed twice'),
+        (dict(ON, dispatch_counts={'20c': 0}), 'integer 1-256'),
+        (dict(ON, dispatch_counts={'20c': 257}), 'integer 1-256'),
+        (dict(ON, dispatch_counts={'20c': True}), 'integer 1-256'),
+        (dict(ON, dispatch_counts={'20c': '3'}), 'integer 1-256'),
+        # Checked against the ROM during analysis: the site must exist, resolve and agree.
+        (dict(ON, dispatch_counts={'200': 3}), '$000200: not a decoded indirect JSR/JMP'),
+        (dict(ON, dispatch_counts={'20c': 4}), 'declares 4 entries but the rel16 table at $00020E ends after 3'),
+    ):
+        try:
+            analyse_dispatch(DISPATCH_REL16, cfg)
+        except analyze.DispatchConfigError as error:
+            assert text in str(error), (cfg, str(error))
+        else:
+            raise AssertionError(f'accepted invalid dispatch config {cfg!r}')
+    try:
+        analyse_dispatch({0x200: '207900ff0000 4e90 4e75'}, dict(ON, dispatch_counts={'206': 2}))
+    except analyze.DispatchConfigError as error:
+        assert '$000206: unresolved, load from a fixed address' in str(error), error
+    else:
+        raise AssertionError('count on an unresolved site accepted')
+    a, _ = analyse_dispatch(DISPATCH_REL16, dict(ON, dispatch_counts={'20C': 2}))   # narrowing is allowed
+    assert a.dispatch_sites[0x20C]['targets'] == [0x214, 0x216], a.dispatch_sites[0x20C]
+    print('test_analyze dispatch config validation: ok')
+
+def guarded_subtract_dispatch(guard_lo='0c6a008c000c 651c', slot='4e71 4e71', load='302a000c', prefix=''):
+    """SoR2 $0049DC shape: [prefix]; cmpi.w #$8c,$c(a2); bcs out; cmpi.w #$94,$c(a2); bhi out; <slot>;
+    move.w $c(a2),d0; subi.w #$8c,d0; lea T(pc,d0.w),a0; adda.w (a0),a0; jsr (a0); out: rts.
+    Five entry-relative words at T ($226 + prefix length) name RTSes at $300-$308; a sixth (junk) names
+    the RTS at $30A. The JSR is at $222 + prefix length."""
+    shift = len(bytes.fromhex(prefix))
+    return {0x200: f'{prefix} {guard_lo} 0c6a0094000c 6214 {slot} {load} 0440008c 41fb0008 d0d0 4e90 4e75',
+            0x226 + shift: f'{0xDA - shift:04x}' * 6 + 'ffff', 0x300: '4e75' * 6}
+
+
+def test_dispatch_guarded_memory_index_with_subtract():
+    a, _ = analyse_dispatch(guarded_subtract_dispatch(), ON)
+    site = a.dispatch_sites[0x222]
+    assert site['status'] == 'resolved' and site['targets'] == [0x300, 0x302, 0x304, 0x306, 0x308], site
+    assert site['tables'][0]['stop'] == 'index bound' and 0x30A not in a.instructions, site
+    for label, variant in (
+        ('no lower bound: SUBI may wrap', dict(guard_lo='4e71 4e71 4e71 4e71')),
+        ('store between compare and reload', dict(slot='3541000c')),        # move.w d1,$c(a2)
+        ('base register changed', dict(slot='544a 4e71')),                  # addq.w #2,a2
+        ('different memory word reloaded', dict(load='302a000e')),          # move.w $e(a2),d0
+        ('call between compare and reload', dict(slot='61000060')),         # bsr.w $272 (unrelated rts)
+    ):
+        code = guarded_subtract_dispatch(**variant) | {0x272: '4e75'}
+        a, _ = analyse_dispatch(code, ON)
+        site = a.dispatch_sites[0x222]
+        assert site['status'] != 'resolved', (label, site)
+        assert not {0x300, 0x302, 0x304, 0x306, 0x308, 0x30A} & a.instructions.keys(), (label, site)
+    print('test_analyze dispatch guarded memory index with SUBI: ok')
+
+
+def test_dispatch_audit_regressions():
+    """Soundness regressions from the dispatch dataflow audit (each failed before its fix)."""
+    handlers = {0x300: '4e754e71' * 6}
+
+    def site(code, at):
+        a, _ = analyse_dispatch(code | handlers, ON)
+        return a, a.dispatch_sites[at]
+
+    # A2 is already unknown (loaded from memory); a second load from memory writes it again. The value
+    # stays 'unknown' but the guarded $c(a2) fact must go (also for MOVEM, LINK and PEA).
+    prefix = '246d0010'                                                     # movea.l $10(a5),a2
+    _, s = site(guarded_subtract_dispatch(prefix=prefix), 0x226)
+    assert s['status'] == 'resolved' and len(s['targets']) == 5, s          # control
+    for slot in ('246d0014', '4cdf0400', '4e520000', '486a0010'):           # movea.l / movem.l (a7)+ / link / pea
+        a, s = site(guarded_subtract_dispatch(prefix=prefix, slot=slot), 0x226)
+        assert s['status'] != 'resolved' and 0x300 not in a.instructions, (slot, s)
+
+    # JMP $216.L from inside the window is a path the window does not model: d0 = $40 there.
+    code = {0x200: '302a000c 0240000c 4a41 670a 7040 4ef900000216 4e71 207b0008 4e90 4e75',
+            0x220: '00000300 00000304 00000308 0000030c', 0x260: '00000310'}
+    a, s = site(code, 0x21A)
+    assert s['status'] != 'resolved' and not {0x300, 0x310} & a.instructions.keys(), s
+
+    # CMPI.B bounds only the low byte, not the word index. CMPI.W is the control.
+    table = {0x218: '00000300 00000304 00000308 0000030c 00000310 00000301'}
+    _, s = site({0x200: '302a000c 0c400004 640a d040 d040 207b0008 4e90 4e75'} | table, 0x212)
+    assert s['status'] == 'resolved' and s['targets'] == [0x300, 0x304, 0x308, 0x30C], s
+    a, s = site({0x200: '302a000c 0c000004 640a d040 d040 207b0008 4e90 4e75'} | table, 0x212)
+    assert s['status'] == 'deferred' and 0x310 not in a.instructions, s
+
+    # A biased base's leading code slots use up index range: andi #$c gives slots $20C-$218, the
+    # first is the JSR itself, so only three entries may be read ($30C is past the mask).
+    a, s = site({0x200: '302a000c 0240000c 207b0002 4e90 4e75',
+                 0x210: '00000300 00000304 00000308 0000030c'}, 0x20C)
+    assert s['targets'] == [0x300, 0x304, 0x308] and 0x30C not in a.instructions, s
+
+    # Arithmetic rules, on the abstract interpreter directly.
+    a.dispatch_tables = True
+    st, fl = {'d0': ('idx', 0x8000, 0xFFFF, 2, True)}, {}
+    a._dispatch_step(st, fl, 'add.w', 'd0, d0')                             # the low word wraps
+    assert st['d0'] == ('idx', 0, 0xFFFF, 4, True), st
+    assert a._dispatch_index(('idx', 0x8000, None, 2, False), 'w') is None   # all negative as a word
+    st = {'d0': analyze._UNK}
+    a._dispatch_step(st, {}, 'move.w', '#$5, d0')                           # upper word unknown
+    assert st['d0'] == ('idx', 5, 5, 1, False) and a._dispatch_index(st['d0'], 'l')[2] is None, st
+    st = {'d1': ('addr', ('c', 0x300), 0, None)}
+    a._dispatch_step(st, {}, 'move.w', 'd1, d0')
+    assert st['d0'][0] == 'unk', st
+    st = {'a0': ('idx', 0, 0xFE, 2, False)}
+    a._dispatch_step(st, {}, 'adda.l', '#$1000, a0')                        # full 32-bit value unknown
+    assert st['a0'] == ('addr', ('c', 0x1000), 0, ('idx', 0, None, 2, False)), st
+    st = {'d0': ('const', 0x10000)}
+    a._dispatch_step(st, {}, 'andi.w', '#$fe, d0')
+    assert st['d0'][4] is False, st
+    word = {'d0': ('idx', 0, 0xFFFF, 1, False)}
+    flags = {'kind': 'cmp', 'reg': 'd0', 'k': 8, 'size': 'l'}
+    assert a._dispatch_refine(word, flags, 'bcc', True) == word                 # full >= 8 says nothing
+    assert a._dispatch_refine(word, flags, 'bcc', False)['d0'][2] == 7          # full < 8 bounds it
+    st, flags = {}, {}
+    a._dispatch_step(st, flags, 'cmpi.w', '#$8c, $c(a2)')
+    a._dispatch_step(st, flags, 'lea.l', '$4(a2), a2')                      # keeps CCR, moves the word
+    assert not flags and not any(k.startswith('m:') for k in st), (st, flags)
+    print('test_analyze dispatch audit regressions: ok')
+
+
+def test_dispatch_movea_word_and_zero_flags():
+    a, _ = analyse_dispatch({0x200: '4e75'}, ON)
+    for src in ('#$f000', 'd0'):
+        st = {'d0': ('const', 0x1234F000)}
+        a._dispatch_step(st, {}, 'movea.w', f'{src}, a0')
+        assert st['a0'] == ('const', 0xFFFFF000), st
+        assert a._dispatch_ea(st, '(a0)')[1] == ('c', 0xFFF000), st
+    st = {}
+    a._dispatch_step(st, {}, 'movea.w', '#$7000, a0')
+    assert st['a0'] == ('const', 0x7000), st
+
+    for mnemonic, ops, wide, expected_lo in (
+        ('tst.l', 'd0', False, 0), ('tst.l', 'd0', True, 4), ('tst.w', 'd0', False, 4),
+        ('andi.l', '#$1000c, d0', False, 0), ('andi.w', '#$c, d0', False, 4),
+    ):
+        st, flags = {'d0': ('idx', 0, 12 if mnemonic != 'andi.l' else 0x1000C, 4, wide)}, {}
+        a._dispatch_step(st, flags, mnemonic, ops)
+        for branch, taken in (('bne', True), ('beq', False)):
+            refined = a._dispatch_refine(st, flags, branch, taken)
+            assert refined['d0'][1] == expected_lo, (mnemonic, wide, refined)
+    print('test_analyze dispatch MOVEA.W and sized zero flags: ok')
+
+
+def test_dispatch_slots_require_a_bound():
+    prefix = {0x200: 'e548 43fb0004 4ed1'}  # lsl.w #2,d0; lea $208(pc,d0.w),a1; jmp (a1)
+    for n, stop in ((3, 'not a slot'), (256, 'cap')):
+        code = prefix | {0x208: '6000fffe ' * n + '4e75'}
+        a, _ = analyse_dispatch(code, ON)
+        site = a.dispatch_sites[0x206]
+        assert site['status'] == 'deferred' and site['tables'][0]['stop'] == stop, site
+        assert not site['targets'] and 0x208 not in a.instructions, site
+    code = prefix | {0x208: '6000fffe ' * 3 + '4e75'}
+    a, _ = analyse_dispatch(code, dict(ON, dispatch_counts={'206': 3}))
+    assert a.dispatch_sites[0x206]['targets'] == [0x208, 0x20C, 0x210], a.dispatch_sites
+    try:
+        analyse_dispatch(code, dict(ON, dispatch_counts={'206': 4}))
+    except analyze.DispatchConfigError as error:
+        assert 'declares 4 entries but the slots table at $000208 ends after 3' in str(error), error
+    else:
+        raise AssertionError('count beyond the end of the slot array accepted')
+    a, _ = analyse_dispatch(code, dict(ON, seeds={'208': 'first_slot', '214': 'after_slots'}))
+    assert a.dispatch_sites[0x206]['targets'] == [0x208, 0x20C, 0x210], a.dispatch_sites
+    assert a.dispatch_sites[0x206]['tables'][0]['stop'] == 'code', a.dispatch_sites
+    a, _ = analyse_dispatch({0x200: '0240000c 43fb0004 4ed1', 0x20A: '6000fffe ' * 4}, ON)
+    assert a.dispatch_sites[0x208]['targets'] == [0x20A, 0x20E, 0x212, 0x216], a.dispatch_sites
+    print('test_analyze dispatch branch slots require a bound: ok')
+
+
 def check_titan_rom(path, overdrive2):
     rom = analyze.GenesisROM(path)
     expected = ('f722fc342bbd7008a743b9970e9ccaa7f2891c4b841126cb98d5dad93da45611' if overdrive2 else
@@ -605,6 +925,17 @@ if __name__ == '__main__':
     test_unreferenced_pointer_runs()
     test_link_prologue_displacements()
     test_chained_pushed_rts_targets()
+    test_dispatch_tables_are_opt_in()
+    test_dispatch_soft_stop_is_deferred_and_counts_bound_it()
+    test_dispatch_two_level_masks_bound_tables()
+    test_dispatch_unresolved_unsupported_and_ambiguous_sites()
+    test_dispatch_code_is_not_scan_evidence()
+    test_dispatch_respects_ram_code_exclusion()
+    test_dispatch_config_validation()
+    test_dispatch_guarded_memory_index_with_subtract()
+    test_dispatch_audit_regressions()
+    test_dispatch_movea_word_and_zero_flags()
+    test_dispatch_slots_require_a_bound()
     if args.overdrive:
         check_titan_rom(args.overdrive, overdrive2=False)
     if args.overdrive2:

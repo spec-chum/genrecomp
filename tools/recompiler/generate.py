@@ -2475,7 +2475,8 @@ def main():
     rom.print_info()
 
     import ramcode
-    from analyze import ExclusionConflict, UnresolvedRootError, VectorOmissionError
+    from analyze import (DispatchConfigError, DispatchConflict, ExclusionConflict, UnresolvedRootError,
+                         VectorOmissionError)
     ram_spans = ramcode.parse_ram_code(cfg, rom.size, GenerationError)
     ramcode.check_not_seeded(ram_spans, cfg, GenerationError)
     for span in ram_spans:
@@ -2485,12 +2486,12 @@ def main():
     analyzer = M68KAnalyzer(rom)
     try:
         analyzer.load_config(cfg)
-    except VectorOmissionError as error:
+    except (VectorOmissionError, DispatchConfigError) as error:
         raise GenerationError(str(error)) from error
     analyzer.excluded = [(s.source_lo, s.source_hi, s.label) for s in ram_spans]
     try:
         analyzer.analyze()
-    except (ExclusionConflict, UnresolvedRootError) as error:
+    except (ExclusionConflict, UnresolvedRootError, DispatchConfigError, DispatchConflict) as error:
         raise GenerationError(str(error)) from error
 
     # Promote existing, overlap-checked instructions to entries. Never start a

@@ -35,6 +35,8 @@ General Chaos in game. Both titles build from it unchanged.
 | `seeds` | Entry points nothing else reveals: targets of computed jumps, pointers kept in data. |
 | `offset_tables` | Dispatch tables: `count` signed entries of `size` bytes at `table`, each an offset from `base` (0 = absolute). Every target becomes an entry point. |
 | `ram_code` | Opt-in, statically declared ROM-to-work-RAM code; see below. |
+| `dispatch_tables` | Opt-in (`true`; default `false`): resolve indexed `JSR`/`JMP` through ROM tables. See [Indexed dispatch tables](#indexed-dispatch-tables-opt-in). |
+| `dispatch_counts` | `{"HEX site": count}`: bound for a dispatch site the pass reports as deferred. Needs `dispatch_tables`. |
 
 ### RAM-resident code (`ram_code`)
 
@@ -178,6 +180,60 @@ reproducible across build directories, so check behaviour (`test_capstone`), not
 The helper's `-ExpectedCommit` and `-ValidateOnly` options are test hooks; overriding the
 commit bypasses the normal source pin. Standalone validation runners construct their own
 decoders and do not use this gate.
+
+### Indexed dispatch tables (opt-in)
+
+With `"dispatch_tables": true`, discovery also resolves indirect `jsr/jmp (An)` and `jsr/jmp T(pc,Dn.w)` in
+decoded code whose target comes from ROM tables, up to three levels deep (for example a state table of pointers
+to per-object handler tables). For each site the analyzer interprets up to `$80` bytes of decoded code before it,
+joining paths at merges. It models `moveq`, `move`, `lea`, `adda.w (An),An` (entry-relative words), `adda.l #`,
+`andi`, `add Dn,Dn`, `lsl`/`asl #`, and `cmpi`/`tst` with `bcc`/`bcs`/`bhi`/`bls`/`beq`/`bne`. Calls clobber
+everything. `addi`/`subi`/`addq`/`subq.w #k` keep a bounded index only when it provably cannot wrap. A
+`cmpi.w #k,d(An)` guard followed by a conditional branch bounds that memory word, and a later `move.w d(An),Dn`
+reloads the bound. Any memory write (including `pea` and `link`), any instruction that writes `An` (decided
+from its operands, not from the value, so a reload with another unknown value counts) or any call drops the
+bound. Interrupt handlers that rewrite the word in between are not modelled. Word operations change only the low
+word: `add.w`/`lsl.w` results that may wrap are widened to the whole word, and `move.w`/`.b` of a register or
+immediate keeps the rest of the destination. A `cmpi.b` does not bound a word. A `cmpi.l` gives a lower bound
+only when the upper word is known to be zero. A word index whose every value is `$8000` or more is negative and
+is not used. A branch into the window that is not modelled (for example `jmp abs.l` or a call) makes its target
+start from an unknown state. SoR2 `$0049DC`-`$0049FA` bounds an object type to `$8C`-`$94`,
+then indexes a five-entry table with `subi.w #$8c`. It recognizes absolute longword tables, entry-relative word tables (`lea T(pc,Dn),An; adda.w (An),An`),
+base-relative word tables (`move.w T(pc,Dn),Dm; jsr T(pc,Dm)`, the `JSR` form of a compiled switch) and arrays of
+`BRA.W`/`JMP` slots.
+
+Indexes are assumed non-negative. A word access through an even base at an odd index would be an address error,
+so such indexes are taken to be even.
+
+Each table starts at the lowest index and is bounded:
+- by `andi` masks, by compares, or by a `dispatch_counts` entry;
+- by decoded code, a RAM-code source span, or another accepted table of a different shape;
+- by a sibling subtable, or by any address the same level points to;
+- for the last of three or more equally spaced siblings, by their common size;
+- for longword tables, by a value that cannot address the ROM.
+
+Leading slots of a biased base that are already code (SoR2 `$DDF0`) are skipped, and they count against the
+index bound.
+
+Every target must decode straight to a terminator or known code without splitting an instruction.
+
+An odd or undecodable entry is not a structural end. Neither is the first non-slot instruction in a
+`BRA.W`/`JMP` array, nor the scan cap. Without an index bound or a structural end, the site is
+*deferred*: nothing is accepted, and the site is reported for a `dispatch_counts` bound.
+
+Accepted targets are guesses. They get their own overlap rank, between pushed continuations and the broad scans.
+Table storage is never decoded or used as a root. Code reached only through these tables is never evidence for the
+address-load or table-base scans: on Sonic 1 its data pointers otherwise became false code roots.
+
+The generator prints every indirect site as `resolved`, `deferred`, `ambiguous` (different tables on merging paths,
+or a table starting in another table's storage), `unresolved` (no table load found) or `unsupported` (operand
+forms such as `(An,Dn)` that are not modelled). Unresolved sites still need `seeds` or `offset_tables`; at runtime an
+unregistered target is still a fatal dispatch miss.
+
+Generation fails on an invalid `dispatch_tables`/`dispatch_counts` value, or on a count for an address that is
+not a resolved indirect site. It also fails on a count that a structural end contradicts, and if accepted table
+storage is later decoded as code. Without the key, discovery and output are unchanged. Tests: the
+`test_dispatch_*` functions in `test_analyze.py` and `test_generate.py`.
 
 ### Indexed extension words
 
