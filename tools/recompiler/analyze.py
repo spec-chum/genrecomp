@@ -919,11 +919,12 @@ class M68KAnalyzer:
             return rep
         final_level = max(t['level'] for t in res['tables'])
         for t in res['tables']:
-            if count is not None and t['level'] == final_level and t['count'] < count and not (
+            consumed = t.get('slots', t['count'])
+            if count is not None and t['level'] == final_level and consumed < count and not (
                     t['count'] == 0 and t['stop'] == 'code'):
                 raise DispatchConfigError(
                     f"dispatch_counts: ${addr:06X} declares {count} entries but the {t['kind']} table at "
-                    f"${t['start']:06X} ends after {t['count']} at ${t['end']:06X} ({t['stop']})")
+                    f"${t['start']:06X} ends after {consumed} at ${t['end']:06X} ({t['stop']})")
             if (t['stop'] in self._DISPATCH_SOFT and t['end'] not in res['pointed']
                     and t['end'] not in self.instructions and rep['status'] != 'deferred'):
                 rep.update(status='deferred', reason=(
@@ -1035,7 +1036,7 @@ class M68KAnalyzer:
             elif stop == 'index bound' and final and count is not None:
                 stop = 'declared count'
             tables.append({'start': entries[0][0] if entries else s, 'end': end, 'kind': kind,
-                           'level': level, 'count': len(entries), 'stop': stop})
+                           'level': level, 'count': len(entries), 'slots': (end - s) // esz, 'stop': stop})
             values.update(t for _, t in entries)
             for e, _ in entries:
                 for w in range(e, e + esz, 2):

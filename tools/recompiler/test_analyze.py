@@ -797,6 +797,21 @@ def test_dispatch_audit_regressions():
                  0x210: '00000300 00000304 00000308 0000030c'}, 0x20C)
     assert s['targets'] == [0x300, 0x304, 0x308] and 0x30C not in a.instructions, s
 
+    # Same biased base bounded by dispatch_counts=4 (1 leading code slot + 3 table entries): resolves
+    # three targets; if the table ends before all four index slots are accounted for, it still fails.
+    biased = {0x200: '302a000c d040 d040 207b0002 4e90 4e75',
+              0x210: '00000300 00000304 00000308 0000030c'} | handlers
+    a, _ = analyse_dispatch(biased, dict(ON, dispatch_counts={'20c': 4}))
+    s = a.dispatch_sites[0x20C]
+    assert s['status'] == 'resolved' and s['targets'] == [0x300, 0x304, 0x308] and 0x30C not in a.instructions, s
+    short = biased | {0x210: '00000300 00000304 00000301'}
+    try:
+        analyse_dispatch(short, dict(ON, dispatch_counts={'20c': 4}))
+    except analyze.DispatchConfigError as error:
+        assert 'declares 4 entries' in str(error) and 'ends after 3' in str(error), error
+    else:
+        raise AssertionError('dispatch_counts accepted a biased table ending before all 4 slots')
+
     # Arithmetic rules, on the abstract interpreter directly.
     a.dispatch_tables = True
     st, fl = {'d0': ('idx', 0x8000, 0xFFFF, 2, True)}, {}
