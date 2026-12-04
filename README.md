@@ -16,7 +16,8 @@ The following games have been tested on this fork:
 
 - **Altered Beast** — Boots and plays, including RAM-resident DMA code.
 - **Fire Shark (USA)** — Boots and plays, with extended replay testing.
-- **Sonic the Hedgehog** — Tested using a patched ROM through Labyrinth Zone, including audio and H-interrupt palette effects.
+- **Sonic the Hedgehog** — Patched Labyrinth Zone fixture with a repeatable checkpoint and H-interrupt water-palette regression.
+- **Streets of Rage 2 (USA)** — Stock ROM builds with [opt-in indexed dispatch](docs/recompiler.md#indexed-dispatch-tables-opt-in). Scripted Axel and Blaze runs reach Stage 1; selected gameplay state matches GPGX with event-aligned inputs. [Video timing is not yet equivalent](docs/timing.md#streets-of-rage-2-checkpoint).
 
 The original project also supports **Jerry Glanville's Pigskin Footbrawl** and **General Chaos**, although I haven't re-tested those on this fork.
 

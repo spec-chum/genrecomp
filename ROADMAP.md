@@ -2,6 +2,7 @@
 
 ## Next
 
+- **Fix timed full-frame presentation order.** In [SoR2](docs/timing.md#streets-of-rage-2-checkpoint), drawing after a queued VBlank ISR brings the timed build back to legacy image agreement. Preserve interrupt deferral, handle masked/disabled IRQ6 and coalesced VBlanks, and keep scanline captures separate.
 - **Improve CPU/device timing.** The [timing trace and standalone H/V probe](docs/timing.md) now separate nominal instruction cycles from reference bus-refresh waits. Expand instruction coverage, validate bus/IRQ phases, and validate opt-in VDP slots and refine shared-bus contention. The Titan demos still have translation blockers before native timing comparison.
 - **Hear the audio.** The Z80 and sound chips run and mix every frame, but
   nobody has listened to a windowed run yet, and `--record` writes video only.
@@ -21,12 +22,13 @@
   them, at a large cost in code size.
 - **Validate title raster splits.** The runtime delivers scanline-granular
   level-4 H-interrupts, and the native suite checks a CRAM split in line-render
-  mode. Verify the effect during gameplay in titles that use it.
+  mode. The patched Sonic Labyrinth Zone regression checks the effect during gameplay; extend coverage to other titles.
 
 ## Deferred
 
-- Timing-exact DMA and mid-frame raster effects that depend on it. DMA
-  completes instantly today (see `docs/recomp-runtime.md`).
+- Hardware-accurate DMA and mid-frame raster effects that depend on it. DMA
+  completes immediately by default; the experimental timing modes still have limits
+  (see [runtime notes](docs/recomp-runtime.md#dma-timing-bus_finish_dma)).
 - Exact HBlank IRQ phase and hardware interrupt frame timing.
 - Recompiling the Z80. It runs on GPGX's Z80 core; it only drives audio.
 - Linux and macOS as tested platforms. CI builds on Linux; no one has

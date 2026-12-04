@@ -94,6 +94,14 @@ Unbracketed code keeps the legacy bus-driven clock and delivery behavior. Use
 `--require-timing` to enable both timing flags and fail generation on missing nominal rules.
 See [Timing validation](timing.md) for raw traces, the H/V fixture and timing limitations.
 
+**Full-frame presentation caveat:** inside a timed instruction's boundary callback,
+`genrecomp_vblank_irq()` can queue IRQ6 rather than run its handler synchronously.
+Calling `genrecomp_end_frame()` immediately can then draw from the previous sprite
+and palette state. Preserve IRQ deferral at instruction boundaries; presentation
+ordering needs a separate fix with a clear outcome when IRQ6 is masked or disabled.
+Scanline mode snapshots an already-completed active frame, so it has different
+capture semantics. See the [SoR2 timing checkpoint](timing.md#streets-of-rage-2-checkpoint).
+
 ## DMA timing (`bus_finish_dma`)
 
 The default drains DMA after a VDP write without advancing through the full

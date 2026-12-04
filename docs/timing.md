@@ -90,6 +90,47 @@ For slotted 68000-source DMA, the backend now checks that a Z80 banked or VDP ac
 
 The native `dma_timing` test uses real Z80 instructions to issue two cartridge-bank reads on either side of the trigger, then checks that a mailbox write waits until release. For a trace, run `genrecomp_test_dma_timing --z80-contention-trace` with `GENRECOMP_TIMING_TRACE` set. In the H40 fixture, the DMA command lands at tick 34,520, the in-window request at 34,635 parks at the line deadline 37,620, and the final word releases the CPU at 45,280. `z80_dma_wait` distinguishes the request timestamp from that line deadline and the later observation tick. The backend still executes the stalled read handler immediately and advances the Z80 by scanline, so these results do not establish per-cycle arbitration, data ordering within the line, or measured hardware wait states.
 
+## Streets of Rage 2 checkpoint
+
+The stock USA ROM ran scripted Stage 1 inputs as Axel and Blaze. The opt-in
+recompiler config used for the native replay smoke tests is:
+
+```json
+{
+  "code_ranges": [],
+  "dispatch_tables": true,
+  "dispatch_counts": {"017864": 9, "021FF8": 7, "02204E": 6, "022102": 7, "022F94": 7}
+}
+```
+
+The four counts starting at `$021FF8` and above bound branch-slot arrays whose
+ends cannot be inferred safely. With these counts, all 50 indirect sites resolve.
+
+When the inputs are aligned to the end of the scripted walk-in, sampled player position, state,
+health, score and enemy spawn/despawn events match GPGX over 2,402 samples per
+character. The legacy frame captures match at 769/801 (Axel) and 766/801 (Blaze).
+This is a bounded gameplay comparison, not full-game, audio or hardware validation.
+
+In a separate no-input startup check, the first intro transition occurs at
+presented frame 156 in GPGX, 35 in legacy native, and 153 in native with
+`--instrument-timing --instrument-call-timing`. Enabling VDP timing alone leaves
+it at 35. The flags cover most of the startup offset, not all CPU timings.
+
+The timed full-frame renderer can draw before the VBlank ISR updates the VDP.
+`bus_insn_drain()` delivers the callback with IRQs deferred; the callback requests
+IRQ6 and calls `genrecomp_end_frame()` before the queued IRQ runs. In a 301-frame
+Axel probe, all 187 mismatched timed captures had IRQ6 still pending at draw time.
+A scratch host that drew after normal IRQ6 service improved exact RGB matches
+from 114/301 to 292/301 (legacy: 291/301), with identical event traces between the
+two timed runs. This was a proof of ordering, not a runtime fix. Do not force IRQ
+service early or apply a fixed shift to this path: some frames already service
+IRQ6 before drawing.
+
+Scanline capture has a separate labeling difference: it captures the active frame
+that just ended, while the reference host associates its capture with the VBlank
+that preceded that frame. Comparing the correct neighbors yielded 296/300 timed
+scanline matches. That offset is for comparing captures, not shifting guest input.
+
 ## Overdrive checkpoint
 
 At `9faec02`, the PAL hardware build of *Overdrive* and PAL *Overdrive 2* both ran 600 reference frames and produced repeatable bounded traces. Neither produced a native build. The initial decode overlaps were `$000242` and `$0003E6`, respectively. *Overdrive 2* also uses the SSF mapper; its bank-switching support is deferred.
