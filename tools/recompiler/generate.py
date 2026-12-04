@@ -877,10 +877,12 @@ class M68KTranslator:
             if size == 16:
                 write_stmt = f'm68k_write16_predec({dst_reg}, _mv);'
             else:
-                # 68000 MOVE.L <ea>,-(An) writes the low word first: an odd An faults at An-2
-                # with An unchanged (verified in SST MOVE.l 108/108 and WinUAE op_2100).
+                # 68000 MOVE.L <ea>,-(An) writes the low word (An-2) first, then the high word
+                # (An-4): an odd An faults at An-2 with An unchanged (verified in SST MOVE.l 108/108 and
+                # WinUAE op_2100; ordered bus beats checked against SST aligned vectors).
                 write_stmt = (f'if (g_m68k.a[{dst_reg}] & 1u) {{ m68k_address_error(g_m68k.a[{dst_reg}] - 2u, false, false); }} '
-                              f'g_m68k.a[{dst_reg}] -= 4u; bus_write32(g_m68k.a[{dst_reg}], _mv);')
+                              f'g_m68k.a[{dst_reg}] -= 4u; bus_write16(g_m68k.a[{dst_reg}] + 2u, (uint16_t)_mv); '
+                              f'bus_write16(g_m68k.a[{dst_reg}], (uint16_t)(_mv >> 16));')
         else:
             write_stmt = f'm68k_write{size}({self._ea_addr(ops[1])}, _mv);'
         if ccr_after:
