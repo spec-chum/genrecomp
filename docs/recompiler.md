@@ -186,7 +186,7 @@ decoders and do not use this gate.
 With `"dispatch_tables": true`, discovery also resolves indirect `jsr/jmp (An)` and `jsr/jmp T(pc,Dn.w)` in
 decoded code whose target comes from ROM tables, up to three levels deep (for example a state table of pointers
 to per-object handler tables). For each site the analyzer interprets up to `$80` bytes of decoded code before it,
-joining paths at merges. It models `moveq`, `move`, `lea`, `adda.w (An),An` (entry-relative words), `adda.l #`,
+joining paths at merges. It models `moveq`, `clr.w`/`.l`, `move`, `ext.w`/`.l`, `lea`, `adda.w (An),An` (entry-relative words), `adda.l #`,
 `andi`, `add Dn,Dn`, `lsl`/`asl #`, and `cmpi`/`tst` with `bcc`/`bcs`/`bhi`/`bls`/`beq`/`bne`. Calls clobber
 everything. `addi`/`subi`/`addq`/`subq.w #k` keep a bounded index only when it provably cannot wrap. A
 `cmpi.w #k,d(An)` guard followed by a conditional branch bounds that memory word, and a later `move.w d(An),Dn`

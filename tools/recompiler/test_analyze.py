@@ -874,6 +874,79 @@ def test_dispatch_slots_require_a_bound():
     print('test_analyze dispatch branch slots require a bound: ok')
 
 
+def test_dispatch_clr_w_move_b_and_ext():
+    # clr.w d0; move.b $c(a0),d0; cmpi.w #3,d0; bhi.s $216; add.w d0,d0; lea $218(pc,d0.w),a1; adda.w (a1),a1; jmp (a1); rts
+    rel16 = {0x218: '00e800e8 00e800e8 00e8ffff', 0x300: '4e75' * 6}
+    a, _ = analyse_dispatch({0x200: '4240 1028000c 0c400003 620a d040 43fb0008 d2d1 4ed1 4e75'} | rel16, ON)
+    site = a.dispatch_sites[0x214]
+    assert site['status'] == 'resolved' and site['targets'] == [0x300, 0x302, 0x304, 0x306], site
+    assert site['tables'][0]['stop'] == 'index bound' and 0x308 not in a.instructions, site
+    # Without clr.w, move.b leaves d0 unknown so cmpi.w cannot bound it and the site is deferred.
+    a, _ = analyse_dispatch({0x200: '4e71 1028000c 0c400003 620a d040 43fb0008 d2d1 4ed1 4e75'} | rel16, ON)
+    assert a.dispatch_sites[0x214]['status'] == 'deferred' and 0x300 not in a.instructions, a.dispatch_sites[0x214]
+
+    # move.b $c(a0),d0; ext.w d0; cmpi.w #3,d0; bhi.s $216; ext.l d0; lsl.l #2,d0; movea.l $218(pc,d0.l),a1; jmp (a1); rts
+    abs32 = {0x218: '00000300 00000304 00000308 0000030c 00000310 00000301', 0x300: '4e754e71' * 6}
+    a, _ = analyse_dispatch({0x200: '1028000c 4880 0c400003 620a 48c0 e588 227b0806 4ed1 4e75'} | abs32, ON)
+    site = a.dispatch_sites[0x214]
+    assert site['status'] == 'resolved' and site['targets'] == [0x300, 0x304, 0x308, 0x30C], site
+    assert site['tables'][0]['stop'] == 'index bound' and 0x310 not in a.instructions, site
+    # Without ext.l, the upper word is unknown so d0.l is unbounded and the odd stop defers the site.
+    a, _ = analyse_dispatch({0x200: '1028000c 4880 0c400003 620a 4e71 e548 227b0806 4ed1 4e75'} | abs32, ON)
+    assert a.dispatch_sites[0x214]['status'] == 'deferred' and 0x310 not in a.instructions, a.dispatch_sites[0x214]
+
+    # Direct abstract-interpreter checks for clr.w, move.b, ext.w and ext.l.
+    st = {'d0': ('const', 0x12345678)}
+    a._dispatch_step(st, {}, 'clr.w', 'd0')
+    assert st['d0'] == ('const', 0x12340000), st
+    a._dispatch_step(st, {}, 'move.b', '(a0), d0')
+    assert st['d0'] == ('idx', 0, 0xFF, 1, False), st
+
+    st = {'d0': analyze._UNK}
+    a._dispatch_step(st, {}, 'clr.w', 'd0')
+    assert st['d0'] == ('idx', 0, 0, 1, False), st
+    a._dispatch_step(st, {}, 'move.b', '#$5, d0')
+    assert st['d0'] == ('idx', 5, 5, 1, False), st
+
+    st = {'d0': ('const', 0x12340080)}
+    a._dispatch_step(st, {}, 'ext.w', 'd0')
+    assert st['d0'] == ('const', 0x1234FF80), st
+    st = {'d0': ('idx', 0, 0x7F, 1, False)}
+    a._dispatch_step(st, {}, 'ext.w', 'd0')
+    assert st['d0'] == ('idx', 0, 0x7F, 1, False), st
+    st = {'d0': ('idx', 0x80, 0xFF, 1, True)}
+    a._dispatch_step(st, {}, 'ext.w', 'd0')
+    assert st['d0'] == analyze._UNK, st
+    st, fl = {'d0': analyze._UNK}, {}
+    a._dispatch_step(st, fl, 'ext.w', 'd0')
+    assert st['d0'] == ('idx', 0, 0xFFFF, 1, False) and fl == {'kind': 'zero', 'reg': 'd0', 'size': 'w'}, (st, fl)
+
+    st = {'d0': ('const', 0x00008000)}
+    a._dispatch_step(st, {}, 'ext.l', 'd0')
+    assert st['d0'] == ('const', 0xFFFF8000), st
+    st, fl = {'d0': ('idx', 0, 0x10, 2, False)}, {}
+    a._dispatch_step(st, fl, 'ext.l', 'd0')
+    assert st['d0'] == ('idx', 0, 0x10, 2, True) and fl == {'kind': 'zero', 'reg': 'd0', 'size': 'l'}, (st, fl)
+    assert a._dispatch_refine(st, fl, 'bne', True)['d0'][1] == 2
+    st = {'d0': ('idx', 0, 0xFFFF, 2, False)}
+    a._dispatch_step(st, {}, 'ext.l', 'd0')
+    assert st['d0'] == ('idx', 0, None, 2, False), st
+    st = {'d0': ('idx', 4, 0x1000C, 4, True)}
+    a._dispatch_step(st, {}, 'ext.l', 'd0')
+    assert st['d0'] == ('idx', 0, None, 4, False), st
+    st = {'d0': ('idx', 0x8000, 0xFFFF, 2, False)}
+    a._dispatch_step(st, {}, 'ext.l', 'd0')
+    assert st['d0'] == analyze._UNK, st
+
+    # Regression: $00010000 passes cmpi.l #4,d0 then ext.l turns it into 0; the first target ($300) must not be dropped.
+    wrap = {0x200: '02800001000c 0c8000000004 6508 48c0 227b0806 4ed1 4e75',
+            0x218: '00000300 00000304 00000308 0000030c ffffffff', 0x300: '4e754e71' * 4}
+    a, _ = analyse_dispatch(wrap, ON)
+    site = a.dispatch_sites[0x214]
+    assert site['status'] == 'resolved' and site['targets'] == [0x300, 0x304, 0x308, 0x30C], site
+    print('test_analyze dispatch CLR.W + MOVE.B and EXT: ok')
+
+
 def check_titan_rom(path, overdrive2):
     rom = analyze.GenesisROM(path)
     expected = ('f722fc342bbd7008a743b9970e9ccaa7f2891c4b841126cb98d5dad93da45611' if overdrive2 else
@@ -936,6 +1009,7 @@ if __name__ == '__main__':
     test_dispatch_audit_regressions()
     test_dispatch_movea_word_and_zero_flags()
     test_dispatch_slots_require_a_bound()
+    test_dispatch_clr_w_move_b_and_ext()
     if args.overdrive:
         check_titan_rom(args.overdrive, overdrive2=False)
     if args.overdrive2:

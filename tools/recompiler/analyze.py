@@ -397,25 +397,42 @@ def _join(a, b):
     return out
 
 
+def _upper_word_zero(value):
+    return ((value[0] == 'const' and not value[1] & 0xFFFF0000)
+            or (value[0] == 'idx' and value[4] and value[2] is not None and value[2] <= 0xFFFF))
+
+
+def _byte_dest_zero(old):
+    """Return (bits_15_8_zero, bits_31_16_zero) for a MOVE.B destination register."""
+    if old[0] == 'const':
+        return not (old[1] & 0xFF00), not (old[1] & 0xFFFF0000)
+    if old[0] == 'idx' and old[2] is not None and old[2] <= 0xFF:
+        return True, old[4]
+    return False, False
+
+
 def _narrow_move(value, old, size):
     """MOVE.W/.B into a data register: only the low word/byte changes; the rest keeps its old value."""
     value = _as_index(value)
     if size == 'b':
-        if old != ('const', 0):
+        hi_byte_zero, upper_zero = _byte_dest_zero(old)
+        if not hi_byte_zero:
             return _UNK
         if value[0] == 'const':
-            return ('const', value[1] & 0xFF)
+            v = value[1] & 0xFF
+            if old[0] == 'const':
+                return ('const', (old[1] & 0xFFFFFF00) | v)
+            return ('idx', v, v, 1, upper_zero)
         if value[0] == 'idx' and value[2] is not None and value[2] <= 0xFF:
-            return ('idx', value[1], value[2], value[3], True)
-        return _UNK
+            return ('idx', value[1], value[2], value[3], upper_zero)
+        return ('idx', 0, 0xFF, 1, upper_zero)
     if value[0] == 'const':
         v = value[1] & 0xFFFF
         if old[0] == 'const':
             return ('const', (old[1] & 0xFFFF0000) | v)
-        return ('idx', v, v, 1, old[0] == 'idx' and old[4])
+        return ('idx', v, v, 1, _upper_word_zero(old))
     if value[0] == 'idx' and value[2] is not None and value[2] <= 0xFFFF:
-        upper_zero = (old[0] == 'const' and not old[1] & 0xFFFF0000) or (old[0] == 'idx' and old[4])
-        return ('idx', value[1], value[2], value[3], upper_zero)
+        return ('idx', value[1], value[2], value[3], _upper_word_zero(old))
     return _UNK
 
 
@@ -1262,8 +1279,38 @@ class M68KAnalyzer:
         value = _UNK
         if base == 'moveq':
             value = ('const', _imm(src[1:]))
-        elif base == 'clr' and dst in _DREGS and size == 'l':
-            value = ('const', 0)
+        elif base == 'clr' and dst in _DREGS and size in ('w', 'l'):
+            if size == 'l':
+                value = ('const', 0)
+            else:
+                old = st.get(dst, _UNK)
+                value = (('const', old[1] & 0xFFFF0000) if old[0] == 'const'
+                         else ('idx', 0, 0, 1, _upper_word_zero(old)))
+        elif base == 'ext' and dst in _DREGS and size in ('w', 'l'):
+            cur = _as_index(st.get(dst, _UNK))
+            if size == 'w':
+                if cur[0] == 'const':
+                    b = cur[1] & 0xFF
+                    w = (b | 0xFF00) if b & 0x80 else b
+                    value = ('const', (cur[1] & 0xFFFF0000) | w)
+                elif cur[0] == 'idx' and cur[2] is not None and cur[2] <= 0x7F:
+                    value = ('idx', cur[1], cur[2], cur[3], _upper_word_zero(cur))
+                elif not (cur[0] == 'idx' and cur[1] > 0x7F and cur[2] is not None and cur[2] <= 0xFF):
+                    # Sign-extended byte: non-negative paths are 0..$7F, without inventing a hard bound of 128.
+                    value = ('idx', 0, 0xFFFF, 1, False)
+            else:
+                if cur[0] == 'const':
+                    w = cur[1] & 0xFFFF
+                    value = ('const', (w | 0xFFFF0000) if w & 0x8000 else w)
+                elif cur[0] == 'idx':
+                    if cur[2] is not None and cur[2] <= 0x7FFF:
+                        value = ('idx', cur[1], cur[2], cur[3], True)
+                    elif cur[2] is not None and cur[2] <= 0xFFFF:
+                        if cur[1] <= 0x7FFF:
+                            value = ('idx', cur[1], None, cur[3], False)
+                    elif cur[3] <= 0x8000:
+                        # Range may cross a 16-bit boundary (e.g. $10000 -> 0): drop any 32-bit lower bound.
+                        value = ('idx', 0, None, cur[3], False)
         elif base == 'move' and size == 'w' and dst in _DREGS and st.get('m:' + src, _UNK)[0] == 'idx':
             value = st['m:' + src]   # reload of a compared memory word
         elif base in ('move', 'movea') and dst in _REGS:
@@ -1282,8 +1329,10 @@ class M68KAnalyzer:
                     value = ('load', 'word', ea)
                 elif size == 'w' and dst in _DREGS:
                     value = ('idx', 0, 0xFFFF, 1, False)
-                elif size == 'b' and dst in _DREGS and st.get(dst) == ('const', 0):
-                    value = ('idx', 0, 0xFF, 1, True)
+                elif size == 'b' and dst in _DREGS:
+                    hi_byte_zero, upper_zero = _byte_dest_zero(st.get(dst, _UNK))
+                    if hi_byte_zero:
+                        value = ('idx', 0, 0xFF, 1, upper_zero)
             if base == 'movea' and size == 'w':
                 if value[0] == 'const':
                     word = value[1] & 0xFFFF
@@ -1337,8 +1386,8 @@ class M68KAnalyzer:
                          else (c & 0xFFFF0000) | ((c << shift) & 0xFFFF))
             elif shift is not None:
                 value = ('idx', 0, None, 1 << shift, False)   # unknown, but a multiple of 2**shift
-        if base in ('move', 'moveq', 'clr', 'andi', 'and', 'add', 'addi', 'addq', 'sub', 'subi', 'subq', 'lsl',
-                    'asl') and dst in _DREGS:
+        if base in ('move', 'moveq', 'clr', 'ext', 'andi', 'and', 'add', 'addi', 'addq', 'sub', 'subi', 'subq',
+                    'lsl', 'asl') and dst in _DREGS:
             flags.update(kind='zero', reg=dst, size='l' if base == 'moveq' else size)
         for reg in _registers_in(dst) | (_registers_in(src) if base == 'exg' else set()):
             st[reg] = _UNK
