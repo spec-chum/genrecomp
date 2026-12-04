@@ -520,6 +520,85 @@ static void check_fifo_visibility(void)
 }
 #endif
 
+static uint8_t s_defer_irq_seen;
+static void irq6_touch_dst_byte(void)
+{
+    snap(&irq);
+    s_defer_irq_seen = *cell(DST);
+    *cell(DST) |= 0x80u;
+}
+static bool s_defer_fault_flag;
+static void fn_defer_fault_handler(void)
+{
+    s_defer_fault_flag = g_m68k.insn_defer;
+    g_m68k.a[7] += 8u;
+    m68k_rte();
+}
+static void fn_defer_fault_body(void)
+{
+    m68k_insn_defer_begin();
+    m68k_insn_meta(0x1002u, 0x3010u);
+    (void)m68k_read16(DST + 1u);
+    m68k_insn_defer_end();
+}
+static void fn_defer_fault_resume(void)
+{
+    g_m68k.d[3] = 0x42u;
+}
+
+static void check_default_insn_defer(void)
+{
+    /* 1. RMW across a real VBlank crossing: bus accounting runs on beat 2, delivery waits until m68k_insn_defer_end().
+     */
+    scenario = "default-defer-rmw";
+    reset_world();
+    func_table_register(0x300, irq6_touch_dst_byte);
+    bus_set_vblank_callback(vblank_cb);
+    cb_irq_request = 1;
+    *cell(DST) = 0x00u;
+    s_defer_irq_seen = 0xFFu;
+    arm_beat(2); /* beat 1 (read8) stays in active display; beat 2 (write8) crosses VBlank */
+    m68k_insn_defer_begin();
+    uint8_t v = bus_read8(DST);
+    bus_write8(DST, (uint8_t)(v | 0x01u));
+    CHECK(vb.hits == 0 && irq.hits == 0); /* deferred until instruction completes */
+    CHECK((status & 0x08) != 0);          /* bus accounting ran normally on beat 2 */
+    CHECK(*cell(DST) == 0x01u);           /* write completed before IRQ6 */
+    m68k_insn_defer_end();
+    CHECK(vb.hits == 1 && irq.hits == 1);
+    CHECK(s_defer_irq_seen == 0x01u && *cell(DST) == 0x81u); /* no lost update */
+    CHECK(!g_m68k.insn_defer);
+
+    /* 2. Pending IRQ6 masked at SR=$2700 delivers immediately when SR unmask completes (no extra bus beat). */
+    scenario = "default-defer-sr-unmask";
+    reset_world();
+    func_table_register(0x300, irq6_touch_dst_byte);
+    m68k_set_sr(0x2700u);
+    *cell(DST) = 0x00u;
+    recomp_m68k_interrupt(6);
+    CHECK(irq.hits == 0 && g_m68k_irq_pending == 6);
+    unsigned beats_before = data_beats;
+    m68k_insn_defer_begin();
+    m68k_set_sr(0x2000u);
+    m68k_insn_defer_end();
+    CHECK(irq.hits == 1 && *cell(DST) == 0x80u && data_beats == beats_before);
+    CHECK(!g_m68k.insn_defer && g_m68k_irq_pending == 0);
+
+    /* 3. Address error inside m68k_insn_defer_begin() clears insn_defer so later delivery works. */
+    scenario = "default-defer-fault";
+    reset_world();
+    func_table_register(0x300, irq6_touch_dst_byte);
+    func_table_register(0x1000, fn_defer_fault_body);
+    func_table_register(0x0800, fn_defer_fault_handler);
+    func_table_register(0x1002, fn_defer_fault_resume);
+    s_defer_fault_flag = true;
+    *cell(DST) = 0x00u;
+    CHECK(func_table_call(0x1000));
+    CHECK(!s_defer_fault_flag && !g_m68k.insn_defer && g_m68k.d[3] == 0x42u);
+    recomp_m68k_interrupt(6);
+    CHECK(irq.hits == 1 && *cell(DST) == 0x80u);
+}
+
 int main(void)
 {
     install(0x00);
@@ -682,6 +761,7 @@ int main(void)
     CHECK(re_alias_hit == 1 && re_resume_lpc == 0x11001006u); /* frame then falls off to the caller */
     CHECK(re_cb_seq < re_dest_seq && re_dest_seq < re_alias_seq);
 
+    check_default_insn_defer();
     check_hv_phase();
     check_fifo_stalls(false);
     check_fifo_stalls(true);

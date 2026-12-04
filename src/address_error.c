@@ -50,7 +50,8 @@ _Noreturn void m68k_address_error(uint32_t address, bool read, bool program_spac
         fatal("too many pending vector-3 frames", address);
 
     g_m68k.insn_live = false; /* already charged beats stand; no completion charge or drain */
-    g_m68k_bus_critical++;    /* ends right before the unwind: no bus access follows it */
+    g_m68k.insn_defer = false;
+    g_m68k_bus_critical++; /* ends right before the unwind: no bus access follows it */
     uint16_t old_sr = m68k_get_sr();
     uint8_t old_mask = g_m68k.int_mask;
     /* The SSP the stack will start from: A7 if already supervisor, else the saved bank. */
@@ -127,6 +128,8 @@ static void rte_vector3(bool checked_fetch, uint32_t stacked_pc)
         m68k_insn_meta(stacked_pc, 0x4e73u);
         m68k_address_error(pc, true, true);
     }
+    if (g_m68k.insn_defer)
+        m68k_insn_defer_end();
     func_table_tail_checked(pc, "unresolved address-error RTE continuation");
 }
 
@@ -140,6 +143,8 @@ static bool sync_exception(uint8_t vector, uint32_t stacked_pc, uint32_t inline_
 {
     if (!func_table_can_unwind())
         sync_exception_fail("no dispatch activation", stacked_pc);
+    bool from_insn = g_m68k.insn_defer;
+    g_m68k.insn_defer = false;
     uint32_t sp = g_m68k.flag_S ? g_m68k.a[7] : g_m68k.ssp;
     if (sp & 1u)
         sync_exception_fail("odd SSP during exception entry", sp);
@@ -170,9 +175,11 @@ static bool sync_exception(uint8_t vector, uint32_t stacked_pc, uint32_t inline_
     if (pc & 1u)
         sync_exception_fail("odd RTE continuation", pc);
     bool dispatch = pc != inline_pc && pc != retry_pc;
+    g_m68k_bus_critical--;
+    if (dispatch || from_insn)
+        m68k_insn_defer_end();
     if (dispatch)
         func_table_tail_checked(pc, "unresolved synchronous RTE continuation");
-    g_m68k_bus_critical--;
     return dispatch;
 }
 
@@ -198,7 +205,10 @@ static void rte_dispatch(bool checked_fetch, uint32_t stacked_pc)
         !func_table_rte_anchor_claimed())
         fatal("vector-3 RTE outside the activation that owns the frame", sp);
     if (func_table_rte_begin() == FUNC_TABLE_RTE_ADAPTER)
+    {
+        g_m68k.insn_defer = false;
         return; /* the adapter/host takes it from here */
+    }
     /* Generated code checks privilege first. Never pop a user stack into SSP if a caller did not. */
     if (!g_m68k.flag_S)
         fatal("RTE executed in user mode", sp);
@@ -228,6 +238,10 @@ static void rte_dispatch(bool checked_fetch, uint32_t stacked_pc)
         m68k_insn_meta(stacked_pc, 0x4e73u);
         m68k_address_error(pc, true, true);
     }
+    if (pop && g_m68k.insn_defer)
+        m68k_insn_defer_end();
+    else
+        g_m68k.insn_defer = false;
     func_table_rte_apply(target, pc);
 }
 

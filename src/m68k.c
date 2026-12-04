@@ -88,6 +88,7 @@ void recomp_m68k_exception(uint8_t vector)
     /* Dispatch to the handler function. Its RTE at this A7 returns here without
      * popping (see func_table_call_interrupt), so we clean up the exception
      * frame we pushed above. */
+    g_m68k.insn_defer = false;
     func_table_call_interrupt(handler_addr);
 
     /* Pop the exception frame: SR (word) then PC (long) */
@@ -101,6 +102,7 @@ void recomp_m68k_exception(uint8_t vector)
 }
 
 uint8_t g_m68k_irq_pending; /* highest requested level not yet taken */
+m68k_delivery_fn_t g_m68k_deliver_boundary;
 m68k_irq_trace_fn_t g_m68k_irq_trace;
 
 /* Shared by every delivery path: levels 1-6 need level > SR mask, level 7 is non-maskable (taken even at
@@ -115,18 +117,25 @@ void recomp_m68k_deliver_irq(uint8_t level)
     /* Queue requests during an instruction, while the boundary callback runs, or inside an
      * exception-frame critical section (half-built or half-popped frame). The highest level is kept;
      * the bus clock or instruction boundary delivers it once the section has ended. */
-    if (g_m68k.insn_live || g_m68k.irq_deferred || g_m68k_bus_critical)
+    if (g_m68k.insn_live || g_m68k.insn_defer || g_m68k.irq_deferred || g_m68k_bus_critical)
     {
         if (level > g_m68k_irq_pending)
             g_m68k_irq_pending = level;
+        m68k_delivery_fn_t fn = g_m68k_deliver_boundary ? g_m68k_deliver_boundary : recomp_m68k_deliver_boundary;
+        if (g_m68k_irq_pending)
+            g_m68k.deliver_on_unmask = fn;
+        if (recomp_m68k_irq_eligible(g_m68k_irq_pending))
+            g_m68k.deliver_boundary = fn;
         return;
     }
     /* Masked (SR I2-I0 >= level, level 7 excepted): remember it; the bus
-     * clock takes it as soon as the mask drops, like the hardware does. */
+     * clock or instruction boundary takes it as soon as the mask drops. */
     if (!recomp_m68k_irq_eligible(level))
     {
         if (level > g_m68k_irq_pending)
             g_m68k_irq_pending = level;
+        if (g_m68k_irq_pending)
+            g_m68k.deliver_on_unmask = g_m68k_deliver_boundary ? g_m68k_deliver_boundary : recomp_m68k_deliver_boundary;
         return;
     }
     if (g_m68k_irq_pending <= level)
@@ -143,7 +152,26 @@ void recomp_m68k_deliver_irq(uint8_t level)
     g_m68k.flag_T = false;
     g_m68k.int_mask = level;
     func_table_call_interrupt(bus_read32((uint32_t)(24 + level) * 4));
+    m68k_delivery_fn_t boundary = g_m68k.deliver_boundary;
+    m68k_delivery_fn_t on_unmask = g_m68k.deliver_on_unmask;
     g_m68k = saved;
+    g_m68k.deliver_boundary = boundary;
+    g_m68k.deliver_on_unmask = on_unmask;
+}
+
+void recomp_m68k_deliver_boundary(void)
+{
+    if (g_m68k.insn_live || g_m68k.insn_defer || g_m68k.irq_deferred || g_m68k_bus_critical)
+        return;
+    if (g_m68k_deliver_boundary)
+    {
+        g_m68k_deliver_boundary();
+        return;
+    }
+    if (recomp_m68k_irq_eligible(g_m68k_irq_pending))
+        recomp_m68k_deliver_irq(g_m68k_irq_pending);
+    g_m68k.deliver_on_unmask = g_m68k_irq_pending ? recomp_m68k_deliver_boundary : NULL;
+    g_m68k.deliver_boundary = recomp_m68k_irq_eligible(g_m68k_irq_pending) ? recomp_m68k_deliver_boundary : NULL;
 }
 
 void recomp_m68k_interrupt(uint8_t level)

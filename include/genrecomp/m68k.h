@@ -55,8 +55,11 @@ typedef struct M68kContext
     int64_t target_cycles;
 
     M68kInsnMeta insn;
-    bool insn_live;    /* Opt-in interval: deliver guest events at its boundary. */
-    bool irq_deferred; /* Boundary callback may request, but not immediately take, IRQs. */
+    bool insn_live;                  /* Opt-in interval: deliver guest events at its boundary. */
+    bool insn_defer;                 /* Default generated instruction: defer guest delivery until completion. */
+    bool irq_deferred;               /* Boundary callback may request, but not immediately take, IRQs. */
+    void (*deliver_boundary)(void);  /* Non-NULL when a deferred VBlank/IRQ needs instruction-end delivery. */
+    void (*deliver_on_unmask)(void); /* Non-NULL when a masked IRQ is held pending until SR lowers int_mask. */
 } M68kContext;
 
 extern M68kContext g_m68k;
@@ -127,7 +130,10 @@ static inline void m68k_set_sr(uint16_t sr)
     m68k_set_supervisor((sr & 0x2000) != 0);
     m68k_set_ccr((uint8_t)sr);
     g_m68k.flag_T = (sr & 0x8000) != 0;
-    g_m68k.int_mask = (uint8_t)((sr >> 8) & 0x07);
+    uint8_t new_mask = (uint8_t)((sr >> 8) & 0x07);
+    if (new_mask < g_m68k.int_mask && g_m68k.deliver_on_unmask)
+        g_m68k.deliver_boundary = g_m68k.deliver_on_unmask;
+    g_m68k.int_mask = new_mask;
 }
 
 /* ================================================================
@@ -1358,5 +1364,21 @@ typedef enum
 typedef void (*m68k_irq_trace_fn_t)(m68k_irq_trace_t kind, uint8_t level);
 extern m68k_irq_trace_fn_t g_m68k_irq_trace;
 bool recomp_m68k_irq_eligible(uint8_t level); /* 1-6: level > SR mask; 7: always; 0: never */
+
+/* Default instruction-boundary deferral: fast-path inline flag with slow-path delivery hook.
+ * Lives in M68kContext so standalone harnesses that define only g_m68k need no extra symbols.
+ * Macros avoid two real call frames per bus instruction in -O0 builds. */
+typedef void (*m68k_delivery_fn_t)(void);
+extern m68k_delivery_fn_t g_m68k_deliver_boundary;
+void recomp_m68k_deliver_boundary(void);
+
+#define m68k_insn_defer_begin() (g_m68k.insn_defer = true)
+#define m68k_insn_defer_end()                                                                                          \
+    do                                                                                                                 \
+    {                                                                                                                  \
+        g_m68k.insn_defer = false;                                                                                     \
+        if (g_m68k.deliver_boundary)                                                                                   \
+            g_m68k.deliver_boundary();                                                                                 \
+    } while (0)
 
 #endif /* GENRECOMP_M68K_H */

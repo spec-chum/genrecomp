@@ -204,6 +204,9 @@ class M68KTranslator:
                 advance = f'bus_insn_advance({leading}u); ' if leading else ''
                 c_code = (f'{self._insn_begin(addr)}{advance}{c_code} '
                           f'bus_insn_end({self._logical_pc(next_pc)}, {total - 4 * beats - leading}u);')
+        if (not re.search(r'\b(?:bus_insn_begin|func_table_(?:jsr|rts)|m68k_rte_checked|m68k_insn_defer_begin)\(', c_code)
+                and re.search(r'\b(?:bus_(?:read|write)|m68k_(?:read|write)|m68k_sync_exception\()', c_code)):
+            c_code = f'm68k_insn_defer_begin(); {c_code} m68k_insn_defer_end();'
         if (self.require_timing and not re.search(r'\bbus_insn_begin\(|\bfunc_table_(?:jsr|rts)_timed', c_code)
                 and not self._is_abort_only_timed_op(addr, raw_bytes)):
             raise TranslationError(addr, mnemonic, op_str, raw_bytes, 'no nominal timing rule (--require-timing)')
@@ -453,14 +456,14 @@ class M68KTranslator:
             # handler owner resumes its faulting dispatch frame. Consuming a return anchor returns
             # (or unwinds) to that activation's C caller; a subroutine's expected return does too.
             # Any other RTE pops SR/PC and tails there. Unresolved or unsafe cases are fatal.
-            return self._privilege_guard(addr, f'{{ m68k_rte_checked({self._logical_pc(addr + 2)}); return; }}') + ' /* RTE */'
+            return self._privilege_guard(addr, f'{{ m68k_insn_defer_begin(); m68k_rte_checked({self._logical_pc(addr + 2)}); return; }}') + ' /* RTE */'
         if mnemonic == 'rtr':
             finish = (f'm68k_set_ccr((uint8_t)_sr); '
                       f'func_table_rts_checked({self._logical_pc(addr + 2)}, 0x4E77u); return;')
             if self.checked_access:
                 meta = self._address_error_meta(addr, 0x4E77, 2)
-                return f'{{ {meta} uint16_t _sr = m68k_read16_postinc(7); {finish} }}'
-            return f'{{ uint16_t _sr = bus_read16(g_m68k.a[7]); g_m68k.a[7] += 2; {finish} }}'
+                return f'{{ m68k_insn_defer_begin(); {meta} uint16_t _sr = m68k_read16_postinc(7); {finish} }}'
+            return f'{{ m68k_insn_defer_begin(); uint16_t _sr = bus_read16(g_m68k.a[7]); g_m68k.a[7] += 2; {finish} }}'
 
         # Conditional branches
         for cc_suffix, cc_macro in self.CC_MAP.items():
@@ -2035,8 +2038,11 @@ class M68KTranslator:
         pc = self._logical_pc(f'0x{addr:08X}u')
         next_pc = self._logical_pc(f'0x{self._ret:08X}u')
         trace = f'{self._trace_call(addr)} ' if self.trace_timing else ''
+        if ('m68k_rte_checked(' not in statement
+                and ('m68k_set_sr(' in statement or re.search(r'\b(?:bus_(?:read|write)|m68k_(?:read|write))', statement))):
+            statement = f'm68k_insn_defer_begin(); {statement} m68k_insn_defer_end();'
         return (f'for (;;) {{ {trace}if (!g_m68k.flag_S) {{ '
-                f'if (m68k_sync_privilege({pc}, {next_pc})) {{ return; }} '
+                f'm68k_insn_defer_begin(); if (m68k_sync_privilege({pc}, {next_pc})) {{ return; }} '
                 f'if (g_m68k.pc == {pc}) {{ continue; }} }} else {{ {statement} }} break; }}')
 
     def _gen_move_sr(self, ops, addr, raw_bytes=b''):

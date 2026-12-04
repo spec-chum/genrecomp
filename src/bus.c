@@ -65,9 +65,12 @@ static bool s_vblank_deferred;
  * recompiled CPU owns this latch and checks IE1 at its delivery boundaries. */
 static bool s_hint_pending;
 
+static void bus_deliver_deferred(void);
+
 void bus_set_vblank_callback(bus_vblank_callback_t cb)
 {
     s_vblank_cb = cb;
+    g_m68k_deliver_boundary = bus_deliver_deferred;
 }
 
 static uint32_t s_last_addr; /* previous access, for the warning below */
@@ -81,7 +84,8 @@ static uint32_t s_boundary_pc;
 /* The bus clock may start a guest delivery only outside the accounting loop and only when none of these hold. */
 static bool bus_can_deliver(void)
 {
-    return !s_delivering && !g_m68k_bus_critical && !g_m68k.insn_live && !g_m68k.irq_deferred && !s_insn_draining;
+    return !s_delivering && !g_m68k_bus_critical && !g_m68k.insn_live && !g_m68k.insn_defer && !g_m68k.irq_deferred &&
+           !s_insn_draining;
 }
 
 /* Keep the VDP latch separate from the CPU's highest queued request. IE1 gates the
@@ -150,6 +154,26 @@ static void bus_deliver_clock_irq(uint8_t level)
     bus_take_irq(level);
     func_table_barrier_leave(unwind_floor);
     s_delivering = false;
+}
+
+static void bus_refresh_delivery_pending(void)
+{
+    uint8_t level = bus_pending_irq();
+    g_m68k.deliver_on_unmask = level != 0 ? bus_deliver_deferred : NULL;
+    g_m68k.deliver_boundary = (s_vblank_deferred || recomp_m68k_irq_eligible(level)) ? bus_deliver_deferred : NULL;
+}
+
+/* Instruction-completion delivery for default (non-timed) generated code: runs the deferred
+ * VBlank callback (keeping legacy immediate IRQ6 behaviour) and any pending eligible IRQ. */
+static void bus_deliver_deferred(void)
+{
+    if (s_in_tick || !bus_can_deliver())
+        return;
+    bus_deliver_vblank();
+    uint8_t level = bus_pending_irq();
+    if (recomp_m68k_irq_eligible(level))
+        bus_deliver_clock_irq(level);
+    bus_refresh_delivery_pending();
 }
 
 /* Apply a pending display-mode change at the frame boundary, as system_frame_gen() does at the top of every frame.
@@ -545,6 +569,8 @@ static void bus_clock(unsigned mclk, bool is_access)
     /* The accounting loop is not re-entrant, and nothing it runs can reach the bus. */
     if (s_in_tick)
         return;
+    if (!g_m68k_deliver_boundary)
+        g_m68k_deliver_boundary = bus_deliver_deferred;
 
     bus_deliver_vblank(); /* deferred from an earlier tick */
     uint8_t level = bus_pending_irq();
@@ -557,6 +583,7 @@ static void bus_clock(unsigned mclk, bool is_access)
     bus_deliver_vblank(); /* an immediate level 6 wins over HInt on this crossing */
     if (hint && bus_hint_asserted() && bus_pending_irq() == 4)
         bus_deliver_clock_irq(4);
+    bus_refresh_delivery_pending();
 }
 
 static void bus_tick_cycles(void)
@@ -608,6 +635,7 @@ static void bus_insn_drain(void)
     g_m68k.insn = insn;
     func_table_barrier_leave(unwind_floor);
     s_insn_draining = false;
+    bus_refresh_delivery_pending();
 }
 
 void bus_insn_begin(uint32_t logical_pc)
@@ -649,8 +677,10 @@ uint32_t bus_insn_boundary_pc(void)
 }
 void bus_insn_reset(void)
 {
-    g_m68k.insn_live = g_m68k.irq_deferred = false;
+    g_m68k.insn_live = g_m68k.insn_defer = g_m68k.irq_deferred = false;
+    g_m68k.deliver_boundary = g_m68k.deliver_on_unmask = NULL;
     s_insn_draining = s_vblank_deferred = s_hint_pending = false;
+    g_m68k_deliver_boundary = bus_deliver_deferred;
     s_boundary_pc = 0;
 #ifdef GENRECOMP_GPGX_DMA_SLOTS
     vdp_dma_slots_reset();
@@ -801,6 +831,7 @@ static void bus_vdp_write(uint32_t addr, unsigned value, void (*write)(unsigned,
         genrecomp_gpgx_fifo_service(m68k.cycles);
 #endif
     bus_finish_dma();
+    bus_refresh_delivery_pending();
 }
 
 /* ================================================================

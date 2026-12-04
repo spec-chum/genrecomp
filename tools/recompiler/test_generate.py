@@ -2245,9 +2245,9 @@ int main(void) {
 
     def test_rte_uses_the_unified_seam_behind_the_privilege_guard(self):
         code = self._translate_raw('4e73', 0x800)
-        self.assertIn('if (!g_m68k.flag_S) { if (m68k_sync_privilege(func_table_logical_pc(0x00000800u), '
+        self.assertIn('if (!g_m68k.flag_S) { m68k_insn_defer_begin(); if (m68k_sync_privilege(func_table_logical_pc(0x00000800u), '
                       'func_table_logical_pc(0x00000802u))) { return; }', code)
-        self.assertIn('else { { m68k_rte_checked(func_table_logical_pc(2050)); return; } }', code)
+        self.assertIn('else { { m68k_insn_defer_begin(); m68k_rte_checked(func_table_logical_pc(2050)); return; } }', code)
         self.assertIn('m68k_sync_exception(32, func_table_logical_pc(0x00000802u), '
                       'func_table_logical_pc(0x00000802u))', self._translate_raw('4e40', 0x800))
         self.assertIn('m68k_sync_exception(4, func_table_logical_pc(0x00000800u), '
@@ -3093,8 +3093,9 @@ int main(void) {
         source (and update an aliased An) in its own statement; MOVEP reads bytes one statement each."""
         emitted = {name: self._translate_raw(raw, 0x200) for name, raw in self.SEQUENCING_CASES}
         self.assertEqual(emitted['unlk_a7'].strip(),
-                         '{ uint32_t _sp = g_m68k.a[7]; m68k_insn_meta_phys(0x000204u, 0x4E5Fu); '
-                         'uint32_t _unlk = m68k_read32(_sp); g_m68k.a[7] = _sp + 4u; g_m68k.a[7] = _unlk; }')
+                         'm68k_insn_defer_begin(); { uint32_t _sp = g_m68k.a[7]; m68k_insn_meta_phys(0x000204u, 0x4E5Fu); '
+                         'uint32_t _unlk = m68k_read32(_sp); g_m68k.a[7] = _sp + 4u; g_m68k.a[7] = _unlk; } '
+                         'm68k_insn_defer_end();')
         self.assertIn('g_m68k.a[7] = _sp + 4u; g_m68k.a[6] = _unlk;', emitted['unlk_a6'])
         self.assertNotIn('+= 1', emitted['nbcd_ind'])
         self.assertNotIn('-= 1', emitted['nbcd_ind'])
@@ -3329,7 +3330,8 @@ int main(void) {
         self.assertIn(begin, timed)
         self.assertIn(end, timed)
         self.assertEqual(timed.count('bus_insn_begin'), 1)
-        self.assertEqual(timed.replace(begin, '').replace(end, ''), legacy)
+        self.assertEqual(timed.replace(begin, '').replace(end, ''),
+                         legacy.replace('m68k_insn_defer_begin(); ', '').replace(' m68k_insn_defer_end();', ''))
         self.assertNotIn('bus_insn', legacy)
 
         # Untimed neighbours: other source EAs, other sizes, other destinations, and ADDA.
@@ -4456,6 +4458,310 @@ int main(int argc, char **argv) {
         ):
             with self.subTest(config=config):
                 self.assert_no_output(rom, config, message)
+
+    def test_default_code_defers_irq_across_rmw(self):
+        """Default generated code defers IRQ delivery across RMW, delivers on SR unmask, and clears deferral on faults."""
+        compiler = shutil.which('gcc') or shutil.which('clang')
+        if compiler is None:
+            self.skipTest('RMW IRQ deferral regression requires GCC or Clang')
+        # $0200: bset #0,(a0) ; rts
+        # $0220: ori.b #$80,(a1) ; rte             (IRQ6 handler)
+        # $0260: move.w #$2000,sr ; moveq #1,d0 ; rts
+        # $0270: andi.w #$f8ff,sr ; moveq #1,d0 ; rts
+        # $0280: move.w (a0),d0 ; rts              (odd address error when a0=$FF0011)
+        # $02A0: addq.l #8,a7 ; rte                (vector 3 handler: skip 8-byte prefix and resume at $0282)
+        # $02C0: divu.w (a0),d1 ; rts              (divide-by-zero when (a0)==0)
+        # $02E0: rte                               (vector 5 handler)
+        # $0300: trap #0 ; moveq #1,d0 ; rts       (TRAP handler unmasks saved SR and resumes inline)
+        # $0320: andi.w #$f8ff,(a7) ; rte          (shared unmask-and-RTE handler for vectors 5, 6, 32)
+        # $0340: chk.w d1,d0 ; moveq #1,d0 ; rts   (register CHK trap -> inline continuation)
+        # $0350: divu.w d1,d0 ; moveq #1,d0 ; rts  (register DIVU zero trap -> inline continuation)
+        # $0360: move.w #$2700,sr ; jmp $036A.l    (privileged MOVE to SR, retried after vector 8)
+        # $0380: ori.w #$2000,(a7) ; andi.w #$f8ff,(a7) ; rte  (vector 8: grant S=1, unmask IRQ, retry)
+        rom = self.image({
+            0x200: '08d00000 4e75',
+            0x220: '00110080 4e73',
+            0x260: '46fc2000 7001 4e75',
+            0x270: '027cf8ff 7001 4e75',
+            0x280: '3010 4e75',
+            0x2A0: '508f 4e73',
+            0x2C0: '82d0 4e75',
+            0x2E0: '4e73',
+            0x300: '4e40 7001 4e75',
+            0x320: '0257f8ff 4e73',
+            0x340: '4181 7001 4e75',
+            0x350: '80c1 7001 4e75',
+            0x360: '46fc2700 4ef90000036a',
+            0x36A: '4e75',
+            0x380: '00572000 0257f8ff 4e73',
+        }, vectors={3: 0x2A0, 5: 0x2E0, 6: 0x320, 8: 0x380, 30: 0x220, 32: 0x320})
+        run, output = self.run_cli(rom, {
+            'code_ranges': [],
+            'seeds': {'260': 'sr_move', '270': 'sr_andi', '280': 'odd_read', '282': 'odd_resume',
+                      '2c0': 'div_zero', '300': 'trap_unmask', '340': 'chk_unmask', '350': 'divu_reg_unmask',
+                      '360': 'priv_retry'},
+        })
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        harness = self.root / 'rmw_irq_harness.c'
+        harness.write_text(r'''#include <genrecomp/genrecomp.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "recomp_funcs.h"
+
+static uint8_t s_rom[0x10000], s_ram[0x10000];
+static unsigned s_beats, s_arm_beat;
+static bool s_delivering;
+static uint8_t s_seen_in_irq;
+static uint32_t s_d0_in_irq;
+static unsigned s_irq_hits;
+static bool s_defer_in_fault;
+
+void bus_insn_begin(uint32_t pc) { (void)pc; }
+void bus_insn_end(uint32_t pc, unsigned extra) { (void)pc; (void)extra; }
+
+static void tick(void)
+{
+    s_beats++;
+    if (s_arm_beat && s_beats == s_arm_beat)
+    {
+        s_arm_beat = 0;
+        recomp_m68k_interrupt(6);
+    }
+    if (!s_delivering && !g_m68k_bus_critical && !g_m68k.insn_live && !g_m68k.insn_defer && !g_m68k.irq_deferred
+        && recomp_m68k_irq_eligible(g_m68k_irq_pending))
+    {
+        s_delivering = true;
+        recomp_m68k_deliver_irq(g_m68k_irq_pending);
+        s_delivering = false;
+    }
+}
+
+uint8_t bus_read8(uint32_t a)
+{
+    tick();
+    a &= 0xFFFFFFu;
+    return a >= 0xFF0000u ? s_ram[a & 0xFFFFu] : (a < sizeof s_rom ? s_rom[a] : 0xFF);
+}
+uint16_t bus_read16(uint32_t a)
+{
+    tick();
+    a &= 0xFFFFFFu;
+    uint8_t hi = a >= 0xFF0000u ? s_ram[a & 0xFFFFu] : (a < sizeof s_rom ? s_rom[a] : 0xFF);
+    uint8_t lo = a >= 0xFF0000u ? s_ram[(a + 1u) & 0xFFFFu] : (a + 1u < sizeof s_rom ? s_rom[a + 1u] : 0xFF);
+    return (uint16_t)((hi << 8) | lo);
+}
+uint32_t bus_read32(uint32_t a)
+{
+    uint32_t hi = bus_read16(a);
+    return (hi << 16) | bus_read16(a + 2u);
+}
+void bus_write8(uint32_t a, uint8_t v)
+{
+    tick();
+    a &= 0xFFFFFFu;
+    if (a >= 0xFF0000u)
+        s_ram[a & 0xFFFFu] = v;
+}
+void bus_write16(uint32_t a, uint16_t v)
+{
+    tick();
+    a &= 0xFFFFFFu;
+    if (a >= 0xFF0000u)
+    {
+        s_ram[a & 0xFFFFu] = (uint8_t)(v >> 8);
+        s_ram[(a + 1u) & 0xFFFFu] = (uint8_t)v;
+    }
+}
+void bus_write32(uint32_t a, uint32_t v)
+{
+    bus_write16(a, (uint16_t)(v >> 16));
+    bus_write16(a + 2u, (uint16_t)v);
+}
+
+static void irq6_spy(void)
+{
+    s_irq_hits++;
+    s_seen_in_irq = s_ram[0x0010];
+    s_d0_in_irq = g_m68k.d[0];
+    func_table_call(0x000220u);
+}
+
+static void vec3_spy(void)
+{
+    s_defer_in_fault = g_m68k.insn_defer;
+    func_table_tail(0x0002A0u);
+}
+
+static void vec5_spy(void)
+{
+    s_defer_in_fault = g_m68k.insn_defer;
+    func_table_tail(0x0002E0u);
+}
+
+static void priv_done(void)
+{
+}
+
+static void put_vec(unsigned vec, uint32_t target)
+{
+    s_rom[vec * 4u + 0u] = (uint8_t)(target >> 24);
+    s_rom[vec * 4u + 1u] = (uint8_t)(target >> 16);
+    s_rom[vec * 4u + 2u] = (uint8_t)(target >> 8);
+    s_rom[vec * 4u + 3u] = (uint8_t)target;
+}
+
+static void reset_case(uint16_t sr)
+{
+    memset(s_ram, 0, sizeof s_ram);
+    memset(&g_m68k, 0, sizeof g_m68k);
+    g_m68k_irq_pending = 0;
+    s_beats = s_arm_beat = s_irq_hits = 0;
+    s_seen_in_irq = 0;
+    s_d0_in_irq = 0xFFFFFFFFu;
+    s_defer_in_fault = true;
+    m68k_address_error_reset();
+    m68k_set_sr(sr);
+    g_m68k.a[7] = g_m68k.ssp = 0x00FF7000u;
+    g_m68k.a[0] = g_m68k.a[1] = 0x00FF0010u;
+}
+
+int main(int argc, char **argv)
+{
+    if (argc != 2)
+        return 2;
+    FILE *f = fopen(argv[1], "rb");
+    if (!f || !fread(s_rom, 1, sizeof s_rom, f))
+        return 2;
+    fclose(f);
+    put_vec(30, 0x000240u);
+    put_vec(3, 0x0002A8u);
+    put_vec(5, 0x0002E8u);
+    func_table_init();
+    m68k_address_error_reset();
+    recomp_register_all();
+    func_table_register(0x000240u, irq6_spy);
+    func_table_register(0x0002A8u, vec3_spy);
+    func_table_register(0x0002E8u, vec5_spy);
+    func_table_register(0x00036Au, priv_done);
+
+    /* 1. RMW lost update: IRQ6 becomes pending on beat 2 (bus_write8, before RAM write). */
+    reset_case(0x2000u);
+    s_arm_beat = 2;
+    func_table_call(0x000200u);
+    if (s_irq_hits != 1 || s_seen_in_irq != 0x01u || s_ram[0x0010] != 0x81u || g_m68k.insn_defer)
+    {
+        fprintf(stderr, "RMW FAIL: hits=%u seen=0x%02X final=0x%02X defer=%d\n",
+                s_irq_hits, s_seen_in_irq, s_ram[0x0010], g_m68k.insn_defer);
+        return 1;
+    }
+
+    /* 2. Pending IRQ6 becomes eligible immediately on MOVE #imm,SR and ANDI #imm,SR (before moveq #1,d0). */
+    uint32_t sr_entries[2] = {0x000260u, 0x000270u};
+    for (int i = 0; i < 2; i++)
+    {
+        reset_case(0x2700u);
+        recomp_m68k_interrupt(6);
+        if (s_irq_hits != 0 || g_m68k_irq_pending != 6)
+        {
+            fprintf(stderr, "SR MASK FAIL(%d): hits=%u pending=%u\n", i, s_irq_hits, g_m68k_irq_pending);
+            return 1;
+        }
+        func_table_call(sr_entries[i]);
+        if (s_irq_hits != 1 || s_d0_in_irq != 0u || g_m68k.d[0] != 1u || s_ram[0x0010] != 0x80u || g_m68k.insn_defer)
+        {
+            fprintf(stderr, "SR UNMASK FAIL(%d): hits=%u d0_in_irq=%u d0=%u byte=0x%02X defer=%d\n",
+                    i, s_irq_hits, s_d0_in_irq, g_m68k.d[0], s_ram[0x0010], g_m68k.insn_defer);
+            return 1;
+        }
+    }
+
+    /* 3a. Faulting odd word read (vector 3) must clear insn_defer so later IRQ6 still delivers. */
+    reset_case(0x2000u);
+    g_m68k.a[0] = 0x00FF0011u;
+    func_table_call(0x000280u);
+    if (s_defer_in_fault || g_m68k.insn_defer)
+    {
+        fprintf(stderr, "VEC3 DEFER FAIL: in_fault=%d after=%d\n", s_defer_in_fault, g_m68k.insn_defer);
+        return 1;
+    }
+    recomp_m68k_interrupt(6);
+    if (s_irq_hits != 1 || s_ram[0x0010] != 0x80u)
+    {
+        fprintf(stderr, "VEC3 POST-IRQ FAIL: hits=%u byte=0x%02X\n", s_irq_hits, s_ram[0x0010]);
+        return 1;
+    }
+
+    /* 3b. Faulting DIVU by zero (vector 5) must clear insn_defer so IRQ6 pending during fault delivers. */
+    reset_case(0x2000u);
+    s_arm_beat = 1; /* IRQ6 arrives on DIVU's divisor read before vector 5 fires */
+    func_table_call(0x0002C0u);
+    if (s_defer_in_fault || g_m68k.insn_defer || s_irq_hits != 1 || s_ram[0x0010] != 0x80u)
+    {
+        fprintf(stderr, "VEC5 DEFER FAIL: in_fault=%d after=%d hits=%u byte=0x%02X\n",
+                s_defer_in_fault, g_m68k.insn_defer, s_irq_hits, s_ram[0x0010]);
+        return 1;
+    }
+
+    /* 4. Synchronous exception handlers lowering saved SR mask: pending IRQ6 runs before inline continuation
+     *    (TRAP #0, register CHK.W, register DIVU.W /0) and before a privilege-violation retry re-masks SR. */
+    struct { const char *name; uint32_t entry, d0, d1; unsigned vec5; } inline_cases[3] = {
+        {"TRAP", 0x000300u, 0u, 0u, 0x0002E8u},
+        {"CHK",  0x000340u, 10u, 5u, 0x0002E8u},
+        {"DIVU", 0x000350u, 10u, 0u, 0x000320u},
+    };
+    for (int i = 0; i < 3; i++)
+    {
+        put_vec(5, inline_cases[i].vec5);
+        reset_case(0x2700u);
+        g_m68k.d[0] = inline_cases[i].d0;
+        g_m68k.d[1] = inline_cases[i].d1;
+        recomp_m68k_interrupt(6);
+        if (s_irq_hits != 0 || g_m68k_irq_pending != 6)
+        {
+            fprintf(stderr, "%s MASK FAIL: hits=%u pending=%u\n", inline_cases[i].name, s_irq_hits, g_m68k_irq_pending);
+            return 1;
+        }
+        func_table_call(inline_cases[i].entry);
+        if (s_irq_hits != 1 || s_d0_in_irq != inline_cases[i].d0 || g_m68k.d[0] != 1u || s_ram[0x0010] != 0x80u || g_m68k.insn_defer)
+        {
+            fprintf(stderr, "%s INLINE UNMASK FAIL: hits=%u d0_in_irq=%u d0=%u byte=0x%02X defer=%d\n",
+                    inline_cases[i].name, s_irq_hits, s_d0_in_irq, g_m68k.d[0], s_ram[0x0010], g_m68k.insn_defer);
+            return 1;
+        }
+    }
+
+    /* 5. Privileged MOVE.W #$2700,SR retried after vector 8: IRQ6 must run before the retry re-masks SR to $2700. */
+    reset_case(0x2700u);
+    g_m68k.usp = 0x00FF6000u;
+    g_m68k.ssp = 0x00FF7000u;
+    m68k_set_sr(0x0700u); /* user mode, mask 7 */
+    recomp_m68k_interrupt(6);
+    if (s_irq_hits != 0 || g_m68k_irq_pending != 6)
+    {
+        fprintf(stderr, "PRIV MASK FAIL: hits=%u pending=%u\n", s_irq_hits, g_m68k_irq_pending);
+        return 1;
+    }
+    func_table_call(0x000360u);
+    if (s_irq_hits != 1 || s_ram[0x0010] != 0x80u || m68k_get_sr() != 0x2700u || g_m68k_irq_pending != 0 || g_m68k.insn_defer)
+    {
+        fprintf(stderr, "PRIV RETRY UNMASK FAIL: hits=%u byte=0x%02X sr=0x%04X pending=%u defer=%d\n",
+                s_irq_hits, s_ram[0x0010], m68k_get_sr(), g_m68k_irq_pending, g_m68k.insn_defer);
+        return 1;
+    }
+    return 0;
+}
+''', encoding='utf-8')
+        exe = self.root / ('rmw_irq_harness.exe' if sys.platform == 'win32' else 'rmw_irq_harness')
+        repo = Path(__file__).resolve().parents[2]
+        gen_c = sorted(str(p) for p in output.glob('*.c'))
+        build = subprocess.run([compiler, '-std=c17', '-O1', '-I', str(repo / 'include'), '-I', str(output),
+                                str(harness), *gen_c, str(repo / 'src/m68k.c'), str(repo / 'src/func_table.c'),
+                                str(repo / 'src/address_error.c'), '-o', str(exe)],
+                               capture_output=True, text=True, timeout=120)
+        self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
+        run_exe = subprocess.run([str(exe), str(rom)], capture_output=True, text=True, timeout=15)
+        self.assertEqual(run_exe.returncode, 0, run_exe.stdout + run_exe.stderr)
 
 if __name__ == '__main__':
     unittest.main()

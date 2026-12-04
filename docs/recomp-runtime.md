@@ -28,14 +28,15 @@ every bus clock advance, including the accesses guest code makes inside a VBlank
 handler, so `m68k.cycles` never runs more than a line ahead of `mcycles_vdp` and the FM/PSG buffers
 are flushed once per frame. A VBlank callback can raise level 6 before the clock
 delivers an HInt on the same scanline boundary. Delivery runs outside the
-accounting loop, at a bus tick or a timed
-instruction boundary. The clock never starts a delivery while another one is
-running (`s_delivering` or `s_insn_draining`). Those guards cover clock-driven delivery only: an explicit
-`recomp_m68k_interrupt()` call made by an untimed callback (for example through `genrecomp_vblank_irq()`)
-keeps its legacy behaviour. A VBlank that crosses while delivery is blocked (a callback or IRQ already running, a
-vector-3 critical section, or a live timed-instruction interval) is queued and coalesced: any number of
-crossings produce ONE callback, delivered at the first bus tick or timed-instruction boundary at which
-delivery is allowed again. The clock never nests it and the extra crossings are not replayed. A callback
+accounting loop, at an instruction boundary or a bus tick outside a protected
+instruction. The clock never starts a delivery while another one is running
+(`s_delivering` or `s_insn_draining`). Those guards cover clock-driven delivery only:
+an explicit `recomp_m68k_interrupt()` call made by an untimed callback (for example
+through `genrecomp_vblank_irq()`) keeps its legacy behaviour. A VBlank that crosses
+while delivery is blocked by a guest instruction, a callback or IRQ already running,
+or an exception-frame critical section is queued and coalesced. Any number of crossings
+produces one callback, delivered at the first boundary or bus tick that allows it.
+The clock never nests it and the extra crossings are not replayed. A callback
 spanning several frames therefore sees the hardware clock, frame flushes and rebases happen underneath it.
 Previously the loop was skipped while a callback ran: a long Z80 upload from VBlank (Altered Beast, on
 Start) left `m68k.cycles` 154 lines ahead, and the next YM2612 sync asked `fm_buffer` for 619 samples with
@@ -57,6 +58,20 @@ bus: cycle counter went backwards (last access $BC8F08) -- unmapped access?
 That warning means the recompiled code built a bad pointer; real hardware would
 hang there. Chase it with the reference runner.
 
+### Default instruction-boundary delivery
+
+Generated bus-accessing instructions defer guest callbacks and IRQs until the
+instruction completes. Stack operations, SR writes that unmask an IRQ, and returns
+from synchronous exceptions also have delivery boundaries. An IRQ raised between
+two beats of a read-modify-write therefore sees the completed write. A pending IRQ
+unmasked by a handler's `RTE` can run before an inline continuation or a retried
+privileged instruction. An address fault clears the deferral flag and protects
+its own exception-frame traffic separately.
+
+This changes delivery, not time accounting: the default clock still advances on
+bus accesses and does not charge nominal cycles to register-only instructions.
+The IRQ handler still runs through the legacy adapter described below.
+
 ### Opt-in instruction clock pilot
 
 `bus_insn_begin(logical_pc)` and `bus_insn_end(next_logical_pc, extra_cpu_cycles)`
@@ -66,8 +81,8 @@ per CPU cycle). VBlank accounting continues during the instruction, but the
 callback and eligible IRQs run at a boundary. An address error abandons the
 interval without charging completion cycles; earlier data beats still count.
 
-The generator emits these brackets only with opt-in timing flags; default output is
-unchanged. `--instrument-timing` covers general MOVE (not MOVEA or special-register moves),
+The generator emits these cycle-accounting brackets only with opt-in timing flags.
+`--instrument-timing` covers general MOVE (not MOVEA or special-register moves),
 LEA, MOVEQ, ADDQ.W #imm,Dn, DBRA, Bcc.B/.W and BRA.B/.W, ANDI.B/.W #imm,Dn,
 EOR.W Dn,Dn, CLR.W (An)+ (12 cycles), CMPA.L #imm,An (14), and ADD.W (An)+,Dn
 (8 cycles, including the existing word-read beat). Taken Bcc costs 10 CPU cycles;
@@ -77,8 +92,9 @@ Both paths close the interval with the full logical PC before transferring contr
 `--instrument-call-timing` brackets JSR (xxx).L (20 CPU cycles), BSR.B/.W (18) and RTS (16)
 through `func_table_jsr_timed` / `func_table_rts_timed`. Each uses two existing 16-bit stack
 beats (8 cycles), so only 12 / 10 / 8 further cycles are charged at the interval end. Other
-JSR/BSR forms (abs.w, PC-relative, register-indirect) and RTR keep legacy emission. The
-intervals close at the stack-operation boundary, not at the end of the generated statement:
+JSR/BSR forms (abs.w, PC-relative, register-indirect) and RTR use default deferral
+without a nominal timing rule. The timed intervals close at the stack-operation
+boundary, not at the end of the generated statement:
 
 - A call closes after the full return longword is pushed and A7 updated, before the callee's
   dispatch frame exists. A queued callback or IRQ sees the finished push and the raw 32-bit
@@ -90,8 +106,9 @@ intervals close at the stack-operation boundary, not at the end of the generated
 
 Callback and IRQ vector-fetch clocks are charged outside the instruction totals. The pilot does
 not implement instruction fetch timing, hardware IRQ frames, or cycle tables for the full ISA.
-Unbracketed code keeps the legacy bus-driven clock and delivery behavior. Use
-`--require-timing` to enable both timing flags and fail generation on missing nominal rules.
+Instructions without a nominal timing rule use default bus-driven accounting and
+delivery deferral. Use `--require-timing` to enable both timing flags and fail
+generation on missing nominal rules.
 See [Timing validation](timing.md) for raw traces, the H/V fixture and timing limitations.
 
 **Full-frame presentation caveat:** inside a timed instruction's boundary callback,
@@ -309,16 +326,14 @@ real tail target, not an empty-tail sentinel.
 
 ## Interrupts (`recomp_m68k_interrupt`, `genrecomp_vblank_irq`)
 
-The VBlank callback runs inside some bus access of the main thread, which may
-sit between setting flags and branching on them. `recomp_m68k_interrupt`
-saves the whole CPU context and restores it afterwards. This remains a shortcut:
-it does not build a hardware interrupt frame or support task switching. Handler
-entry selects SSP, clears T and raises the interrupt mask; restoration reinstates
-the original mode and stack-bank state along with the rest of the context. It also
-honours the SR mask: a masked level is held pending, and the bus clock takes
-it as soon as the mask drops. Because no frame is pushed, the handler must leave
-with an RTE at its entry A7 (directly or through a shared exit); a bare RTS or a
-skewed RTE is fatal. `recomp_m68k_exception` does push a frame but follows the same
+Generated bus instructions defer VBlank callbacks and eligible IRQs to an
+instruction boundary. `recomp_m68k_interrupt` still saves and restores the whole
+CPU context. It does not build a hardware interrupt frame or support task switching.
+Handler entry selects SSP, clears T and raises the interrupt mask; restoration
+reinstates the original mode and stack-bank state along with the rest of the context.
+A masked level is held pending until delivery is allowed. Because no frame is pushed,
+the handler must leave with an RTE at its entry A7 (directly or through a shared exit).
+A bare RTS or a skewed RTE is fatal. `recomp_m68k_exception` does push a frame but follows the same
 rule, and pops that frame itself. `genrecomp_vblank_irq()` raises level 6 only if
 VDP register 1's IE0 bit is set. Titles call it from their VBlank callback
 instead of calling the handler directly.

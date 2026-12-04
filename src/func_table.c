@@ -294,8 +294,10 @@ static _Noreturn void unwind_to_frame(int k)
 
 bool func_table_jsr(uint32_t m68k_addr, uint32_t ret)
 {
+    m68k_insn_defer_begin();
     g_m68k.a[7] -= 4;
     bus_write32(g_m68k.a[7], ret);
+    m68k_insn_defer_end();
     return func_table_call_expecting(m68k_addr, ret);
 }
 
@@ -319,6 +321,8 @@ static void rts_pop(bool timed, uint32_t insn_pc, unsigned extra, uint32_t stack
      * return when the requested continuation has no translated entry. */
     if (timed)
         bus_insn_begin(insn_pc);
+    else
+        m68k_insn_defer_begin();
     uint32_t popped_slot = canon(g_m68k.a[7]);
     bool bank = g_m68k.flag_S;
     uint32_t raw = bus_read32(g_m68k.a[7]);
@@ -399,6 +403,8 @@ static void rts_pop(bool timed, uint32_t insn_pc, unsigned extra, uint32_t stack
      * boundary PC is the popped word, the logical PC of the resume in every case. */
     if (timed)
         bus_insn_end(raw, extra);
+    else
+        m68k_insn_defer_end();
     if (unwind_to >= 0)
     {
         /* Applied only now, after any timed boundary has drained its queued work (which may run nested guest
